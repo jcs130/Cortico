@@ -3521,6 +3521,72 @@ describe('MainLoop 失败流入账', () => {
     expect(rows[0].prefixHash).toMatch(/^[0-9a-f]{12}$/);
   });
 
+  it('流水按来源记上次模型输出之后的输入与这次输出里的 World 工具调用', async () => {
+    const { rows, tracker } = rigWithUsage();
+    rig = makeRig({
+      tracker,
+      silent: true,
+      // dig 执行期间到一条 qq 事件，接在回执后面进下一次请求。
+      worlds: [makeFakeIO('qq', []), makeFakeIO('mc', [makeTool('dig', () => { rig.pushEvent('还在吗'); return 'ok'; })])],
+      // 每条记录估 1 token,数值就是各来源写进 session 的记录条数(事件帧是调用加回执两条)。
+      context: { estimateTokens: (records) => records.length },
+    });
+    rig.llm.script(toolReply([{ name: 'dig' }]), textReply('好'), textReply('嗯'));
+    rig.start();
+    rig.pushEvent('在吗');
+    await until(() => rows.length >= 2);
+    rig.loop.injectInternal('提醒一下');
+    await until(() => rows.length >= 3);
+    expect(rows.map((row) => row.sources)).toEqual([
+      { worlds: { qq: 2 }, other: 0, output: { total: 1, worldTools: { mc: 1 } } },
+      { worlds: { mc: 1, qq: 2 }, other: 0, output: { total: 1, worldTools: {} } },
+      { worlds: {}, other: 1, output: { total: 1, worldTools: {} } },
+    ]);
+  });
+
+  it('Provider 的估算要用活跃模型、端点还没选模型时,投递不让主循环退出', async () => {
+    const { rows, tracker } = rigWithUsage();
+    const warns: string[] = [];
+    rig = makeRig({
+      tracker,
+      silent: true,
+      log: { ...nullLogger(), warn: (msg) => warns.push(msg), child: () => nullLogger() },
+      // 同 Core 的上下文事实:Provider 模块的 estimateTokens 先取活跃模型,没选模型就抛错;hardTokens 这时是 null
+      context: { hardTokens: () => null, estimateTokens: (records) => (activeSpec(rig.cfg), records.length) },
+    });
+    const entry = rig.cfg.providers[rig.cfg.activeProvider];
+    const spec = entry.spec;
+    delete entry.spec;
+    rig.llm.script(textReply('好'));
+    rig.start();
+    rig.pushEvent('在吗');
+    await until(() => warns.includes('模型配置不可用'));
+    entry.spec = spec;
+    rig.pushEvent('还在吗');
+    await until(() => rows.length >= 1);
+    expect(rows).toHaveLength(1);
+  });
+
+  it('一批没等到模型输出就交接:新 session 第一次请求的来源只算交接后写进去的', async () => {
+    const { rows, tracker } = rigWithUsage();
+    rig = makeRig({
+      tracker,
+      silent: true,
+      onHandoff: async () => ({ tail: [] }),
+      // 每条记录估 1 token:一条事件投递是调用加回执两条
+      context: { estimateTokens: (records) => records.length },
+    });
+    rig.llm.throwNext = new LLMError('LLM API 400', 400, 'Model Not Exist');
+    rig.start();
+    rig.pushEvent('在吗');
+    await until(() => rows.length >= 1);
+    await rig.loop.handoffContext();
+    rig.llm.script(textReply('好'));
+    rig.pushEvent('还在吗');
+    await until(() => rows.length >= 2);
+    expect(rows[1].sources?.worlds).toEqual({ qq: 2 });
+  });
+
   it('成功返回但本轮随关机丢弃:token 照样入账,标 discarded', async () => {
     const { rows, tracker } = rigWithUsage();
     rig = makeRig({ tracker });
