@@ -226,6 +226,16 @@ export class WakeBus {
     return cursors;
   }
 
+  /** 即时事件与仍待 World 投影的候选原件，均已由队列负责投递。 */
+  queuedEventCursors(): Set<number> {
+    const cursors = new Set<number>();
+    for (const { item } of this.queue) {
+      if (item.event) cursors.add(item.event.cursor);
+      if (item.candidate) for (const source of item.candidate.sourceEvents) cursors.add(source.cursor);
+    }
+    return cursors;
+  }
+
   /** 按原序取出匹配项，消费后不再投递。同步完成，不触发消费者或改变投递许可和计时器。 */
   drainPending(pred: (item: WakeItem) => boolean): WakeItem[] {
     const drained: WakeItem[] = [];
