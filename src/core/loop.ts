@@ -984,7 +984,9 @@ export class MainLoop {
     // 撤回的事件按已了结处理，水位可越过。
     for (const c of withdrawn) this.deliveredCursors.add(c);
     this.noteHandled([], this.generation);
-    const pending = after.filter((event) => event.origin === 'external' && !withdrawn.has(event.cursor) && !inSession.has(event.cursor)
+    const queued = bus.queuedEventCursors();
+    const pending = after.filter((event) => event.origin === 'external' && !queued.has(event.cursor)
+      && !withdrawn.has(event.cursor) && !inSession.has(event.cursor)
       && (event.contextDelivery !== 'archive-only' || !referenced.has(event.cursor)));
     if (pending.length === 0) return;
 
@@ -992,8 +994,8 @@ export class MainLoop {
     const kept = skipped > 0 ? pending.slice(skipped) : pending;
     if (skipped > 0) {
       const stale = pending.slice(0, skipped);
-      state.data.lastDeliveredCursor = Math.max(state.data.lastDeliveredCursor, kept[0].cursor - 1);
-      state.save();
+      for (const event of stale) this.deliveredCursors.add(event.cursor);
+      this.noteHandled([], this.generation);
       log.warn('重启补投超过上限,更早的一段按上一世代结清,不进上下文', {
         skipped,
         requeued: kept.length,

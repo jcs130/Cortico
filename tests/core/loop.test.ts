@@ -1555,6 +1555,56 @@ describe('MainLoop user事件协议', () => {
     expect(rig.state.data.lastDeliveredCursor).toBe(rig.store.latestCursor());
   });
 
+  it('启动时保留总线中的原投递，同文不同游标、未入队事件及候选投影各到达一次', async () => {
+    rig = makeRig();
+    const make = (source: string) => rig.store.append({
+      type: source + '.message', ts: '2026-07-17T09:00:00+08:00', source,
+      origin: 'external', text: '同一行',
+    });
+    const missed = make('qq');
+    const waiting = make('qq');
+    const waking = make('another');
+    rig.bus.push({event: waiting}, {trigger: 'piggyback'});
+    rig.bus.push({event: waking}, {trigger: 'flush'});
+    const original = rig.pushCandidate('候选原文', {}, () => [{
+      candidateIndexes: [0], event: {type: 'bilibili.summary', text: '新投影'},
+    }]);
+    rig.start();
+    await until(() => rig.session.records.some(r => r.context.frame?.events.length));
+    const refs = rig.session.records.flatMap(r => r.context.frame?.events ?? []);
+    for (const cursor of [missed.cursor, waiting.cursor, waking.cursor]) {
+      expect(refs.filter(ref => ref.cursor === cursor)).toHaveLength(1);
+    }
+    expect(refs.filter(ref => ref.type === 'bilibili.summary')).toHaveLength(1);
+    expect(refs.some(ref => ref.cursor === original.cursor)).toBe(false);
+    expect(rig.store.get(original.cursor)?.text).toBe('候选原文');
+    expect(rig.state.data.lastDeliveredCursor).toBe(rig.store.latestCursor());
+  });
+
+  it('补投达到上限时，水位等待已有队列中的较早事件完成', async () => {
+    let capped = false;
+    rig = makeRig({silent: true, log: {
+      ...nullLogger(), warn: (msg) => {
+        if (msg.includes('重启补投超过上限')) capped = true;
+      },
+    }});
+    const append = (text: string) => rig.store.append({
+      type: 'qq.message', ts: '2026-07-17T09:00:00+08:00',
+      source: 'qq', origin: 'external', text,
+    });
+    const queued = append('先入队等唤醒');
+    rig.bus.push({event: queued}, {trigger: 'piggyback'});
+    for (let i = 0; i < 201; i++) append('旧消息' + i);
+    rig.start();
+    await until(() => capped);
+    expect(rig.state.data.lastDeliveredCursor).toBeLessThan(queued.cursor);
+    rig.pushEvent('唤醒');
+    await until(() => rig.state.data.lastDeliveredCursor === rig.store.latestCursor());
+    const refs = rig.session.records.flatMap(r => r.context.frame?.events ?? []);
+    expect(refs.filter(ref => ref.cursor === queued.cursor)).toHaveLength(1);
+    expect(refs.some(ref => ref.cursor === queued.cursor + 1)).toBe(false);
+  });
+
   it('重启补投跳过 session 事件块里已有的事件,水位越过它', async () => {
     const said = '[09:00] 阿明: 崩之前已经进过上下文的';
     const ts = '2026-07-17T09:00:00+08:00';
