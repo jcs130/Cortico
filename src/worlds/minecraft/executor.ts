@@ -102,7 +102,7 @@ import {
   skillTransit,
 } from './skills-container.ts';
 import {
-  hasDryFooting, skillBuild, skillBuildBlueprint, skillSurfaceLand, stableDryFooting,
+  hasDryFooting, recoverWaterlineFooting, skillBuild, skillBuildBlueprint, skillSurfaceLand, stableDryFooting,
   surfaceStateText, withBlueprintGain,
 } from './skills-build.ts';
 /**
@@ -501,18 +501,21 @@ async function runSkill(bot: Bot, call: SkillCall, ctx: SkillContext): Promise<s
           if (recovered?.outcome === 'arrived') bankNote = `先从水中登岸，在 ${cellText(feetOf(bot))} 站稳`;
         }
       }
-      const note = [bankNote, routeNote(bot, ctx, target)].filter(Boolean).join('\n');
+      const routeNotes = [bankNote, routeNote(bot, ctx, target)].filter((note): note is string => Boolean(note));
+      const recoverFooting = ctx.readWaterlineSupport ? async (): Promise<boolean> => {
+        const recovery = await recoverWaterlineFooting(bot, ctx);
+        if (!recovery) return false;
+        routeNotes.push(recovery.note);
+        return recovery.confirmed;
+      } : undefined;
       const startedAt = Date.now();
       try {
-        await gotoGoal(bot, new goals.GoalNear(target.x, target.y, target.z, 1), ctx);
+        await gotoGoal(bot, new goals.GoalNear(target.x, target.y, target.z, 1), ctx, recoverFooting);
       } catch (err) {
         // 失败回执同时保留出发点的三档试算与当前位置的 withRouteScene 诊断，标明各自位置。
-        throw withRouteScene(
-          bot, ctx, err, target,
-          [...digBackoffScene(ctx, startedAt), ...(note ? [note] : [])],
-        );
+        throw withRouteScene(bot, ctx, err, target, [...digBackoffScene(ctx, startedAt), ...routeNotes]);
       }
-      return `到了 ${cellText(feetOf(bot))}${note ? `。\n${note}` : ''}`;
+      return `到了 ${cellText(feetOf(bot))}${routeNotes.length ? `。\n${routeNotes.join('\n')}` : ''}`;
     }
     case 'transit': return skillTransit(bot, call, ctx);
     case 'find': return skillFind(bot, call.target, call.direction, call.distance, ctx, call.until);
@@ -572,7 +575,13 @@ async function runSkill(bot: Bot, call: SkillCall, ctx: SkillContext): Promise<s
       }
       const isHeadWet = () => ctx.readWaterStatus?.(bot).headWet ?? headInWater(bot);
       const isBodyWet = () => ctx.readWaterStatus?.(bot).bodyWet ?? bodyInWater(bot);
-      if (!isHeadWet() && !isBodyWet()) return skillSurfaceLand(bot, ctx);
+      if (!isHeadWet() && !isBodyWet()) {
+        const recovery = await recoverWaterlineFooting(bot, ctx);
+        if (!recovery) return skillSurfaceLand(bot, ctx);
+        const state = surfaceStateText(bot, recovery.confirmed);
+        if (!recovery.confirmed) throw new SkillBlocked(`${recovery.note};${state}`);
+        return `${recovery.note};${state}`;
+      }
       ctx.escape.active = true;
       const previousWaterRoute = ctx.escape.waterRoute;
       ctx.escape.waterRoute = true;
@@ -1302,6 +1311,7 @@ interface ExecutorOptions {
   sendPlayerChat?: SkillContext['sendPlayerChat'];
   swimToBank?: SkillContext['swimToBank'];
   readWaterStatus?: SkillContext['readWaterStatus'];
+  readWaterlineSupport?: SkillContext['readWaterlineSupport'];
   wetApproachPosition?: SkillContext['wetApproachPosition'];
   navigationScope?: SkillContext['navigationScope'];
   safeUnwedge?: SkillContext['safeUnwedge'];
@@ -2624,6 +2634,7 @@ export class Executor {
       sendPlayerChat: this.opts.sendPlayerChat,
       swimToBank: this.opts.swimToBank,
       readWaterStatus: this.opts.readWaterStatus,
+      readWaterlineSupport: this.opts.readWaterlineSupport,
       wetApproachPosition: this.opts.wetApproachPosition,
       navigationScope: this.opts.navigationScope,
       safeUnwedge: this.opts.safeUnwedge,

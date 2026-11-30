@@ -575,7 +575,10 @@ export const UNWEDGE_MOVED = 0.2;
  * 只重试这一种:绕远路、走满 deadline、支撑没确认都各有各的招,重发同一个目标只是白等。
  * 逃生路上尤其不许白等 —— 那 10 秒静止档是 flee 三十秒时限里的三分之一。
  */
-export async function gotoGoal(bot: Bot, goal: InstanceType<typeof goals.Goal>, ctx: SkillContext): Promise<void> {
+export async function gotoGoal(
+  bot: Bot, goal: InstanceType<typeof goals.Goal>, ctx: SkillContext,
+  recoverFooting?: () => Promise<boolean>,
+): Promise<void> {
   let unwedged: number | null = null;
   for (let attempt = 0; ; attempt++) {
     try {
@@ -588,7 +591,10 @@ export async function gotoGoal(bot: Bot, goal: InstanceType<typeof goals.Goal>, 
         ? await ctx.safeUnwedge(bot, { aborted: ctx.aborted, taskId: ctx.taskId })
         : await unwedgeBody(bot, ctx);
       checkAbort(ctx);
-      if (unwedged < UNWEDGE_MOVED) throw stallBlocked(bot, err.stall, unwedged);
+      if (unwedged < UNWEDGE_MOVED) {
+        if (!recoverFooting || !(await recoverFooting())) throw stallBlocked(bot, err.stall, unwedged);
+        checkAbort(ctx);
+      }
     }
   }
 }

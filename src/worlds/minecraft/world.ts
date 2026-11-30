@@ -3850,6 +3850,7 @@ export class MinecraftWorld implements World {
       playerVisionOnly: this.cfg.playerVisionOnly,
       swimToBank: services?.sdk.swimBorrowedBodyToBank,
       readWaterStatus: services?.sdk.readBorrowedWaterStatus,
+      readWaterlineSupport: services?.sdk.findBorrowedWaterlineSupport,
       wetApproachPosition: services?.sdk.readBorrowedWetApproachPosition,
       navigationScope: services?.sdk.readWorldIdentity ? () => this.latestSceneScope()?.key ?? null : undefined,
       safeUnwedge: services?.sdk.unwedgeBorrowedBody,

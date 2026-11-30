@@ -160,6 +160,7 @@ export interface SkillContext {
   sendPlayerChat?: (text: string) => string;
   swimToBank?: import('./connected-services.ts').BorrowedWaterRecovery;
   readWaterStatus?: import('./connected-services.ts').BorrowedWaterReader;
+  readWaterlineSupport?: import('./connected-services.ts').BorrowedWaterlineSupportReader;
   wetApproachPosition?: import('./connected-services.ts').BorrowedWetApproachReader;
   navigationScope?: () => string | null;
   safeUnwedge?: import('./connected-services.ts').BorrowedUnwedge;
