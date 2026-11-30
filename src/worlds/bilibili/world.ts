@@ -14,6 +14,7 @@ import type {
 } from '../../core/types.ts';
 import type { Language } from '../../core/language.ts';
 import { nowIso, SYSTEM_TIMEZONE } from '../../core/util.ts';
+import { delayedSourceText, sourceTimeRange } from '../source-time.ts';
 import {
   AudienceAdmission,
   type AudienceAdmissionCandidate,
@@ -1194,7 +1195,7 @@ export class BilibiliWorld implements World {
         ts: message.ts,
         type: 'bilibili.danmaku',
         senderKey: message.senderKey,
-        text: message.text,
+        text: delayedSourceText(message.text, sourceTimeRange([message.ts]), Date.now()),
         meta: { ...message.meta, ...(cursor === undefined ? {} : { sourceCursors: [cursor] }) },
       }, { trigger: 'debounce' }).catch((error) => host.log.warn('弹幕快速回复回退失败', { err: String(error) }));
     }
@@ -1228,15 +1229,17 @@ export class BilibiliWorld implements World {
     }
     return projected.selected.map((selection) => {
       const item = selection.candidate.meta!.item;
+      const timing = sourceTimeRange(sourceCandidates[selection.index].sourceEvents.map(event => event.ts));
       const importantParticipants = audienceParticipantDetails(item, selection.importantParticipants);
       return {
         candidateIndexes: [selection.index],
         event: {
           type: item.type,
-          text: item.text,
+          text: delayedSourceText(item.text, timing, Date.now()),
           ...(item.senderKey ? { senderKey: item.senderKey } : {}),
           meta: {
             ...item.meta,
+            ...(timing ? { sourceTimeRange: timing } : {}),
             audienceAdmission: {
               limitingActive: projected.metrics.limitingActive,
               lane: selection.lane,

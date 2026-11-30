@@ -227,6 +227,62 @@ describe('renderHandoffNote', () => {
     expect(note.text.split(deliveryNotice(1))).toHaveLength(2);
   });
 
+  it.each(['user', 'tool'] as const)('%s 投递把延迟回忆与现场回执分开，保留当前动作和发言', mode => {
+    const terminalAt = '2026-12-01T00:14:41+08:00';
+    const recalledAt = '2026-12-01T00:16:30+08:00';
+    const recall = '[memory] 最近在说的事：00:14 的怪物任务还在跑。\n这里曾有一只苦力怕。';
+    const wake = '[system] 交接完了。之前的上下文已经全部清空,工作区的文件都还在。清空前的笔记在 handoffs/old.md。';
+    const frame = frameMsg('done', [{ text: '任务#16 已登岸，附近没有苦力怕。', type: 'minecraft.task', source: 'minecraft', ts: terminalAt }]);
+    const body = frame[1];
+    const offset = body.frame!.events[0].start;
+    const prefix = `${deliveryNotice(1)}\n${wake}\n${recall}\n`;
+    const delivered: ChatMessage[] = mode === 'tool'
+      ? [{ role: 'user', content: prefix, ts: recalledAt }, ...frame]
+      : [{
+        role: 'user', content: prefix + body.content.slice(offset), ts: recalledAt,
+        frame: { events: body.frame!.events.map(ref => ({ ...ref, start: ref.start - offset + prefix.length })) },
+      }];
+    const note = oneNote([
+      ...delivered,
+      call('new', 'vtuber_act', '{"script":"现在已上岸"}', { ts: terminalAt }),
+      result('new', '已受理'),
+    ]);
+    const reference = note.parts.find(part => part.text.includes('回忆参考'))!;
+    const current = note.parts.find(part => part.text.includes('最近的一段'))!;
+    expect(reference.text).toContain(recall);
+    expect(reference.text).not.toMatch(/^## /m);
+    expect(current.text).toContain('最后一条是 00:14 的事');
+    expect(current.text).toContain('任务#16 已登岸');
+    expect(current.text).toContain('现在已上岸');
+    expect(current.text).not.toContain('怪物任务还在跑');
+    expect(note.text).not.toContain('handoffs/old.md');
+    expect(note.entries).toBe(3);
+  });
+
+  it('独立召回不盖成最新时间，外部事件使用自己的时间和正文', () => {
+    const sameText = '[memory] 之前去过矿道';
+    const got = oneNote([
+      ...frameMsg('quoted', [{ text: sameText, ts: '2026-12-01T00:14:00+08:00' }]),
+      { role: 'user', content: sameText, ts: '2026-12-01T00:16:00+08:00' },
+    ]);
+    expect(got.parts).toHaveLength(2);
+    expect(got.parts[0].text).toContain('回忆参考');
+    expect(got.parts[0].text).toContain(sameText);
+    expect(got.parts[1].text).toContain('最近的一段(00:14)');
+    expect(got.parts[1].text).toContain(sameText);
+  });
+
+  it('紧预算时优先保留最新回执，避免连续召回挤掉当前任务', () => {
+    const facts = frameMsg('facts', [{ type: 'minecraft.task', text: '任务#17 正在返回营地。' }]);
+    const notes: ChatMessage[] = Array.from({ length: 6 }, (_, i) => ({
+      role: 'user', content: `[memory] 旧记录${i}：${'早期材料'.repeat(200)}`,
+    }));
+    const result = oneNote([...facts, ...notes], { budgetTokens: 205 });
+    expect(result.text).toContain('任务#17 正在返回营地');
+    expect(result.text).not.toContain('回忆参考');
+    expect(result.dropped).toBe(notes.length);
+  });
+
   it('单条折叠随年龄衰减:最新的按 foldTokens,更早的越来越短', () => {
     const long = '话'.repeat(4000);
     const items = Array.from({ length: 12 }, (_, i) => ({ text: `第${i}条 ${long}` }));

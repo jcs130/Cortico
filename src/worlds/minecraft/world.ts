@@ -3778,7 +3778,8 @@ export class MinecraftWorld implements World {
         if (!target) return;
         const { jobId, kind, status, acceptedAt, endedAt, scope } = receipt;
         const meta = { jobId, kind, status, acceptedAt, endedAt, scope };
-        const text = '[只读分析 ' + jobId + ' · ' + kind + ' · ' + status + '] ' + (receipt.text ?? '');
+        const text = '[只读分析 ' + jobId + ' · ' + kind + ' · ' + status + '] '
+          + `任务登记于 ${acceptedAt}。结果供该任务参考，现场可能已变。\n` + (receipt.text ?? '');
         if (status === 'cancelled' || status === 'stale') {
           void target.pushEvent({
             type: 'minecraft.analysis', source: this.id, ts: nowIso(this.timezone), origin: 'internal', text, meta,
@@ -3801,12 +3802,15 @@ export class MinecraftWorld implements World {
         deliver: (row, world) => {
           this.lastPerformanceConversationAt = Date.now();
           if (this.acceptNearbyGameChat(row, world.key)) return;
+          const scene = this.latestSceneScope();
+          const contact = scene?.worldKey === world.key
+            ? this.verifiedChatContact(scene.bot, row.speaker.uuid, row.observedAt) : null;
           void this.host?.pushEvent({
             source: this.id, type: 'minecraft.chat', origin: 'external', senderKey: row.speaker.uuid,
             ts: nowIso(this.timezone), text: `[附近语音] ${row.speaker.name}: ${row.text}`,
             meta: { source: 'simple-voice-chat', channel: 'nearby', senderUuid: row.speaker.uuid, uname: row.speaker.name,
               utteranceId: row.utteranceId, observedAt: row.observedAt, chatBody: row.text, deliveryWorld: world.dimensionType,
-              deliveryWorldKey: world.key },
+              deliveryWorldKey: world.key, ...contact },
           }).catch((error) => this.host?.log.warn('游戏语音事件投递失败', {error: String(error)}));
         },
         publicSpeechReceipt: receipt => this.archiveVoiceReceipt('svcPublicSpeech', receipt),
@@ -4428,10 +4432,15 @@ export class MinecraftWorld implements World {
       const action = outcome === 'handoff' ? '需要结合游戏现场处理' : '快速交流未发出，交回游戏对话';
       const lines = batch.messages.map(row => `${row.speaker}: ${row.text}`);
       const label = batch.channel === 'private' ? '私聊' : batch.channel === 'nearby' ? '附近语音' : '公屏';
-      const sender = batch.messages.find(row => row.opensConversation)?.speakerUuid;
+      const speaker = batch.messages.find(row => row.opensConversation);
+      const sender = speaker?.speakerUuid;
+      const scene = this.latestSceneScope();
+      const contact = speaker && scene?.key === batch.scope
+        ? this.verifiedChatContact(scene.bot, speaker.speakerUuid, speaker.observedAt) : null;
       const guidance = batch.channel === 'private' ? '如需回复，沿原账号私聊。'
         : batch.channel === 'nearby' ? '附近语音消息，无需把内容转述到公屏。' : '';
-      this.emit('minecraft.chat.intent', `[MC ${label} · ${action}]${guidance}\n${lines.join('\n')}`, true, { meta }, sender);
+      this.emit('minecraft.chat.intent', `[MC ${label} · ${action}]${guidance}\n${lines.join('\n')}`, true,
+        { meta: { ...meta, observedAt: speaker?.observedAt, ...contact } }, sender);
       return;
     }
     const type = 'minecraft.chat.reply';
@@ -4457,6 +4466,7 @@ export class MinecraftWorld implements World {
     const { name, uuid } = row.speaker;
     const address = this.gameChatAddress(scene.bot, row.text);
     const observedAt = Date.parse(row.observedAt);
+    const contact = this.verifiedChatContact(scene.bot, uuid, row.observedAt);
     const claimed = address === 'other' || this.gameChat.receive({
       id: row.utteranceId, scope: scene.key, channel: 'nearby', speaker: name, speakerUuid: uuid,
       text: row.text, observedAt, opensConversation: address === 'self',
@@ -4465,7 +4475,7 @@ export class MinecraftWorld implements World {
       this.emit('minecraft.chat', `[附近语音] ${name}: ${row.text}`, false, {
         deliver: false, origin: 'internal',
         meta: { source: 'simple-voice-chat', senderUuid: uuid, uname: name, channel: 'nearby', observedAt: row.observedAt,
-          utteranceId: row.utteranceId, deliveryWorldKey: worldKey, chatBody: row.text, address },
+          utteranceId: row.utteranceId, deliveryWorldKey: worldKey, chatBody: row.text, address, ...contact },
       }, uuid);
     }
     return claimed;
@@ -4477,20 +4487,40 @@ export class MinecraftWorld implements World {
     return gameChatAddress(message, ownNames, playerNames);
   }
 
+  private verifiedChatContact(bot: Bot, sender: string, observedAt: number | string): {
+    contactIdentityVerified: true; contactRealm: string; contactAccount: string; senderUuid: string;
+    deliveryScope: string; observedAt: number | string;
+  } | null {
+    const scene = this.latestSceneScope();
+    const profile = this.connectedServices?.profile;
+    if (!profile || scene?.bot !== bot || this.serverMode() !== 'external') return null;
+    const player = Object.values(bot.players).find(row => trustedGameChatSender(sender, row.uuid));
+    if (!player || player.username === this.chatName() || this.isCamera(player.username)) return null;
+    return {
+      contactIdentityVerified: true,
+      // Match the shared SDK's serverRealmKey for external servers without a managed realm UUID.
+      contactRealm: `weak:${profile.host}:${profile.port}|`,
+      contactAccount: player.username,
+      senderUuid: player.uuid,
+      deliveryScope: scene.key,
+      observedAt,
+    };
+  }
+
   private acceptGameChat(bot: Bot, sender: string, chat: NonNullable<ReturnType<typeof nativeGameChat>>): boolean {
     const lane = this.gameChat;
     if (!lane) return false;
     const scene = this.latestSceneScope();
     if (scene?.bot !== bot) return false;
-    const player = Object.values(bot.players).find(row => trustedGameChatSender(sender, row.uuid));
-    if (!player || player.username === this.chatName() || this.isCamera(player.username)) return false;
-    const { username: speaker, uuid } = player;
+    const observedAt = Date.now();
+    const contact = this.verifiedChatContact(bot, sender, observedAt);
+    if (!contact) return false;
+    const { contactAccount: speaker, senderUuid: uuid } = contact;
     const { channel, body: text } = chat;
     if (channel === 'private' && chat.speaker.toLowerCase() !== speaker.toLowerCase()) return false;
     this.lastPerformanceConversationAt = Date.now();
     const address = channel === 'private' ? 'self' : this.gameChatAddress(bot, text);
     const eventId = randomUUID();
-    const observedAt = Date.now();
     const claimed = address === 'other' || lane.receive({
       id: eventId, scope: scene.key, channel, speaker, speakerUuid: uuid, text, observedAt,
       opensConversation: address === 'self',
@@ -4499,8 +4529,7 @@ export class MinecraftWorld implements World {
       const prefix = channel === 'private' ? 'MC 私聊' : 'MC';
       this.emit('minecraft.chat', `[${prefix}] ${speaker}: ${text}`, false, {
         deliver: false, origin: 'internal',
-        meta: { eventId, source: 'native-player-chat', senderUuid: uuid, uname: speaker, channel, observedAt,
-          deliveryScope: scene.key, chatBody: text, address },
+        meta: { eventId, source: 'native-player-chat', uname: speaker, channel, ...contact, chatBody: text, address },
       }, uuid);
     }
     return claimed;
@@ -6309,7 +6338,13 @@ export class MinecraftWorld implements World {
       }
       const mentioned = message.includes(this.chatName()) || message.includes(this.botName);
       this.lastPerformanceConversationAt = Date.now();
-      this.emit('minecraft.chat', `[MC] ${username}: ${message}`, mentioned, undefined, username);
+      const contact = jsonMsg && this.chatContacts.get(jsonMsg);
+      if (contact?.contactAccount === username) {
+        this.emit('minecraft.chat', `[MC] ${username}: ${message}`, mentioned,
+          { meta: { channel: 'public', uname: username, ...contact } }, contact.senderUuid);
+      } else {
+        this.emit('minecraft.chat', `[MC] ${username}: ${message}`, mentioned, undefined, username);
+      }
     });
     bot.on('whisper', (username: string, message: string, _translate: unknown, jsonMsg: object) => {
       if (jsonMsg && this.chatClaimed.has(jsonMsg)) return;
@@ -6317,7 +6352,13 @@ export class MinecraftWorld implements World {
       if (loginBridge?.isServerLoginEcho(message)) return;
       if (username === this.chatName()) return;
       this.lastPerformanceConversationAt = Date.now();
-      this.emit('minecraft.chat', `[MC 私聊] ${username}: ${message}`, true, undefined, username);
+      const contact = jsonMsg && this.chatContacts.get(jsonMsg);
+      if (contact?.contactAccount === username) {
+        this.emit('minecraft.chat', `[MC 私聊] ${username}: ${message}`, true,
+          { meta: { channel: 'private', uname: username, ...contact } }, contact.senderUuid);
+      } else {
+        this.emit('minecraft.chat', `[MC 私聊] ${username}: ${message}`, true, undefined, username);
+      }
     });
     bot.on('playerJoined', (player: { username: string }) => {
       if (player.username === this.chatName()) return;
@@ -6445,9 +6486,15 @@ export class MinecraftWorld implements World {
       if (loginBridge?.isServerLoginEcho(jsonMsg?.toString() ?? '')) return;
       const key = String(jsonMsg?.translate ?? '');
       // Mineflayer emits the native envelope before trying its formatted text patterns.
-      if (this.gameChat && position === 'chat' && sender && !this.chatClaimed.has(jsonMsg)) {
+      if (this.connectedServices && position === 'chat' && sender && !this.chatClaimed.has(jsonMsg)) {
         const chat = nativeGameChat(jsonMsg, bot.registry);
-        if (chat && this.acceptGameChat(bot, sender, chat)) this.chatClaimed.add(jsonMsg);
+        if (chat) {
+          const contact = this.verifiedChatContact(bot, sender, Date.now());
+          if (contact && contact.contactAccount.toLowerCase() === chat.speaker.toLowerCase()) {
+            this.chatContacts.set(jsonMsg, contact);
+          }
+          if (this.acceptGameChat(bot, sender, chat)) this.chatClaimed.add(jsonMsg);
+        }
       }
       if (key === SET_SPAWN_TRANSLATE) {
         this.lastSetSpawnAt = Date.now();
@@ -6957,6 +7004,7 @@ export class MinecraftWorld implements World {
   private lastBoomAt = 0;
   /** mineflayer 聊天模式已派发成 chat/whisper 的消息对象 */
   private readonly chatClaimed = new WeakSet<object>();
+  private readonly chatContacts = new WeakMap<object, NonNullable<ReturnType<MinecraftWorld['verifiedChatContact']>>>();
   /** 最近一条动作栏文字及收到时刻 */
   private lastActionBar: { text: string; at: number } | null = null;
   private lastPerformanceConversationAt = -Infinity;
@@ -7400,7 +7448,9 @@ export class MinecraftWorld implements World {
     const q = this.executor?.status();
     const queue = q && (q.running || q.waiting.length > 0) ? `\n[队列] ${renderQueue(q)}` : '';
     // cancelled 进入事件流并随批次投递，不单独唤醒。
-    this.emit('minecraft.task', `[执行器] ${r.text}${queue}`, r.kind !== 'cancelled');
+    const nativeTaskReceipt = Number.isSafeInteger(r.taskId) ? { id: r.taskId, status: r.kind } : undefined;
+    this.emit('minecraft.task', `[执行器] ${r.text}${queue}`, r.kind !== 'cancelled',
+      nativeTaskReceipt ? { meta: { nativeTaskReceipt } } : {});
   }
 
   private lastHealth: number | null = null;
