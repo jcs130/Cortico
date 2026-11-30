@@ -25,6 +25,7 @@ import { LEDGER_GUARD_BLOCKS, ledgerBlockFact } from './placed-ledger.ts';
 import { CONTAINER_FIND, FURNACE_KINDS } from './chests.ts';
 import { chooseTool, equipToolFor, miningToolPlan, nearBreak } from './tools.ts';
 import { UNTIL_DIG_RADIUS, type UntilHit, untilBlockIds, untilHit, untilUnknownNote } from './until.ts';
+import { observedBlockAt } from './player-observation.ts';
 
 const { goals } = pathfinderPkg;
 
@@ -32,7 +33,7 @@ const { goals } = pathfinderPkg;
 export async function skillExcavate(bot: Bot, call: Extract<SkillCall, { skill: 'excavate' }>, ctx: SkillContext): Promise<string> {
   const cells = shapeCells(bot, call.shape, call.anchors, call.fill, EXCAVATE_CELL_CAP);
   if (call.dryRun) {
-    const reading = readRegion(bot, cells);
+    const reading = readRegion(bot, cells, ctx.playerVisionOnly ? observedBlockAt : blockAtCell);
     const lines = [`试算${SHAPE_ZH[call.shape]}(共 ${cells.length} 格): ${compositionText(reading)}。`];
     const noDrop = noDropMaterials(bot, reading);
     if (noDrop.length > 0) lines.push(`现在的家伙挖 ${noDrop.join('、')} 不掉东西,挖碎就没了。`);
@@ -43,7 +44,9 @@ export async function skillExcavate(bot: Bot, call: Extract<SkillCall, { skill: 
       (ms) => ctx.clock?.(ms) ?? new Date(ms).toISOString().slice(11, 19),
     );
     if (hit) lines.push(`${hit}。`);
-    if (reading.unloaded > 0) lines.push(`${reading.unloaded} 格区块没加载。`);
+    if (reading.unloaded > 0) lines.push(ctx.playerVisionOnly
+      ? `${reading.unloaded} 格受遮挡、超出视距或区块未加载，内容未知。`
+      : `${reading.unloaded} 格区块没加载。`);
     return lines.join('') + '没动工';
   }
   const me = bot.entity.position;
@@ -426,7 +429,7 @@ export async function skillTunnel(bot: Bot, call: Extract<SkillCall, { skill: 't
     `${facts().join(';')}。在 (${h.x}, ${h.y}, ${h.z}) 碰到了${h.what},停在这` +
     `(没${arrive},until 说到这儿为止)${stopNote}`;
   const early = (): UntilHit | null =>
-    (stop2 ? untilHit(bot, stop2.ids, UNTIL_DIG_RADIUS, false) : null);
+    (stop2 ? untilHit(bot, stop2.ids, UNTIL_DIG_RADIUS, ctx.playerVisionOnly === true) : null);
   /** 未到终点即受阻，分别报告实际挖掘位置、垫脚量和停止原因。 */
   const stop = (why: string): never => {
     throw new SkillBlocked(`${kind}没${arrive}:${why}`, facts());

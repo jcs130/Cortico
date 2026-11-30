@@ -49,8 +49,9 @@ export interface CheckMarkProbe {
 }
 
 export interface CheckWorld {
-  /** 世界坐标一格;区块没加载、读不到 → null */
+  /** 世界坐标一格；未加载或不可观测时返回 null。 */
   cell(x: number, y: number, z: number): CheckCell | null;
+  playerVisionOnly?: boolean;
   /** 背包现有:物品名 → 个数 */
   inventory(): ReadonlyMap<string, number>;
   /** 每个同名物品栈的附魔；未提供读取接口时，enchant 断言报告不可读取。 */
@@ -323,7 +324,8 @@ function unloadedTail(n: number): string {
 
 function evalAt(a: Extract<CheckAssert, { kind: 'at' }>, world: CheckWorld): CheckResult {
   const cell = world.cell(a.at[0], a.at[1], a.at[2]);
-  if (!cell) return { verdict: 'unknown', text: `${posText(a.at)} 区块没加载,走近再对` };
+  if (!cell) return { verdict: 'unknown', text: `${posText(a.at)} `
+    + (world.playerVisionOnly ? '尚不可见，换个位置再核验' : '区块没加载,走近再对') };
   const actual = idOf(cell.state);
   const hit = AIR_IDS.has(a.is) ? AIR_IDS.has(actual) : actual === a.is;
   if (hit) return { verdict: 'ok', text: `${posText(a.at)} 是${zhName(a.is)}` };
@@ -341,15 +343,28 @@ function evalCount(a: Extract<CheckAssert, { kind: 'count' }>, world: CheckWorld
   });
   const bad: string[] = [];
   const okBits: string[] = [];
+  const uncertain: string[] = [];
   for (const want of a.want) {
     const actual = AIR_IDS.has(want.id)
       ? [...tally].filter(([id]) => AIR_IDS.has(id)).reduce((n, [, c]) => n + c, 0)
       : tally.get(want.id) ?? 0;
     const line = `${zhName(want.id)} ${actual}(要 ${compareText(want)})`;
-    if (compareHolds(want, actual)) okBits.push(line);
+    if (world.playerVisionOnly && unloaded > 0) {
+      const upper = actual + unloaded;
+      const range = `${zhName(want.id)}可见 ${actual}，总数最多 ${upper}(要 ${compareText(want)})`;
+      const impossible = want.op === '=' ? want.n < actual || want.n > upper
+        : want.op === '>=' ? upper < want.n : actual > want.n;
+      if (impossible) bad.push(range);
+      else if (want.op !== '=' && compareHolds(want, actual) && compareHolds(want, upper)) okBits.push(range);
+      else uncertain.push(range);
+    } else if (compareHolds(want, actual)) okBits.push(line);
     else bad.push(line);
   }
   const where = boxText(a.box);
+  if (world.playerVisionOnly && unloaded > 0) {
+    const verdict = bad.length > 0 ? 'bad' : uncertain.length > 0 ? 'unknown' : 'ok';
+    return { verdict, text: `${where} 里 ${[...bad, ...uncertain, ...okBits].join('、')}，${unloaded} 格未能观测` };
+  }
   if (bad.length > 0) {
     return { verdict: 'bad', text: `${where} 里 ${bad.join('、')}${unloadedTail(unloaded)}` };
   }

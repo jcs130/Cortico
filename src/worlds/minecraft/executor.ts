@@ -1280,6 +1280,7 @@ export interface TaskProgress {
 
 interface ExecutorOptions {
   getBot: () => Bot | null;
+  playerVisionOnly?: boolean;
   sendPlayerChat?: SkillContext['sendPlayerChat'];
   report: (r: TaskReport) => void;
   log: Logger;
@@ -2580,6 +2581,7 @@ export class Executor {
       return;
     }
     const ctx: SkillContext = {
+      playerVisionOnly: this.opts.playerVisionOnly,
       sendPlayerChat: this.opts.sendPlayerChat,
       aborted: () => flag.aborted || this.stopped || flag.epoch !== this.executionEpoch,
       abortedBy: () => flag.by ?? (this.stopped ? 'World 停止' : null),

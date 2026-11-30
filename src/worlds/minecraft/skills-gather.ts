@@ -34,6 +34,7 @@ import {
 import { compositionText, zhErrorText, zhThing } from './receipt.ts';
 import { UNTIL_TRAVEL_RADIUS, type UntilHit, untilBlockIds, untilHit, untilUnknownNote } from './until.ts';
 import { PLAYER_SLOTS } from './precheck.ts';
+import { observedBlockAt } from './player-observation.ts';
 import pathfinderPkg from 'mineflayer-pathfinder';
 
 const { goals } = pathfinderPkg;
@@ -1245,20 +1246,21 @@ export function probeAgeText(bot: Bot, c: Cell): string {
   return age ? `(age ${age.value}/${age.max})` : '';
 }
 
-/** probe.where 直接检查指定区域的区块数据，不经过视线闸；零匹配也明确回报。 */
+/** Returns matching observations without exposing unseen coordinates in player-vision mode. */
 export function probeWhereText(
   bot: Bot,
   call: Extract<SkillCall, { skill: 'probe' }>,
   where: readonly string[],
   pre: ReadonlyArray<{ c: Cell; name: string | null }>,
   unloaded: number,
+  playerVisionOnly = false,
 ): string {
   const want = untilBlockIds(bot, where);
   const names = blockNamesOf(bot, want.ids);
   const me = bot.entity.position;
   const found = new Map<string, Cell[]>();
   for (const e of pre) {
-    if (e.name === null || !names.has(e.name)) continue;
+    if (e.name === null || !names.has(e.name) || (playerVisionOnly && !observedBlockAt(bot, e.c))) continue;
     const list = found.get(e.name) ?? [];
     list.push(e.c);
     found.set(e.name, list);
@@ -1279,19 +1281,23 @@ export function probeWhereText(
   const entityLines = entityNames.map((n) => {
     const at = Object.values(bot.entities)
       .filter((e) => e?.name === n && e.position)
+      .filter(e => !playerVisionOnly || (e.position.distanceTo(me) <= 48 && canSeeEntity(bot, e)))
       .map((e) => e!.position.floored())
       .filter((p) => inShape.has(`${p.x},${p.y},${p.z}`));
     return at.length > 0
       ? `${zhEntity(n)}(实体)×${at.length}:${at.slice(0, PROBE_WHERE_SHOWN).map(cellText).join('、')}`
-      : `${zhEntity(n)}是实体,不在区块方块数据里;客户端收到的实体里这片范围没有它(服务端只发来离自己一定距离内的实体)`;
+      : playerVisionOnly ? `这片范围没有看见${zhEntity(n)}`
+        : `${zhEntity(n)}是实体,不在区块方块数据里;客户端收到的实体里这片范围没有它(服务端只发来离自己一定距离内的实体)`;
   });
   const head = `探查${SHAPE_ZH[call.shape]}(共 ${pre.length} 格)里点名的那几样`;
-  const body = lines.length > 0 ? `: ${lines.join(';')}` : entityNames.length > 0 ? ':方块一样都没有' : ':一样都没有';
+  const body = lines.length > 0 ? `: ${lines.join(';')}`
+    : playerVisionOnly ? ':没有看见匹配的方块' : entityNames.length > 0 ? ':方块一样都没有' : ':一样都没有';
   const miss = names.size === 0 && entityNames.length === 0 ? '(点名的这几样一个都认不出来)' : '';
   const ents = entityLines.length > 0 ? `;${entityLines.join(';')}` : '';
   const unknownNote = unknown.length > 0 ? `(where 里的 ${unknown.join('、')} 认不出来,这几样没算进去)` : '';
   const tail = unloaded > 0 ? `。${unloaded} 格区块没加载,那几格没读到` : '';
-  return `${head}${miss}${body}${ents}${unknownNote}${tail}。这一档直接读区块,不受遮挡与视线限制`;
+  return `${head}${miss}${body}${ents}${unknownNote}${tail}。`
+    + (playerVisionOnly ? '只报告当前可见对象，遮挡或超出视距的内容未知' : '这一档直接读区块,不受遮挡与视线限制');
 }
 
 /**
@@ -1305,11 +1311,11 @@ export async function skillProbe(bot: Bot, call: Extract<SkillCall, { skill: 'pr
     bot, call.shape, call.anchors, call.fill, locating ? PROBE_WHERE_CELL_CAP : PROBE_CELL_CAP,
   );
   const pre = cells.map((c) => {
-    const b = blockAtCell(bot, c);
+    const b = ctx.playerVisionOnly && !locating ? observedBlockAt(bot, c) : blockAtCell(bot, c);
     return { c, name: b?.name ?? null };
   });
   const unloaded = pre.filter((e) => e.name === null).length;
-  if (call.where !== undefined && locating) return probeWhereText(bot, call, call.where, pre, unloaded);
+  if (call.where !== undefined && locating) return probeWhereText(bot, call, call.where, pre, unloaded, ctx.playerVisionOnly);
 
   const memo = ctx.probeMemo;
   const geoKey = fnv32(`${call.shape}|${cells.map((c) => `${c.x},${c.y},${c.z}`).join(';')}`);
@@ -1329,18 +1335,21 @@ export async function skillProbe(bot: Bot, call: Extract<SkillCall, { skill: 'pr
     const listed = pre.filter((e) => e.name !== null && !AIR_NAMES.has(e.name));
     const airCells = pre.filter((e) => e.name !== null && AIR_NAMES.has(e.name)).map((e) => e.c);
     if (listed.length === 0) {
-      lines.push(`${head}: 全是空气。`);
+      lines.push(unloaded === cells.length ? `${head}: 无可确认读数。`
+        : `${head}: ${unloaded > 0 ? '可确认的格是空气' : '全是空气'}。`);
     } else {
-      const airTail = airCells.length > 0 ? `;其余 ${airCells.length} 格是空气` : '';
+      const airTail = airCells.length > 0 ? `;${unloaded === 0 ? '其余 ' : ''}${airCells.length} 格是空气` : '';
       lines.push(`${head},逐格: ${listed.map((e) => `(${e.c.x},${e.c.y},${e.c.z}):${zhName(e.name!)}${probeAgeText(bot, e.c)}`).join('、')}${airTail}。`);
     }
-    pushPocketLine(bot, lines, cells, airCells);
+    if (!ctx.playerVisionOnly) pushPocketLine(bot, lines, cells, airCells);
   } else {
-    const reading = readRegion(bot, cells);
+    const reading = readRegion(bot, ctx.playerVisionOnly ? pre.filter(e => e.name !== null).map(e => e.c) : cells);
     lines.push(`${head}: ${compositionText(reading)}。`);
-    pushPocketLine(bot, lines, cells, reading.air);
+    if (!ctx.playerVisionOnly) pushPocketLine(bot, lines, cells, reading.air);
   }
-  if (unloaded > 0) lines.push(`${unloaded} 格区块没加载,没读到。`);
+  if (unloaded > 0) lines.push(ctx.playerVisionOnly
+    ? `${unloaded} 格受遮挡、超出视距或区块未加载，内容未知。`
+    : `${unloaded} 格区块没加载,没读到。`);
   const text = lines.join('');
   if (memo) memo.last = { key: geoKey, hash: readHash, count: 1, summary: lines[0] };
   return text;

@@ -3,6 +3,8 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { V, makeExecutorOn, waitUntil } from './executor-harness.ts';
+import { skillProbe } from '../../../src/worlds/minecraft/skills-gather.ts';
+import type { SkillContext } from '../../../src/worlds/minecraft/skill-context.ts';
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
@@ -149,6 +151,26 @@ describe('probe 的 where 档:封在结构里的东西', () => {
     }]);
     await waitUntil(() => reports.length === 1, 15_000);
     expect(reports[0].text).toMatch(/下界砖块×\d{2,},最近的 /);
+  });
+});
+
+describe('玩家视线模式', () => {
+  it('从点名和普通探查中排除挡住的矿；出了视线后可确认', async () => {
+    const bot = worldBot({
+      '1,65,0': 'stone', '2,65,0': 'iron_ore', '0,65,2': 'copper_ore',
+    }, { x: 0.5, y: 64, z: 0.5 }, { blind: new Set(['iron_ore']) });
+    const ctx = { playerVisionOnly: true, aborted: () => false } as SkillContext;
+    const region = { skill: 'probe' as const, shape: 'box' as const, anchors: [[0, 65, 0], [2, 65, 2]] as [[number, number, number], [number, number, number]] };
+    const located = await skillProbe(bot as never, { ...region, where: ['#ores'] }, ctx);
+    const plain = await skillProbe(bot as never, region, ctx);
+    for (const text of [located, plain]) {
+      expect(text).toContain('铜矿');
+      expect(text).not.toContain('铁矿');
+      expect(text).not.toContain('2,65,0');
+    }
+    expect(plain).toContain('内容未知');
+    bot.canSeeBlock = () => true;
+    await expect(skillProbe(bot as never, { ...region, where: ['#ores'] }, ctx)).resolves.toContain('铁矿');
   });
 });
 

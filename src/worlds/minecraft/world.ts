@@ -25,6 +25,7 @@ import { serverLoginSetup } from './server-login.ts';
 import { randomUUID } from 'node:crypto';
 import { loadConnectedServices, type VoiceBlob } from './connected-services.ts';
 import { viewerAdmission, viewerBody, viewerPhase, viewerTaskReport, type ViewerPhase } from './viewer-activity.ts';
+import { observedBlockAt } from './player-observation.ts';
 import { createConnectedWorker } from './connected-worker.ts';
 import { SkillBlocked } from './skill-context.ts';
 import {
@@ -132,7 +133,7 @@ import {
   ESCAPE_TP_MS, SET_SPAWN_TRANSLATE, normalizeDimension, playerDatPath, readPlayerDatFile, runEscape,
   spawnAt, type SpawnTarget, type Vec3like,
 } from './escape.ts';
-import { minecraftConfigGroup, minecraftRhythmConfigGroup, minecraftClientConfigGroup, minecraftPlayerConfigGroup, type MinecraftConfigSection, type MinecraftServerMode, serverModeOf } from './config.ts';
+import { minecraftConfigGroup, minecraftRhythmConfigGroup, minecraftClientConfigGroup, minecraftPlayerConfigGroup, PLAYER_VISION_NOTICE, type MinecraftConfigSection, type MinecraftServerMode, serverModeOf } from './config.ts';
 import { sameTarget, targetAddress, type LinkPhase, type LinkTarget } from './link.ts';
 import type { Language } from '../../core/language.ts';
 import { text } from './strings.ts';
@@ -3213,7 +3214,7 @@ export class MinecraftWorld implements World {
     // 摄像机说明是一整段措辞,所以它住在自己的可编辑片段里——代码只决定用不用,
     // 措辞归人。前缀里不该有任何一句只存在于 .ts 里的话。
     return {
-      'minecraft.world': this.worldLine(),
+      'minecraft.world': this.worldLine() + (this.cfg.playerVisionOnly ? PLAYER_VISION_NOTICE : ''),
       'minecraft.explored': this.explored.summary(normalizeDimension(this.bridge?.bot?.game?.dimension)),
       // 上下文截断时读取当前非默认设置，同时注明被蓝图预留收口的垫脚料。
       'minecraft.policy': renderPolicyEnv(this.policy.get(), false, this.blueprintHeldScaffold()),
@@ -3763,6 +3764,7 @@ export class MinecraftWorld implements World {
 
     this.executor = new Executor({
       getBot: () => this.bridge?.bot ?? null,
+      playerVisionOnly: this.cfg.playerVisionOnly,
       sendPlayerChat: this.voice ? text => {
         const result = this.sendConnectedChat({text});
         if (result.failed) throw new SkillBlocked(result.text);
@@ -4352,6 +4354,7 @@ export class MinecraftWorld implements World {
   private blockPeek(bot: NonNullable<Bridge['bot']>): BlockPeek {
     return (p) => {
       try {
+        if (this.cfg.playerVisionOnly) return observedBlockAt(bot, { x: Math.floor(p[0]), y: Math.floor(p[1]), z: Math.floor(p[2]) })?.name ?? null;
         return bot.blockAt(new Vec3(p[0] + 0.5, p[1] + 0.5, p[2] + 0.5))?.name ?? null;
       } catch {
         return null; // 核验不许成为故障源:读不出来就当没加载
@@ -4373,7 +4376,7 @@ export class MinecraftWorld implements World {
     const world = this.checkWorld(bot);
     const parsed = parseChecks(args, world.knowsBlock);
     if ('error' in parsed) return `[mc_check 失败] ${parsed.error}`;
-    return renderChecks(parsed, world);
+    return (this.cfg.playerVisionOnly ? '仅核验当前可见格，遮挡或超出视距按未知处理。\n' : '') + renderChecks(parsed, world);
   }
 
   /**
@@ -4384,9 +4387,11 @@ export class MinecraftWorld implements World {
     const registry = (bot.registry as { blocksByName?: Record<string, unknown> } | undefined)?.blocksByName;
     const peek = this.blockPeek(bot);
     return {
+      playerVisionOnly: this.cfg.playerVisionOnly,
       cell: (x, y, z) => {
         try {
-          const b = bot.blockAt(new Vec3(x + 0.5, y + 0.5, z + 0.5));
+          const b = this.cfg.playerVisionOnly ? observedBlockAt(bot, { x, y, z })
+            : bot.blockAt(new Vec3(x + 0.5, y + 0.5, z + 0.5));
           if (!b) return null;
           const raw = typeof b.getProperties === 'function'
             ? (b.getProperties() as Record<string, unknown>)

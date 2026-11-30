@@ -883,7 +883,7 @@ const SEE_THROUGH_BLOCKS = new Set([
 ]);
 
 /** 这块方块挡不挡视线;`SEE_THROUGH_BLOCKS` 之外按碰撞形状判。 */
-function blocksSight(name: string | null | undefined): boolean {
+export function blocksSight(name: string | null | undefined): boolean {
   return name != null && !SEE_THROUGH_BLOCKS.has(name);
 }
 

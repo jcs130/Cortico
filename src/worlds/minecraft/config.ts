@@ -2,6 +2,8 @@ import type { ConfigGroup } from '../../core/types.ts';
 import type { Language } from '../../core/language.ts';
 import { text } from './strings.ts';
 
+export const PLAYER_VISION_NOTICE = '\n用玩家视线核实资源与生物。旧版区块探查得到的隐蔽矿位仅保留为历史，现场看见矿面后再选目标。隔挡的敌人可按受击来源或粗略方位换位观察。';
+
 export const MINECRAFT_DEFAULTS = {
   // enabled 由Persona的装配层显式开启。
   enabled: false,
@@ -13,6 +15,7 @@ export const MINECRAFT_DEFAULTS = {
   /** 可选的账号绑定文件，空时按原有方式进入服务器。 */
   serverLoginFile: '',
   connectedServicesProfileFile: '',
+  playerVisionOnly: false,
   controlMode: 'direct' as 'direct' | 'worker',
   /** 游戏内用户名(offline 模式直接生效) */
   username: 'corti',
@@ -189,6 +192,7 @@ export interface MinecraftConfigSection {
   port: number;
   serverLoginFile?: string;
   connectedServicesProfileFile?: string;
+  playerVisionOnly?: boolean;
   controlMode?: 'direct' | 'worker';
   worker?: {model:string;modelUrl:string;modelSecret?:string;reasoningEffort?:'none'|'minimal'|'low'|'medium'|'high'|'xhigh'};
   username: string;
@@ -264,6 +268,11 @@ export function minecraftConfigGroup(language: Language): ConfigGroup {
         'worlds.minecraft.connectedServicesProfileFile': {
           type: 'string', title: language === 'zh' ? '观战与语音档案' : 'Viewer and voice profile',
           description: language === 'zh' ? '已有游戏档案的绝对路径，重载后生效。' : 'Absolute path to the game profile. Reload to apply.', 'x-hot': false,
+        },
+        'worlds.minecraft.playerVisionOnly': {
+          type: 'boolean', 'x-hot': false,
+          title: language === 'zh' ? '玩家视线限制' : 'Player line of sight',
+          description: language === 'zh' ? '探查、核验与挖掘早停只报告视线能确认的对象。' : 'Restrict scouting, checks and early mining stops to visible observations.',
         },
         'worlds.minecraft.controlMode': {
           type: 'string', enum: ['direct', 'worker'], title: language === 'zh' ? '游戏执行模式' : 'Game control mode', 'x-hot': false,

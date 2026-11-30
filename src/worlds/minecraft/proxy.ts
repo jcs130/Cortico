@@ -16,7 +16,7 @@ import type {
   ToolOutcome,
 } from '../../core/types.ts';
 import { COGNITION_ABSENT, minecraftPanelDecls, minecraftStorageDecls, MINECRAFT_TOOL_DECLS, type MinecraftWorldOptions } from './world.ts';
-import { minecraftClientConfigGroup, minecraftConfigGroup, minecraftPlayerConfigGroup, minecraftRhythmConfigGroup, serverModeOf } from './config.ts';
+import { minecraftClientConfigGroup, minecraftConfigGroup, minecraftPlayerConfigGroup, minecraftRhythmConfigGroup, PLAYER_VISION_NOTICE, serverModeOf } from './config.ts';
 import { pick, type Language } from '../../core/language.ts';
 import { text } from './strings.ts';
 import type {
@@ -110,7 +110,8 @@ export class MinecraftWorldProxy implements World {
     const { cfg } = this.opts;
     const local = serverModeOf(cfg.serverMode, cfg.local.serverDir) === 'local';
     return {
-      'minecraft.world': this.worldLineCache ?? worldEnvLine(worldIdentityOf(local ? cfg.local.serverDir : '', `${cfg.host}:${cfg.port}`)),
+      'minecraft.world': (this.worldLineCache ?? worldEnvLine(worldIdentityOf(local ? cfg.local.serverDir : '', `${cfg.host}:${cfg.port}`)))
+        + (cfg.playerVisionOnly ? PLAYER_VISION_NOTICE : ''),
       'minecraft.explored': renderExploredLedger(loadExplored(this.storageFileOf('minecraft-explored'))),
       'minecraft.policy': renderPolicyEnv(loadPolicy(this.storageFileOf('minecraft-policy'))),
       'minecraft.camera': this.opts.cfg.client.enabled

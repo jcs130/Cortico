@@ -1204,8 +1204,8 @@ const SKILLS: readonly SkillSpec[] = [
                                                  逐格报「(x,y,z):方块」,作物带 age。圈哪片由你定
 {"skill":"probe","shape":"box","anchors":[[-40,40,-120],[-8,60,-88]],"where":["spawner","#chests"]}
                                                  加 "where" = 只报这几样在这片里的坐标(按远近,每样最多 ${PROBE_WHERE_SHOWN} 处)。
-                                                 这一档直接读区块,不看视线也不管挡没挡着 —— 封在结构里的刷怪笼、
-                                                 埋着的箱子、矿脉走这条;find 只看得见明面上的东西。名单认 ${UNTIL_CATEGORY_DOC}`,
+                                                 玩家视线模式只报当前能看到的对象。遮挡或未加载的格未知。
+                                                 名单认 ${UNTIL_CATEGORY_DOC}`,
     parse: parseShaped('probe'),
     fields: [
       {
@@ -1219,8 +1219,8 @@ const SKILLS: readonly SkillSpec[] = [
       },
       { key: 'fill', kind: 'enum', values: ['solid', 'outline', 'edges'], error: 'fill 只认 solid/outline/edges', doc: '只对 box 有意义' },
       {
-        key: 'where', kind: 'names', hint: `方块英文 id 或类别 ${UNTIL_CATEGORY_DOC};实体 id 按收到的实体表报`,
-        doc: '只报这几样在这片里的坐标(不看视线)',
+        key: 'where', kind: 'names', hint: `方块或实体英文 id，或类别 ${UNTIL_CATEGORY_DOC}`,
+        doc: '只报这几样在这片里的坐标；玩家视线模式会过滤遮挡',
       },
     ],
   },
