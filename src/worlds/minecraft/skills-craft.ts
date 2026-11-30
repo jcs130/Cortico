@@ -11,7 +11,7 @@ import { gridText, zhErrorText } from './receipt.ts';
 import {
   CRAFT_SETTLE_MS, INVENTORY_SLOTS, awaitCraftGain, invCount, invCountById, invGains,
   invItemNamed, invSnapshot, invVariantGains, invVariantSnapshot,
-  namedLike, noSuchItem, offHandItem,
+  namedLike, noSuchItem, offHandItem, playerInvIn,
 } from './inventory.ts';
 import { CRAFTING_STATION, ensureStation, type Station } from './placement.ts';
 import {
@@ -92,8 +92,6 @@ export async function skillCraft(
     return raw ? zhName(raw) : `#${id}`;
   };
   const registry = bot.registry;
-  const tableDef = registry.blocksByName['crafting_table'];
-  const tableNear = bot.findBlocks({ matching: tableDef.id, maxDistance: 32, count: 1 });
 
   let recipe: CraftRecipeLike;
   let label: string;
@@ -129,6 +127,22 @@ export async function skillCraft(
     recipe = ready;
   }
 
+  const needs = craftNeeds(recipe);
+  if (call.grid && !(bot.currentWindow ?? bot.inventory).selectedItem) {
+    const have = new Map<number, number>();
+    for (const item of playerInvIn(bot, bot.currentWindow).items()) {
+      have.set(item.type, (have.get(item.type) ?? 0) + item.count);
+    }
+    const short = [...needs].filter(([id, need]) => (have.get(id) ?? 0) < need);
+    if (short.length > 0) {
+      throw new SkillBlocked(
+        `合成 ${label}: 第一次摆格缺材料（${short.map(([id, need]) => `${nameOf(id)}需 ${need}、有 ${have.get(id) ?? 0}`).join('，')}），未动合成格。`,
+      );
+    }
+  }
+
+  const tableDef = registry.blocksByName['crafting_table'];
+  const tableNear = recipe.requiresTable ? bot.findBlocks({ matching: tableDef.id, maxDistance: 32, count: 1 }) : [];
   const times = call.grid
     ? call.count
     : Math.ceil(call.count / Math.max(1, recipe.result.count));
@@ -141,7 +155,7 @@ export async function skillCraft(
     data: {
       grid: call.grid ?? null, expect: call.item ?? null, count: call.count, times,
       requiresTable: recipe.requiresTable, tableNearby: tableNear.length > 0,
-      needs: [...craftNeeds(recipe)].map(([id, n]) => ({ item: nameOf(id), per: n })),
+      needs: [...needs].map(([id, n]) => ({ item: nameOf(id), per: n })),
     },
   });
 
@@ -181,9 +195,12 @@ export async function skillCraft(
         await bot.craft(recipe as never, 1, recipe.requiresTable ? table ?? undefined : undefined);
       } catch (err) {
         const msg = zhErrorText((err as Error).message);
+        const next = call.grid && (err as NodeJS.ErrnoException).code === 'CRAFT_RESULT_MISSING'
+          ? ['想做原版物品，可用 craft 的 item 指定产物英文 ID 和目标数量，让配方表选材料。自定义配方请先核对本服摆法。']
+          : [];
         throw new SkillBlocked(
           n === 0 ? `合成 ${label}: ${msg}` : `合成 ${label} 做到第 ${n + 1} 次时: ${msg}。${doneSoFar()}`,
-          [], 'server',
+          next, 'server',
         );
       }
       if (targetId !== null && beforeOne !== null) {

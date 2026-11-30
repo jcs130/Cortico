@@ -86,7 +86,7 @@ export type ArmorSlot = (typeof ARMOR_SLOTS)[number];
 
 /** 一步技能:动作参数,外加边界声明(StepBounds)。 */
 export type SkillCall = StepBounds & (
-  | { skill: 'goto'; at: Anchor; dimension?: string; groundY?: true; dryRun?: boolean }
+  | { skill: 'goto'; at: Anchor; dimension?: string; groundY?: true; exact?: boolean; dryRun?: boolean }
   | { skill: 'transit'; at: Anchor }
   | { skill: 'goto_player'; name: string }
   | { skill: 'follow'; name: string }
@@ -407,6 +407,12 @@ const LEAD_TOL = { lo: 1, hi: 16, def: 3 } as const;
 function parseGoto(c: Record<string, unknown>, at: string, marks?: MarkLookup): ParseResult {
   // [x,z] 两分量 = 按地表落脚;y 在执行那一刻按 (x,z) 的最高实心块解
   const flat = Array.isArray(c.at) && c.at.length === 2;
+  if (c.exact !== undefined && typeof c.exact !== 'boolean') {
+    return { error: `${at} goto 的 exact 要布尔值` };
+  }
+  if (flat && c.exact === true) {
+    return { error: `${at} goto 的 exact 需要完整 [x,y,z] 落脚格` };
+  }
   const to = anchorOf(flat ? [(c.at as unknown[])[0], 0, (c.at as unknown[])[1]] : c.at, marks);
   if (!to) {
     return {
@@ -419,6 +425,7 @@ function parseGoto(c: Record<string, unknown>, at: string, marks?: MarkLookup): 
       skill: 'goto', at: to,
       ...(str(c.dimension) ? { dimension: normalizeDimension(str(c.dimension)) } : {}),
       ...(flat ? { groundY: true as const } : {}),
+      ...(c.exact === true ? { exact: true } : {}),
       ...(c.dryRun === true ? { dryRun: true } : {}),
     },
   };
@@ -1001,6 +1008,7 @@ const SKILLS: readonly SkillSpec[] = [
     doc: `{"skill":"goto","at":[100,-20],"dimension":"overworld"} 去坐标。dimension 是当前维度前置条件,不符就不动。
                                                  **只写 [x,z] = 按那儿的地表落脚**(区块没加载会照实受阻)。
                                                  at 也收 mc_map 的路标名:{"skill":"goto","at":"家"}。
+                                                 默认允许到坐标的一格邻格。需要踩准完整脚格时加 exact:true，例如 at:[100,64,-20]。
                                                  赶路会自己挖方块/搭方块开路`,
     parse: parseGoto,
     fields: [
@@ -1011,6 +1019,7 @@ const SKILLS: readonly SkillSpec[] = [
         doc: '只写 [x,z] = 按那儿的地表落脚;给字符串 = mc_map 路标名',
       },
       { key: 'dimension', kind: 'string', doc: '可选的当前维度前置条件(overworld/the_nether/the_end)' },
+      { key: 'exact', kind: 'flag', doc: '精确到实际脚格，需要完整 [x,y,z] 或路标' },
       { key: 'dryRun', kind: 'flag' },
     ],
   },
@@ -1318,14 +1327,15 @@ const SKILLS: readonly SkillSpec[] = [
   },
   {
     name: 'craft',
-    doc: `{"skill":"craft","grid":[["charcoal"],["stick"]],"count":4}
-                                                 **自己摆合成格**:grid 是按行写的名字二维数组,空位写 null。
-                                                 2 行 2 列以内徒手就能做,更大要工作台。产出槽出什么算什么。
-{"skill":"craft","item":"wooden_pickaxe","count":1}
-                                                 也可以只写 item,按游戏自带的配方表摆。**中间材料不会自动补**。
+    doc: `{"skill":"craft","item":"stone_pickaxe","count":1}
+                                                 原版物品直接填产物 item，由游戏配方表选摆法；count 是所需产量。
+                                                 中间材料分步做，例如先做 oak_planks，再做 stick，再做 stone_pickaxe。
                                                  够得着的工作台直接用;够不着就放一个自己带的,包里没有才走去现成的。
                                                  下界合金装备(netherite_sword 等)走锻造台:每件要下界合金升级模板、
-                                                 同种钻石件、下界合金锭各 1 个,钻石件的附魔与耐久跟到产物上`,
+                                                 同种钻石件、下界合金锭各 1 个,钻石件的附魔与耐久跟到产物上。
+{"skill":"craft","grid":[["charcoal"],["stick"]],"count":1}
+                                                 grid 供已知摆法和本服自定义配方实试，按行写物品，空位写 null；
+                                                 2×2 以内徒手，较大用工作台。count 是摆放次数，产物以服务端槽为准。`,
     parse: parseCraft,
     fields: [
       { key: 'item', kind: 'string', doc: '按游戏配方表摆;与 grid 二选一' },

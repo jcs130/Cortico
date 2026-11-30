@@ -590,10 +590,10 @@ export function surveyFromDiff(diff: BlueprintDiff): BlueprintSurvey {
   };
 }
 
-/** 冲突格按同一 y/z 上相邻的 x 合成线段，每段不超过 excavate 的一单上限。 */
+/** 从上往下清理，每段仅包含同一 y/z 上相邻的冲突格。 */
 export function conflictRuns(conflicts: readonly BlueprintConflict[]): Array<[PositionXYZ, PositionXYZ]> {
   const positions = [...new Map(conflicts.map((entry) => [entry.pos.join(','), entry.pos])).values()]
-    .sort((left, right) => left[1] - right[1] || left[2] - right[2] || left[0] - right[0]);
+    .sort((left, right) => right[1] - left[1] || left[2] - right[2] || left[0] - right[0]);
   const runs: Array<[PositionXYZ, PositionXYZ]> = [];
   for (const pos of positions) {
     const last = runs[runs.length - 1];
@@ -632,6 +632,7 @@ export async function clearBlueprintConflicts(
     }, {
       ...ctx,
       progress: undefined,
+      partial: undefined,
       batch: undefined,
       noLight: true,
     }));

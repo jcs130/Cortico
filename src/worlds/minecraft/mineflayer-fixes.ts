@@ -1287,7 +1287,9 @@ async function craftOnce(
     const per = new Map<number, number>();
     for (const id of plan.values()) per.set(id, (per.get(id) ?? 0) + 1);
     const laid = [...per].map(([id, n]) => `${itemLabel(bot, id)}×${n}`).join('、');
-    throw new Error(`材料摆上去了(${laid}),等了 ${RESULT_WAIT_MS}ms 服务端没有给出产物`);
+    throw Object.assign(new Error(`材料摆上去了(${laid}),等了 ${RESULT_WAIT_MS}ms 服务端没有给出产物`), {
+      code: 'CRAFT_RESULT_MISSING',
+    });
   }
 
   await show?.beat('result'); // 产出槽在摄像机画面上亮一拍再收

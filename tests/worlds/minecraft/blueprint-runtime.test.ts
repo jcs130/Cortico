@@ -1318,6 +1318,45 @@ function execOn(bot: unknown, desk?: BlueprintDesk) {
   return { exec, reports };
 }
 
+describe('excavation with physical sight', () => {
+  it('clears an exposed target before reconsidering the nearer occluded target', async () => {
+    const bot = worldBot({ blocks: { '1,64,0': 'dirt', '2,64,0': 'dirt' } });
+    Object.assign(bot, {
+      cortiCanReachDig: (block: { position: Vec3 }) =>
+        block.position.x === 2 || bot.blockName('2,64,0') === 'air',
+    });
+    const { exec, reports } = execOn(bot);
+    exec.submit([{ skill: 'excavate', shape: 'box', anchors: [[1, 64, 0], [2, 64, 0]] }]);
+    await waitUntil(() => reports.length === 1);
+    expect(bot.dugAt).toEqual(['2,64,0', '1,64,0']);
+    expect(reports[0]).toMatchObject({ kind: 'done', text: expect.stringContaining('挖开了 2/2 块') });
+  });
+
+  it('reports partial progress and keeps permanently occluded targets intact', async () => {
+    const bot = worldBot({ blocks: { '1,64,0': 'dirt', '2,64,0': 'dirt' } });
+    Object.assign(bot, { cortiCanReachDig: (block: { position: Vec3 }) => block.position.x === 2 });
+    const { exec, reports } = execOn(bot);
+    exec.submit([{ skill: 'excavate', shape: 'box', anchors: [[1, 64, 0], [2, 64, 0]] }]);
+    await waitUntil(() => reports.length === 1);
+    expect(bot.dugAt).toEqual(['2,64,0']);
+    expect(bot.blockName('1,64,0')).toBe('dirt');
+    expect(reports[0]).toMatchObject({ kind: 'partial', text: expect.stringContaining('仍有 1 个目标格未确认清空') });
+  });
+
+  it('stops requesting new approaches in the same cut when approaches produce no confirmed dig', async () => {
+    const blocks = Object.fromEntries([1, 2, 3, 4, 5].map(x => [`${x},64,0`, 'dirt']));
+    const bot = worldBot({ blocks });
+    bot.canDigBlock = () => false;
+    bot.pathfinder.goto = vi.fn(async () => { throw new Error('No route'); });
+    const { exec, reports } = execOn(bot);
+    exec.submit([{ skill: 'excavate', shape: 'box', anchors: [[1, 64, 0], [5, 64, 0]] }]);
+    await waitUntil(() => reports.length === 1);
+    expect(bot.pathfinder.goto).toHaveBeenCalledTimes(2);
+    expect(bot.dugAt).toEqual([]);
+    expect(reports[0]).toMatchObject({ kind: 'blocked', text: expect.stringContaining('已尝试 2 个站位仍无新挖掘') });
+  });
+});
+
 describe('build 的蓝图形态', () => {
   it('没装载:不动工,回执指路', async () => {
     const { exec, reports } = execOn(worldBot(), fakeDesk([]));
@@ -1573,6 +1612,21 @@ describe('build 的蓝图形态', () => {
     expect(bot.blockName('0,64,0')).toBe('air');
     expect(bot.placedAt).toEqual([]);
     expect(reports[0].text).not.toContain('火把');
+  });
+
+  it('clears the exposed upper blueprint layer before the occluded lower layer', async () => {
+    const desk = fakeDesk([{
+      key: 'pit', site_mode: 'new', size_xyz: [1, 2, 1], axis_order: 'YZX',
+      palette: ['minecraft:air'], layers: [[[0]], [[0]]],
+    }]);
+    const bot = worldBot({ blocks: { '1,64,0': 'dirt', '1,65,0': 'dirt' } });
+    Object.assign(bot, { cortiCanReachDig: (block: { position: Vec3 }) =>
+      block.position.y === 65 || bot.blockName('1,65,0') === 'air' });
+    const { exec, reports } = execOn(bot, desk);
+    exec.submit([{ skill: 'build', blueprint: 'pit', at: [1, 64, 0], confirm: true }]);
+    await waitUntil(() => reports.length === 1);
+    expect(bot.dugAt).toEqual(['1,65,0', '1,64,0']);
+    expect(reports[0].kind).toBe('done');
   });
 
   /**
