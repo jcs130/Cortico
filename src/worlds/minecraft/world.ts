@@ -4120,6 +4120,7 @@ export class MinecraftWorld implements World {
     const parsed = services.sdk.playerChatLine(args);
     if ('error' in parsed) return { text: parsed.error, failed: true };
     let sent = false;
+    let artifact: string | undefined;
     const result = services.sdk.sendChat(bot, parsed.line, (line, send) => {
       send();
       sent = true;
@@ -4129,12 +4130,14 @@ export class MinecraftWorld implements World {
         protocol: 'agent-mc/chat-delivery/v1' as const, id: randomUUID(), sentAt: nowIso(this.timezone), status: 'sent' as const,
         ...visible, callId, boundary: 'client-transport' as const, recipientRead: 'unknown' as const,
       };
-      const artifact = this.voice?.publicChat(delivery);
+      artifact = this.voice?.publicChat(delivery);
       void this.host?.pushEvent({ ts: delivery.sentAt, source: this.id, type: 'minecraft.chat.sent', origin: 'internal',
         text: '[游戏文字发送回执]', meta: { chatDelivery: { ...delivery, ...(artifact ? {publicSpeechArtifactId: artifact} : {}) } } }, { deliver: false })
         .catch((error) => this.host?.log.warn('游戏文字回执保存失败', {error: String(error)}));
     });
-    return sent ? { text: result ?? '文字已发送，接收状态未知。' } : { text: result ?? '文字未发送。', failed: true };
+    if (!sent) return { text: result ?? '文字未发送。', failed: true };
+    return { text: (result ?? '文字已发送，接收状态未知。')
+      + (artifact ? `\n游戏语音请求 ${artifact} 已受理，可用 mc_svc status 查询。` : '') };
   }
 
   /** 一轮一答闸的账(见 round.ts);三个只读原语共用一本,各占一格 */

@@ -897,7 +897,7 @@ export function blocksSight(name: string | null | undefined): boolean {
  * 也不必替换那条久经考验的判据。
  */
 export function canSeeBlockAt(bot: any, p: { x: number; y: number; z: number }): boolean {
-  const block = bot.blockAt(p as never);
+  const block = bot.blockAt(p instanceof Vec3 ? p : new Vec3(p.x, p.y, p.z));
   if (block == null) return false;
   if (bot.canSeeBlock(block) === true) return true;
   const me = bot.entity;
