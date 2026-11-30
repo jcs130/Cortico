@@ -37,6 +37,7 @@ export interface ViewerCraftHooks {
 }
 interface ConnectedProfile {
   host: string; port: number; username: string; version: string;
+  server?: string; knowledge?: unknown;
   viewerAssetsDir?: string; viewerMaxSessions?: number; remoteTextures?: boolean;
   viewerSpeakerName?: string; viewerSpeechSourceId?: string;
   performanceBridge?: { module: string; endpoint: string };
@@ -54,6 +55,7 @@ interface ViewerSdk extends Partial<ViewerCraftHooks> {
 interface ServicesSdk {
   readonly SIMPLE_VOICE_CHAT_TOOL: Declaration;
   readonly MINECRAFT_CHAT_TOOL: Declaration;
+  minecraftLifeTool?(): ToolDef;
   IdleReadinessWakePolicy?: new () => IdleReadinessPolicy;
   installWorldIdentity(bot: Bot): unknown;
   readWorldIdentity?(bot: Bot): WorldObservation & { revision: number };
@@ -83,8 +85,14 @@ interface ServicesSdk {
   chatDeliveryMessage(text: string): Pick<VoiceDelivery, 'channel' | 'text' | 'to'> | null;
 }
 
+interface KnowledgeSdk {
+  KNOWLEDGE_TOOL?: Declaration;
+  queryMinecraftKnowledge?(args: Record<string, unknown>, version: string, config?: unknown,
+    signal?: AbortSignal, server?: string, bot?: Bot | null): Promise<Record<string, unknown>>;
+}
+
 export function loadConnectedServices(cfg: MinecraftConfigSection): {
-  profile: ConnectedProfile; sdk: ServicesSdk; viewerSdkUrl?: string;
+  profile: ConnectedProfile; sdk: ServicesSdk; knowledge: KnowledgeSdk; viewerSdkUrl?: string;
 } | undefined {
   const file = cfg.connectedServicesProfileFile;
   if (!file) return undefined;
@@ -92,10 +100,10 @@ export function loadConnectedServices(cfg: MinecraftConfigSection): {
   const root = process.env.CORTICO_MINECRAFT_SDK_ROOT;
   if (!root || !isAbsolute(root)) throw new Error('Minecraft connected services require CORTICO_MINECRAFT_SDK_ROOT');
   const sdkRequire = createRequire(join(root, 'package.json'));
-  const { loadMinecraftClientConfig } = sdkRequire('agent-mc-world/client') as {
+  const client = sdkRequire('agent-mc-world/client') as KnowledgeSdk & {
     loadMinecraftClientConfig(path: string): { cfg: ConnectedProfile };
   };
-  const { cfg: profile } = loadMinecraftClientConfig(file);
+  const { cfg: profile } = client.loadMinecraftClientConfig(file);
   if (profile.host !== cfg.host || profile.port !== cfg.port || profile.username !== cfg.username || profile.version !== cfg.version) {
     throw new Error('Minecraft connected services profile does not match the selected server, account and version');
   }
@@ -103,7 +111,7 @@ export function loadConnectedServices(cfg: MinecraftConfigSection): {
   const viewerSdkUrl = profile.viewerAssetsDir
     ? pathToFileURL(sdkRequire.resolve('agent-mc-world/extension')).href
     : undefined;
-  return { profile, sdk, viewerSdkUrl };
+  return { profile, sdk, knowledge: client, viewerSdkUrl };
 }
 
 /** The viewer imports its presentation state as ESM; publish to that same module instance. */
@@ -113,5 +121,11 @@ export async function loadConnectedViewerSdk(url: string): Promise<ViewerSdk> {
 
 export function connectedServicesToolDecls(cfg: MinecraftConfigSection): readonly Declaration[] {
   const services = loadConnectedServices(cfg);
-  return services?.profile.simpleVoiceChat?.enabled ? [services.sdk.SIMPLE_VOICE_CHAT_TOOL, services.sdk.MINECRAFT_CHAT_TOOL] : [];
+  if (!services) return [];
+  const { sdk, knowledge, profile } = services;
+  return [
+    ...(profile.simpleVoiceChat?.enabled ? [sdk.SIMPLE_VOICE_CHAT_TOOL, sdk.MINECRAFT_CHAT_TOOL] : []),
+    ...(knowledge.KNOWLEDGE_TOOL && knowledge.queryMinecraftKnowledge ? [knowledge.KNOWLEDGE_TOOL] : []),
+    ...(sdk.minecraftLifeTool ? [sdk.minecraftLifeTool()] : []),
+  ];
 }

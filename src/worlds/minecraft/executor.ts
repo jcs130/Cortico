@@ -1483,6 +1483,11 @@ export class Executor {
       || this.queue.some(task => task.steps.some(countsAsGameplayWork));
   }
 
+  get currentStep(): Readonly<SkillCall> | null {
+    const task = this.task;
+    return task?.steps[task.stepIndex] ?? null;
+  }
+
   status(): QueueStatus {
     const t = this.task;
     const p = this.opts.getBot()?.entity?.position;

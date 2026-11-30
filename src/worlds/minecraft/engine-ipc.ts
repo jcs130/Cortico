@@ -23,6 +23,7 @@ export interface EngineInit {
 /** 主 → 子:要回执的请求 */
 export type EngineRequest =
   | { kind: 'init'; init: EngineInit }
+  | { kind: 'performance-activity' }
   /** 主进程传入的轮序号；未知时为 null。 */
   | {
       kind: 'tool'; name: string; args: Record<string, unknown>; role: string;

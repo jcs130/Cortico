@@ -221,6 +221,7 @@ async function handleRequest(req: EngineRequest, requestId: number): Promise<unk
     return render ? await render() : null;
   }
   if (!mod) throw new Error('Minecraft 引擎还没 init');
+  if (req.kind === 'performance-activity') return mod.readPerformanceActivity();
   if (req.kind === 'tool') {
     const tool = mod.tools().find((t) => t.name === req.name);
     if (!tool) throw new Error(`未知工具「${req.name}」`);

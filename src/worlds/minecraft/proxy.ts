@@ -36,6 +36,7 @@ import { roundTokenOf } from './round.ts';
 import { loadExplored, renderExploredLedger } from './explored.ts';
 import { loadPolicy, renderPolicyEnv } from './policy.ts';
 import { worldEnvLine, worldIdentityOf } from './server-config.ts';
+import type { PerformanceActivity } from './performance-activity.ts';
 
 const ENV_PROMPT_FILE = fileURLToPath(new URL('./ENV_PROMPT.md', import.meta.url));
 const CAMERA_NOTE_FILE = fileURLToPath(new URL('./ENV_PROMPT_CAMERA.md', import.meta.url));
@@ -99,6 +100,17 @@ export class MinecraftWorldProxy implements World {
   onRunPhase({ state, round, enteredAt }: RunPhase): void {
     if (this.opts.cfg.connectedServicesProfileFile) {
       this.cast({ kind: 'viewer-phase', phase: { state, round, enteredAt } });
+    }
+  }
+
+  async readPerformanceActivity(): Promise<PerformanceActivity | null> {
+    if (!this.opts.cfg.performanceActivity?.enabled || !this.ready || this.stopping) return null;
+    try {
+      this.pushConfigIfChanged();
+      return await this.rpc({ kind: 'performance-activity' }, 800) as PerformanceActivity | null;
+    } catch {
+      // A missing sample is not authorization to start a performance.
+      return null;
     }
   }
 

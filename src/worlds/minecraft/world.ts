@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import type { EventEmitter } from 'node:events';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { Bot } from 'mineflayer';
 import type {
   World, WorldHost, WorldWebUiDecl, WorldPanelDecl, EventTag, StoragePart, ToolCallContext,
   ToolDef, ToolOutcome, TriggerMode,
@@ -26,6 +27,7 @@ import { randomUUID } from 'node:crypto';
 import { loadConnectedServices, loadConnectedViewerSdk, type IdleReadinessPolicy, type VoiceBlob } from './connected-services.ts';
 import { countsAsGameplayWork } from './skills.ts';
 import { viewerAdmission, viewerBody, viewerPhase, viewerTaskReport, type ViewerPhase } from './viewer-activity.ts';
+import { isTravelStep, type PerformanceActivity } from './performance-activity.ts';
 import { observedBlockAt } from './player-observation.ts';
 import { createConnectedWorker } from './connected-worker.ts';
 import { SkillBlocked } from './skill-context.ts';
@@ -3729,6 +3731,7 @@ export class MinecraftWorld implements World {
         serverHost: () => services.profile.host,
         blob: this.voiceBlob,
         deliver: (row, world) => {
+          this.lastPerformanceConversationAt = Date.now();
           void this.host?.pushEvent({
             source: this.id, type: 'minecraft.chat', origin: 'external', senderKey: row.speaker.uuid,
             ts: nowIso(this.timezone), text: `[附近语音] ${row.speaker.name}: ${row.text}`,
@@ -4114,15 +4117,36 @@ export class MinecraftWorld implements World {
 
   tools(): ToolDef[] {
     const native = this.nativeTools();
-    const sdk = this.connectedServices?.sdk;
+    const services = this.connectedServices;
+    const sdk = services?.sdk;
     const serviceTools = (sdk && this.voice ? [sdk.SIMPLE_VOICE_CHAT_TOOL, sdk.MINECRAFT_CHAT_TOOL] : []).map((decl): ToolDef => ({
       ...decl,
       handler: async (args, ctx) => decl.name === 'mc_svc'
         ? this.voice?.call(args, ctx.signal) ?? { text: '游戏语音尚未启用。', failed: true }
         : this.sendConnectedChat(args, ctx.callId),
     }));
-    if (!this.worker) return [...native, ...serviceTools];
-    return [...native, this.worker.tool, ...serviceTools];
+    const life = sdk?.minecraftLifeTool?.();
+    if (life) serviceTools.push(life);
+    const knowledge = services?.knowledge;
+    if (services && knowledge?.KNOWLEDGE_TOOL && knowledge.queryMinecraftKnowledge) {
+      const query = knowledge.queryMinecraftKnowledge;
+      serviceTools.push({ ...knowledge.KNOWLEDGE_TOOL, handler: async (args, ctx) => {
+        if (!this.servicesTargetMatches()) return { text: '已配置的资料包与当前服务器不一致。', failed: true };
+        const { version, knowledge, server } = services.profile;
+        try {
+          const bot = this.bridge?.connected ? this.bridge.bot : null;
+          const result = await query(args, bot?.version ?? version, knowledge, ctx.signal, server, bot);
+          if (this.connectedServices !== services || !this.servicesTargetMatches()) {
+            return { text: '查询期间服务器切换，请在当前连接重新查询。', failed: true };
+          }
+          return JSON.stringify(result);
+        } catch (error) {
+          return { text: `[mc_knowledge 失败] ${String(error)}`, failed: true };
+        }
+      } });
+    }
+    if (this.worker) native.push(this.worker.tool);
+    return [...native, ...serviceTools];
   }
 
   private servicesTargetMatches(): boolean {
@@ -5875,12 +5899,14 @@ export class MinecraftWorld implements World {
         return;
       }
       const mentioned = message.includes(this.chatName()) || message.includes(this.botName);
+      this.lastPerformanceConversationAt = Date.now();
       this.emit('minecraft.chat', `[MC] ${username}: ${message}`, mentioned, undefined, username);
     });
     bot.on('whisper', (username: string, message: string, _translate: unknown, jsonMsg: object) => {
       this.chatClaimed.add(jsonMsg);
       if (loginBridge?.isServerLoginEcho(message)) return;
       if (username === this.chatName()) return;
+      this.lastPerformanceConversationAt = Date.now();
       this.emit('minecraft.chat', `[MC 私聊] ${username}: ${message}`, true, undefined, username);
     });
     bot.on('playerJoined', (player: { username: string }) => {
@@ -6217,21 +6243,66 @@ export class MinecraftWorld implements World {
     if (this.idleInitiativePending) this.idleInitiativePending.valid = false;
   }
 
-  private idleInitiativeBody(now: number) {
+  private readyDirectBody() {
     const bot = this.bridge?.bot;
-    if (!this.cfg.idleInitiative?.enabled || this.cfg.controlMode === 'worker' || this.shuttingDown
-      || !this.host || !this.servicesTargetMatches() || !this.connectionGeneration || !this.bridge?.connected
-      || !bot?.entity || !Number.isFinite(bot.health) || bot.health <= 0 || !this.executor) return null;
+    if (this.cfg.controlMode === 'worker' || this.shuttingDown || !this.host
+      || !this.connectionGeneration || !this.bridge?.connected || !bot?.entity
+      || !Number.isFinite(bot.health) || bot.health <= 0) return null;
+    return bot;
+  }
+
+  private directBodyProtection(bot: Bot, now: number): boolean {
+    const entity = bot.entity as typeof bot.entity & { isInWater?: boolean; isInLava?: boolean };
+    return Boolean(this.combat?.active || this.reflexes?.envActive || now < this.escapeHoldUntil
+      || this.blueprintPlacementHolds > 0 || bot.currentWindow || bot.isSleeping
+      || bot.usingHeldItem || entity.isInWater || entity.isInLava);
+  }
+
+  private idleInitiativeBody(now: number) {
+    const bot = this.readyDirectBody();
+    if (!bot || !this.cfg.idleInitiative?.enabled || !this.servicesTargetMatches() || !this.executor) return null;
     const world = this.connectedServices?.sdk.readWorldIdentity?.(bot);
     const scope = JSON.stringify([this.connectionGeneration, world?.key ?? null, world?.revision ?? 0]);
     const queue = this.executor.status();
-    const entity = bot.entity as typeof bot.entity & { isInWater?: boolean; isInLava?: boolean };
-    const velocity = entity.velocity;
-    const busy = Boolean(queue.hold || this.executor.hasGameplayWork || this.combat?.active
-      || this.reflexes?.envActive || now < this.escapeHoldUntil || this.blueprintPlacementHolds > 0
-      || bot.currentWindow || bot.isSleeping || bot.usingHeldItem || entity.isInWater || entity.isInLava
+    const velocity = bot.entity.velocity;
+    const busy = Boolean(queue.hold || this.executor.hasGameplayWork || this.directBodyProtection(bot, now)
       || bot.pathfinder?.isMoving() || (velocity && Math.hypot(velocity.x, velocity.z) > 0.08));
     return { bot, scope, busy, queueEmpty: queue.running === null && queue.waiting.length === 0 };
+  }
+
+  /** Read-only performance input; the caller neither starts a task nor writes a game event. */
+  readPerformanceActivity(): PerformanceActivity | null {
+    if (!this.cfg.performanceActivity?.enabled) return null;
+    const now = Date.now();
+    const observed = { source: 'minecraft' as const, observedAt: now };
+    const bot = this.readyDirectBody();
+    const executor = this.executor;
+    if (!bot || !executor || (this.connectedServices && !this.servicesTargetMatches())) {
+      return { ...observed, mode: 'unavailable', activityId: 'unavailable', scopeId: 'unavailable' };
+    }
+
+    const queue = executor.status();
+    const velocity = bot.entity.velocity;
+    const moving = Boolean(velocity && Math.hypot(velocity.x, velocity.z) > 0.03);
+    const navigating = Boolean(bot.pathfinder?.isMoving());
+    const riding = (bot as Bot & { vehicle?: unknown }).vehicle != null;
+    const damageAt = Math.max(this.lastReflexHurtAt, this.lastDamageNoticeAt);
+    const needsAttention = bot.health <= this.cfg.reflex.fleeHealth
+      || this.directBodyProtection(bot, now) || !!queue.hold || (velocity?.y ?? 0) < -0.4
+      || now - damageAt < 12_000 || now - this.lastPerformanceConversationAt < 15_000
+      || (this.proximityBot === bot && Array.from(this.proximity).some(([id, state]) => {
+        const nearby = bot.entities[id]?.position;
+        return state.kind === 'hostile' && nearby && nearby.distanceTo(bot.entity.position) <= 8;
+      }));
+    let mode: PerformanceActivity['mode'] = 'busy';
+    if (!needsAttention) {
+      if (queue.running && moving && (navigating || riding) && isTravelStep(executor.currentStep)) mode = 'travel';
+      else if (!queue.running && !queue.waiting.length && !moving && !navigating && !riding) mode = 'idle';
+    }
+    const revision = this.connectedServices?.sdk.readWorldIdentity?.(bot).revision ?? 0;
+    const scopeId = `${this.connectionGeneration}:${revision}`;
+    const activityId = `${scopeId}:${queue.running?.id ?? mode}`;
+    return { ...observed, mode, activityId, scopeId };
   }
 
   private offerIdleInitiative(now: number): void {
@@ -6266,8 +6337,10 @@ export class MinecraftWorld implements World {
         this.lastIdleInitiativeDeliveredAt = at;
         const { x, y, z } = current.bot.entity.position;
         this.host?.log.info('Minecraft 身体空闲，交给主循环选择下一件事', { kind, scope: current.scope });
+        const options = this.connectedServices?.sdk.minecraftLifeTool
+          ? ' 想找新活动可查 mc_life。想建造可用 mc_blueprint，再用 mc_scout 试跑。' : '';
         return `[Minecraft] 当前游戏身体和动作队列空闲。我在 (${Math.floor(x)}, ${Math.floor(y)}, ${Math.floor(z)})，`
-          + `生命 ${current.bot.health}。可以选择现在就能推进的一件事；若确实要休息或等待，保留具体恢复条件。`;
+          + `生命 ${current.bot.health}。可以选择现在就能推进的一件事；若确实要休息或等待，保留具体恢复条件。${options}`;
       },
     }, { trigger: 'debounce' });
   }
@@ -6406,6 +6479,7 @@ export class MinecraftWorld implements World {
   private readonly chatClaimed = new WeakSet<object>();
   /** 最近一条动作栏文字及收到时刻 */
   private lastActionBar: { text: string; at: number } | null = null;
+  private lastPerformanceConversationAt = -Infinity;
 
   /**
    * 服务器系统消息与动作栏原文以 piggyback 进 minecraft.chat,随下一批投递,不单独唤醒。

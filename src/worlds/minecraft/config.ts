@@ -20,6 +20,7 @@ export const MINECRAFT_DEFAULTS = {
   playerVisionOnly: false,
   controlMode: 'direct' as 'direct' | 'worker',
   idleInitiative: { enabled: false },
+  performanceActivity: { enabled: false },
   /** 游戏内用户名(offline 模式直接生效) */
   username: 'corti',
   /**
@@ -200,6 +201,7 @@ export interface MinecraftConfigSection {
   playerVisionOnly?: boolean;
   controlMode?: 'direct' | 'worker';
   idleInitiative?: { enabled: boolean };
+  performanceActivity?: { enabled: boolean };
   worker?: {model:string;modelUrl:string;modelSecret?:string;reasoningEffort?:'none'|'minimal'|'low'|'medium'|'high'|'xhigh'};
   username: string;
   version: string;
@@ -346,6 +348,14 @@ export function minecraftRhythmConfigGroup(language: Language): ConfigGroup {
           description: language === 'zh'
             ? '用于直控。连接与身体状态允许时，将一次空闲读数交给主循环；选择由角色决定。需要已接通共享 Minecraft SDK。'
             : 'For direct control. Reports a body idle opportunity to the main loop when the connection and body are ready. Requires the connected Minecraft SDK.',
+          'x-hot': true,
+        },
+        'worlds.minecraft.performanceActivity.enabled': {
+          type: 'boolean',
+          title: language === 'zh' ? '提供当前行动状态给演出' : 'Share current body activity with performance',
+          description: language === 'zh'
+            ? '供演出读取空闲、赶路或忙碌状态。只读，不加入模型上下文。'
+            : 'Allows performance to read idle, travel, or busy state without adding to model context.',
           'x-hot': true,
         },
         'worlds.minecraft.world.tickSec': {
