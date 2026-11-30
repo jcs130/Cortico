@@ -23,6 +23,7 @@ import {
 import { LiveClient, type LivePhase, type LiveStatus } from './client.ts';
 import { BrowserLogin } from './login.ts';
 import { CoalescingBuffer, type CoalescingGroup } from './coalescing-buffer.ts';
+import { loadFastReply, type FastReply, type FastReplyMessage, type FastReplyReceipt } from './fast-reply.ts';
 import { giftFrameData } from './gift-frame.ts';
 import { normalize, type CountField, type GaugeField, type LiveEvent } from './normalize.ts';
 import { AgentAnnouncementStore } from './overlay/announcement.ts';
@@ -125,6 +126,7 @@ export interface BilibiliWorldOptions {
   timezone?: string;
   /** 自定义直播源；默认使用 LiveClient。 */
   source?: (handlers: LiveHandlers) => LiveSource;
+  fastReply?: typeof loadFastReply;
 }
 
 interface LiveSource {
@@ -274,6 +276,7 @@ export class BilibiliWorld implements World {
   private shutdownChecks: (language: Language) => readonly ShutdownExternalCheck[] = () => [];
   private lifecycleGeneration = 0;
   private readonly coalescing: CoalescingBuffer<PendingLiveEvent>;
+  private fastReply: FastReply | null = null;
   private readonly admission: AudienceAdmission;
   private eventWrites: Promise<void> = Promise.resolve();
   private pendingEventWrites = 0;
@@ -523,6 +526,14 @@ export class BilibiliWorld implements World {
       this.host = null;
       throw new Error('B 站直播间需要宿主提供候选投递能力');
     }
+    try {
+      this.fastReply = (this.opts.fastReply ?? loadFastReply)(
+        (receipt, messages) => this.pushFastReplyReceipt(receipt, messages),
+        (model, usage) => this.host?.reportUsage(usage, { model, label: 'B站·弹幕快速回复' }),
+      );
+    } catch {
+      host.log.warn('弹幕快速回复配置无效，沿用常规弹幕投递');
+    }
     if (!this.sessdata && !this.opts.source) {
       host.log.warn('未配置 worlds.bilibili.sessdata,将以匿名接入——观众 uid 会被服务端抹成 0');
     }
@@ -534,6 +545,8 @@ export class BilibiliWorld implements World {
 
   async stop(): Promise<void> {
     ++this.lifecycleGeneration;
+    this.fastReply?.setStream(null);
+    this.fastReply = null;
     this.login.cancel();
     this.coalescing.flush('stop');
 
@@ -708,6 +721,25 @@ export class BilibiliWorld implements World {
     this.observeAudience(item);
     this.note(item.text);
     const pending = { item, ts: nowIso(this.timezone) };
+    if (item.type === 'bilibili.danmaku' && item.senderKey && typeof item.meta?.body === 'string'
+      && this.fastReply?.offer({
+        senderKey: item.senderKey,
+        body: item.meta.body,
+        ts: pending.ts,
+        text: item.text,
+        meta: item.meta,
+        archive: async (batchId, duplicate) => {
+          const event = await host.pushEvent({
+            ts: pending.ts,
+            source: this.id,
+            type: item.type,
+            senderKey: item.senderKey,
+            text: item.text,
+            meta: { ...item.meta, fastReplyBatchId: batchId, ...(duplicate ? { duplicate: true } : {}) },
+          }, { deliver: false });
+          return event.cursor;
+        },
+      })) return;
     if (item.coalesce && item.trigger !== 'flush') {
       if (item.coalesce.kind === 'gift' && !item.senderKey) {
         this.coalescing.flush('barrier');
@@ -1132,6 +1164,42 @@ export class BilibiliWorld implements World {
       });
   }
 
+  private pushFastReplyReceipt(receipt: FastReplyReceipt, messages: readonly FastReplyMessage[]): void {
+    const host = this.host;
+    if (!host) return;
+    const sourceCursors = receipt.sources.flatMap(({ cursor }) => cursor === undefined ? [] : [cursor]);
+    const submitted = receipt.status === 'submitted';
+    const duplicate = receipt.status === 'duplicate';
+    const unknown = receipt.status === 'unknown';
+    const text = submitted
+      ? '[弹幕回复] 已提交直播播音，这批留言无需再次回复。'
+      : duplicate
+        ? '[弹幕回复] 同样的语音已有播音记录，这批留言无需再次回复。'
+        : unknown
+          ? '[弹幕回复] 播音提交结果未确认，请勿重复回复这批留言。'
+          : '[弹幕回复] 未提交直播播音。';
+    void host.pushEvent({
+      source: this.id,
+      ts: nowIso(this.timezone),
+      type: 'bilibili.fastreply',
+      text,
+      meta: { ...receipt, sourceCursors },
+    }, { deliver: submitted || duplicate || unknown, trigger: 'piggyback' })
+      .catch((error) => host.log.warn('弹幕快速回复回执写入失败', { err: String(error) }));
+    if (receipt.status !== 'fallback') return;
+    for (const [index, message] of messages.entries()) {
+      const cursor = receipt.sources[index].cursor;
+      void host.pushEvent({
+        source: this.id,
+        ts: message.ts,
+        type: 'bilibili.danmaku',
+        senderKey: message.senderKey,
+        text: message.text,
+        meta: { ...message.meta, ...(cursor === undefined ? {} : { sourceCursors: [cursor] }) },
+      }, { trigger: 'debounce' }).catch((error) => host.log.warn('弹幕快速回复回退失败', { err: String(error) }));
+    }
+  }
+
   private readonly projectAudienceCandidates: CandidateProjector = (sourceCandidates) => {
     this.admission.updateTuning(this.audienceTuning());
     const candidates: LiveAdmissionCandidate[] = sourceCandidates.map((source) => {
@@ -1199,6 +1267,9 @@ export class BilibiliWorld implements World {
     this.checkAnonymousLogin(status);
     this.trackFeedPhase(status.phase);
     const roomId = status.realRoomId ?? status.roomId;
+    this.fastReply?.setStream(status.phase === 'connected' && status.living && status.realRoomId !== null
+      ? `${roomId}/${status.liveStartedAt ?? 'current'}`
+      : null);
     // 首个有效房间状态仅建立基线；后续状态变化参与去重。
 
     if (status.realRoomId !== null) {

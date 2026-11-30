@@ -75,6 +75,7 @@ World 每 2 秒轮询登录状态，成功后取响应 `Set-Cookie` 里的 SESSD
 | `bilibili.gift` | flush / debounce | 金额 ≥ `worlds.bilibili.giftFlushYuan` 走 flush,低于它先过短窗归并再排常规合批 |
 | `bilibili.guard-renew` | debounce | 续费 |
 | `bilibili.danmaku` | debounce | 弹幕 |
+| `bilibili.fastreply` | piggyback | 异步播音提交结果，关联原弹幕与舞台动作 ID |
 | `bilibili.enter-guard` | debounce | 大航海成员的进场特效,`meta.guardLevel` 1 总督、2 提督、3 舰长 |
 | `bilibili.entry` | debounce | 其他观众的进场特效;没有特效的进场只计数 |
 | `bilibili.block` | debounce | 观众被禁言 |
@@ -90,6 +91,19 @@ World 每 2 秒轮询登录状态，成功后取响应 `Set-Cookie` 里的 SESSD
 进场、点赞和免费礼物累计次数；看过、在线、人气与粉丝数记录接收时的读数。它们在 World 内累积，经 `pushDeferred` 随下一批事件投递，并在渲染正文后清零。待投递期间不重复登记；超过 5 分钟未渲染时允许重新登记。
 
 `normalize.ts` 的 `IGNORED` 列出不投递的 cmd，包括运营挂件、连麦玩法、全站广播及自身语音转写。未识别的 cmd 仍按原名称计数，并显示在 WebUI。
+
+## 异步弹幕语音
+
+为正在直播且已连接的房间开启短对话。配置 `CORTICO_BILIBILI_COMMUNICATION_MODEL`、
+`CORTICO_BILIBILI_COMMUNICATION_REASONING`、`CORTICO_COMMUNICATION_URL`、
+`CORTICO_BILIBILI_REPLY_ALIASES`（逗号分隔的主播昵称），以及
+`CORTICO_BILIBILI_REPLY_STAGE_URL`（如 `http://127.0.0.1:18431`）。
+本机或局域网模型网关需要认证时，由 `CORTICO_COMMUNICATION_KEY_ENV` 指定凭据环境变量名。
+
+带稳定 UID 的点名及简短提问在 450 ms 内合批。模型只收到弹幕正文和批次内的临时说话人编号，
+原始 UID 和昵称留在事件库。回复通过本机 Avatar Stage 播音，使用舞台已有音色和实际播放回执。
+舞台忙时沿用普通投递，舞台接收结果不明时保留原请求编号并避免重复提交。
+事件里的 `submitted` 仅表示舞台受理，是否播放以对应舞台动作回执为准。
 
 ## 相同消息归并
 

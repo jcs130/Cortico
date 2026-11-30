@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { Vec3 } from 'vec3';
 import type { WorldHost } from '../../../src/core/types.ts';
 import { MINECRAFT_DEFAULTS, type MinecraftConfigSection } from '../../../src/worlds/minecraft/config.ts';
 import { countsAsGameplayWork } from '../../../src/worlds/minecraft/skills.ts';
@@ -12,6 +13,10 @@ function setup() {
   const worldIdentity = { key: 'fixture:valley', revision: 1 };
   const bot = {
     health: 20, isSleeping: false, usingHeldItem: false, currentWindow: null as object | null,
+    time: { timeOfDay: 0 }, game: { dimension: 'overworld' },
+    findBlocks: vi.fn<() => Vec3[]>().mockReturnValue([]),
+    blockAt: vi.fn(), canSeeBlock: vi.fn().mockReturnValue(true),
+    world: { raycast: () => null },
     entity: { position: { x: -2.1, y: 64, z: 1.7 }, velocity: { x: 0, z: 0 }, isInWater: false, isInLava: false },
   };
   const bridge = { bot, connected: true };
@@ -35,7 +40,10 @@ function setup() {
   return { bot, bridge, cfg, worldIdentity, queue, executor, policy, deferred, tick, render, mockHost, sut };
 }
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
 
 it('posts one internal decision opportunity through the existing non-preempting World path', () => {
   const { bot, deferred, render, tick, policy, mockHost } = setup();
@@ -103,6 +111,76 @@ it('defers briefly for queued observation without restarting the idle clock', ()
   executor.hasGameplayWork = true;
   tick(92_000);
   expect(policy.reset).toHaveBeenCalledTimes(2);
+});
+
+it('rearms exhausted idle cues at stable dawn without reacting to a brief time reset', () => {
+  vi.stubEnv('CORTICO_MINECRAFT_SHORT_IDLE_CUE', '1');
+  const { bot, policy, deferred, render, tick } = setup();
+  let used = 0;
+  policy.sample.mockImplementation(() => ['initial', 'retry'][used++]);
+  policy.reset.mockImplementation(() => { used = 0; });
+
+  bot.time.timeOfDay = 15000;
+  tick(90_000);
+  expect(render()).toContain('身体清醒');
+  tick(180_000);
+  expect(render()).toContain('夜晚');
+  tick(280_000);
+  expect(deferred).toHaveBeenCalledTimes(2);
+
+  bot.time.timeOfDay = 600;
+  tick(300_000);
+  tick(312_000);
+  bot.time.timeOfDay = 14000;
+  tick(313_000);
+  expect(deferred).toHaveBeenCalledTimes(2);
+
+  bot.time.timeOfDay = 800;
+  tick(400_000);
+  tick(414_999);
+  expect(deferred).toHaveBeenCalledTimes(2);
+  tick(415_000);
+  expect(deferred).toHaveBeenCalledTimes(3);
+  expect(render()).toContain('白天');
+  tick(416_000);
+  expect(deferred).toHaveBeenCalledTimes(3);
+});
+
+it('suggests only a currently visible overworld bed and uses the real sleep action shape', () => {
+  const { bot, render, tick } = setup();
+  bot.time.timeOfDay = 14000;
+  bot.findBlocks.mockReturnValue([new Vec3(-4, 64, 2)]);
+  bot.blockAt.mockReturnValue({ name: 'white_bed', position: new Vec3(-4, 64, 2) });
+  tick();
+  const cue = String(render());
+  expect(cue).toContain('身体清醒');
+  expect(cue).toContain('{"skill":"use","at":[-4,64,2]}');
+  expect(cue).toContain('以躺下回执为准');
+});
+
+it.each(['blocked', 'nether'])('offers grounded alternatives when the bed is %s', (reason) => {
+  const { bot, render, tick } = setup();
+  bot.time.timeOfDay = 15000;
+  const target = new Vec3(10, 64, 2);
+  bot.findBlocks.mockReturnValue([target]);
+  bot.blockAt.mockReturnValue({ name: 'white_bed', position: target });
+  if (reason === 'blocked') bot.canSeeBlock.mockReturnValue(false);
+  else bot.game.dimension = 'the_nether';
+  tick();
+  const cue = String(render());
+  expect(cue).toContain('安全落脚点补给');
+  expect(cue).not.toContain('{"skill":"use"');
+});
+
+it('a superseded deferred cue cannot hold up fresh readiness after scope changes', () => {
+  const { worldIdentity, deferred, render, tick } = setup();
+  tick();
+  const previous = deferred.mock.calls[0][0];
+  worldIdentity.key = 'fixture:hill';
+  tick(91_000);
+  expect(deferred).toHaveBeenCalledTimes(2);
+  expect(previous.render()).toBeNull();
+  expect(render()).toContain('身体和动作队列空闲');
 });
 
 it('distinguishes looking and chatting from observed actions and travel searches', () => {

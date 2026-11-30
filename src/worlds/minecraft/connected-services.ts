@@ -90,6 +90,7 @@ interface ServicesSdk {
   }): {
     sync(): void;
     publicChat(delivery: VoiceDelivery): string | undefined;
+    nearbyReply?(reply: { id: string; text: string; speakerUuid: string }): string | undefined;
     call(args: Record<string, unknown>, signal?: AbortSignal): Promise<{text: string; data?: Record<string, unknown>}>;
     status(): {connected?: boolean; udpAuthenticated?: boolean; udpValidated?: boolean};
     stop(): Promise<void>;

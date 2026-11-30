@@ -16,6 +16,7 @@ import {
   type LiveHandlers,
 } from '../../../src/worlds/bilibili/world.ts';
 import type { LiveStatus } from '../../../src/worlds/bilibili/client.ts';
+import { FastReply } from '../../../src/worlds/bilibili/fast-reply.ts';
 import { cloneOverlayConfig } from '../../../src/worlds/bilibili/overlay/model.ts';
 import { PB_SMALL } from './gift-v2-frames.ts';
 import { ENTRY_INTERACTION_V2, interactionV2 } from './interaction-frames.ts';
@@ -245,6 +246,82 @@ function danmaku(uid: number, uname: string, text: string): Record<string, unkno
 describe('BilibiliWorld', () => {
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it('batches identified viewers, archives original identities and delivers only the stage receipt', async () => {
+    vi.useFakeTimers();
+    const received: unknown[] = [];
+    const submissions: string[] = [];
+    const { module, host, feed } = await mount({
+      coalesceWindowMs: () => 0,
+      fastReply: (receipt) => new FastReply({
+        aliases: ['可米', 'CorMy'],
+        draft: async ({ payload }) => {
+          received.push(JSON.parse(payload));
+          return { text: '{"action":"reply","text":"欢迎你们，晚上好呀。"}' };
+        },
+        submit: async (text) => {
+          submissions.push(text);
+          return { status: 'submitted', stageActionId: 'speech-3' };
+        },
+        receipt,
+      }),
+    });
+    feed(danmaku(41, '甲', '可米晚上好'));
+    feed(danmaku(41, '甲', '可米晚上好'));
+    feed(danmaku(42, '乙', '@CorMy 晚上好'));
+    feed(danmaku(43, '丙', '@甲 准备好了吗？'));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(received).toEqual([[
+      { viewer: 1, addressed: true, body: '可米晚上好' },
+      { viewer: 2, addressed: true, body: '@CorMy 晚上好' },
+    ]]);
+    expect(submissions).toEqual(['欢迎你们，晚上好呀。']);
+    expect(host.events.filter((_event, index) => host.pushOpts[index]?.deliver === false)
+      .map(({ senderKey, meta }) => [senderKey, meta?.uname, meta?.duplicate])).toEqual([
+      ['41', '甲', undefined],
+      ['41', '甲', true],
+      ['42', '乙', undefined],
+    ]);
+    const delivered = host.events.filter((_event, index) => host.pushOpts[index]?.deliver !== false);
+    expect(delivered).toEqual([
+      expect.objectContaining({ type: 'bilibili.danmaku', senderKey: '43' }),
+      expect.objectContaining({
+        type: 'bilibili.fastreply',
+        meta: expect.objectContaining({ status: 'submitted', sourceCursors: [1, 3], stageActionId: 'speech-3' }),
+      }),
+    ]);
+    await module.stop();
+  });
+
+  it('falls back with the original speaker after an explicit reject and cancels on stream loss', async () => {
+    vi.useFakeTimers();
+    const submissions: string[] = [];
+    let finishDraft: ((value: { text: string }) => void) | undefined;
+    const { module, host, feed, setStatus } = await mount({
+      fastReply: (receipt) => new FastReply({
+        aliases: ['可米'],
+        draft: async ({ payload }) => payload.includes('晚上好')
+          ? { text: '{"action":"reply","text":"你好呀。"}' }
+          : new Promise((resolve) => { finishDraft = resolve; }),
+        submit: async (text) => {
+          submissions.push(text);
+          return { status: 'fallback' };
+        },
+        receipt,
+      }),
+    });
+    feed(danmaku(41, '甲', '可米晚上好'));
+    await vi.advanceTimersByTimeAsync(500);
+    const fallback = host.events.find((event, index) => event.type === 'bilibili.danmaku' && host.pushOpts[index]?.deliver !== false);
+    expect(fallback).toMatchObject({ senderKey: '41', meta: { uid: 41, uname: '甲', sourceCursors: [1] } });
+    feed(danmaku(42, '乙', '可米早上好'));
+    await vi.advanceTimersByTimeAsync(500);
+    setStatus({ ...STATUS, phase: 'retrying' });
+    finishDraft?.({ text: '{"action":"reply","text":"早上好。"}' });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(submissions).toEqual(['你好呀。']);
+    await module.stop();
   });
 
   it('只提供本机 Agent 公告与视频排队工具，不向 B 站账号写入', async () => {
