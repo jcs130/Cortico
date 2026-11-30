@@ -3921,7 +3921,8 @@ export class MinecraftWorld implements World {
         return services.sdk.attachConnectedViewer(bot, {
           port: this.cfg.viewerPort, assetsDir: profile.viewerAssetsDir!, maxSessions: profile.viewerMaxSessions,
           remoteTextures: profile.remoteTextures, speakerName: profile.viewerSpeakerName,
-          speechSourceId: profile.viewerSpeechSourceId, performanceBridge: profile.performanceBridge, signal,
+          speechSourceId: this.cfg.viewerSpeechSourceId?.trim() || profile.viewerSpeechSourceId,
+          performanceBridge: profile.performanceBridge, signal,
         });
       } : undefined,
       log,

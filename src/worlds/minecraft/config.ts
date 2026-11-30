@@ -15,6 +15,7 @@ export const MINECRAFT_DEFAULTS = {
   /** 可选的账号绑定文件，空时按原有方式进入服务器。 */
   serverLoginFile: '',
   connectedServicesProfileFile: '',
+  viewerSpeechSourceId: '',
   playerVisionOnly: false,
   controlMode: 'direct' as 'direct' | 'worker',
   /** 游戏内用户名(offline 模式直接生效) */
@@ -192,6 +193,7 @@ export interface MinecraftConfigSection {
   port: number;
   serverLoginFile?: string;
   connectedServicesProfileFile?: string;
+  viewerSpeechSourceId?: string;
   playerVisionOnly?: boolean;
   controlMode?: 'direct' | 'worker';
   worker?: {model:string;modelUrl:string;modelSecret?:string;reasoningEffort?:'none'|'minimal'|'low'|'medium'|'high'|'xhigh'};
@@ -268,6 +270,11 @@ export function minecraftConfigGroup(language: Language): ConfigGroup {
         'worlds.minecraft.connectedServicesProfileFile': {
           type: 'string', title: language === 'zh' ? '观战与语音档案' : 'Viewer and voice profile',
           description: language === 'zh' ? '已有游戏档案的绝对路径，重载后生效。' : 'Absolute path to the game profile. Reload to apply.', 'x-hot': false,
+        },
+        'worlds.minecraft.viewerSpeechSourceId': {
+          type: 'string', 'x-hot': false,
+          title: language === 'zh' ? '观战字幕来源' : 'Viewer caption source',
+          description: language === 'zh' ? '演出来源标识；留空使用游戏连接的默认标识。' : 'Performance source identity. Leave empty to use the game connection default.',
         },
         'worlds.minecraft.playerVisionOnly': {
           type: 'boolean', 'x-hot': false,
