@@ -160,6 +160,7 @@ export interface SkillContext {
   sendPlayerChat?: (text: string) => string;
   swimToBank?: import('./connected-services.ts').BorrowedWaterRecovery;
   safeUnwedge?: import('./connected-services.ts').BorrowedUnwedge;
+  viewerCraft?: import('./connected-services.ts').ViewerCraftHooks;
   aborted: () => boolean;
   /** 谁把这一步打飞的(战斗/反射/mc_stop/顶替);没被打飞时 null */
   abortedBy?: () => string | null;

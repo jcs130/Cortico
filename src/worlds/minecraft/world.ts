@@ -3767,6 +3767,12 @@ export class MinecraftWorld implements World {
       playerVisionOnly: this.cfg.playerVisionOnly,
       swimToBank: services?.sdk.swimBorrowedBodyToBank,
       safeUnwedge: services?.sdk.unwedgeBorrowedBody,
+      viewerCraft: services?.profile.viewerAssetsDir && services.sdk.beginViewerInteraction && services.sdk.finishViewerInteraction
+        ? {
+            beginViewerInteraction: services.sdk.beginViewerInteraction,
+            finishViewerInteraction: services.sdk.finishViewerInteraction,
+          }
+        : undefined,
       sendPlayerChat: this.voice ? text => {
         const result = this.sendConnectedChat({text});
         if (result.failed) throw new SkillBlocked(result.text);

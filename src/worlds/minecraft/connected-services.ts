@@ -23,6 +23,12 @@ export type BorrowedWaterRecovery = (bot: Bot, options: {
     position: WaterRecoveryPosition; reason: 'no_progress' }>;
 }>;
 export type BorrowedUnwedge = (bot: Bot, options: { aborted(): boolean; taskId?: number }) => Promise<number>;
+export interface ViewerCraftHooks {
+  beginViewerInteraction(bot: Bot, detail: {
+    kind: 'craft'; title: string; gridSize: 2; grid: readonly (string | null)[]; shaped: boolean;
+  }): number;
+  finishViewerInteraction(bot: Bot, id: number, phase: 'confirmed' | 'unconfirmed', result?: string): void;
+}
 interface ConnectedProfile {
   host: string; port: number; username: string; version: string;
   viewerAssetsDir?: string; viewerMaxSessions?: number; remoteTextures?: boolean;
@@ -31,7 +37,7 @@ interface ConnectedProfile {
   simpleVoiceChat?: { enabled: boolean };
 }
 
-interface ServicesSdk {
+interface ServicesSdk extends Partial<ViewerCraftHooks> {
   readonly SIMPLE_VOICE_CHAT_TOOL: Declaration;
   readonly MINECRAFT_CHAT_TOOL: Declaration;
   installWorldIdentity(bot: Bot): unknown;

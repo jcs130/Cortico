@@ -1322,6 +1322,7 @@ interface ExecutorOptions {
   sendPlayerChat?: SkillContext['sendPlayerChat'];
   swimToBank?: SkillContext['swimToBank'];
   safeUnwedge?: SkillContext['safeUnwedge'];
+  viewerCraft?: SkillContext['viewerCraft'];
   report: (r: TaskReport) => void;
   log: Logger;
   /** 任务号发号器 */
@@ -2629,6 +2630,7 @@ export class Executor {
       sendPlayerChat: this.opts.sendPlayerChat,
       swimToBank: this.opts.swimToBank,
       safeUnwedge: this.opts.safeUnwedge,
+      viewerCraft: this.opts.viewerCraft,
       aborted: () => flag.aborted || this.stopped || flag.epoch !== this.executionEpoch,
       abortedBy: () => flag.by ?? (this.stopped ? 'World 停止' : null),
       log: this.opts.log,
