@@ -3765,6 +3765,8 @@ export class MinecraftWorld implements World {
     this.executor = new Executor({
       getBot: () => this.bridge?.bot ?? null,
       playerVisionOnly: this.cfg.playerVisionOnly,
+      swimToBank: services?.sdk.swimBorrowedBodyToBank,
+      safeUnwedge: services?.sdk.unwedgeBorrowedBody,
       sendPlayerChat: this.voice ? text => {
         const result = this.sendConnectedChat({text});
         if (result.failed) throw new SkillBlocked(result.text);
@@ -3897,6 +3899,7 @@ export class MinecraftWorld implements World {
       stopFallTask: (reason) => this.executor?.stopCurrent(reason) ?? null,
       resumeAfterFall: (token) => this.executor?.resumeQueue(token) ?? false,
       escapeActive: () => (this.executor?.escaping ?? false) || Date.now() < this.escapeHoldUntil,
+      waterRouteActive: () => this.executor?.waterRouteActive ?? false,
       fightBack: () => this.cfg.reflex.fightBack,
       fleeHealth: () => this.cfg.reflex.fleeHealth,
       reactCooldownSec: () => this.cfg.reflex.reactCooldownSec,
@@ -3915,6 +3918,11 @@ export class MinecraftWorld implements World {
       viewerPort: this.cfg.viewerPort,
       serverLogin,
       prepareBot: services ? bot => { services.sdk.installWorldIdentity(bot); } : undefined,
+      attachWaterNavigation: services?.sdk.installBorrowedWaterNavigation ? bot =>
+        services.sdk.installBorrowedWaterNavigation!(bot, {
+          passiveAscent: () => this.cfg.reflex.antiDrown,
+          isEnvironmentOwner: () => Boolean(this.reflexes?.envActive || this.executor?.waterRouteActive),
+        }) : undefined,
       attachViewer: services?.profile.viewerAssetsDir ? async (bot, signal) => {
         if (!this.servicesTargetMatches()) throw new Error('Viewer profile does not match the current connection');
         const profile = services.profile;
@@ -6474,6 +6482,9 @@ export class MinecraftWorld implements World {
     if (!this.executor) return '[mc_escape 失败] World 未启动';
     const bot = this.bridge?.bot;
     if (!bot?.entity) return '[mc_escape 失败] 未连接服务器';
+    if (this.cfg.allowEscapeTeleport === false) {
+      return '[mc_escape 不可用] 当前连接没有登记可用的传送权限。用 mc_do 的 surface 从水里脱困，或按本服已确认的回家方式操作。';
+    }
     const marks = this.markTable().list;
     return runEscape({
       getBot: () => this.bridge?.bot ?? null,

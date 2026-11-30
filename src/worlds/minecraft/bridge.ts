@@ -30,6 +30,7 @@ interface BridgeOptions extends LinkTarget {
   viewerPort: number;
   serverLogin?: ServerLoginSetup;
   prepareBot?: (bot: mineflayer.Bot) => void;
+  attachWaterNavigation?: (bot: mineflayer.Bot) => () => void;
   attachViewer?: (bot: mineflayer.Bot, signal: AbortSignal) => Promise<{close(): Promise<void>}>;
   log: Logger;
   /** World 日志;不给就不记(合成与放置的包流走它) */
@@ -519,7 +520,9 @@ export class Bridge {
     bot.pathfinder.setMovements(movements);
     bot.pathfinder.tickTimeout = 60;
     suppressSprintNearWater(bot, movements);
-    installTreadWater(bot);
+    if (this.opts.attachWaterNavigation) {
+      this.bagFor(gen).register('water-navigation', this.opts.attachWaterNavigation(bot));
+    } else installTreadWater(bot);
     trackWindowProps(bot);
     this.installDigBackoff(bot);
     this.installPathDiag(bot);

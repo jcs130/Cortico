@@ -15,6 +15,7 @@ export const MINECRAFT_DEFAULTS = {
   /** 可选的账号绑定文件，空时按原有方式进入服务器。 */
   serverLoginFile: '',
   connectedServicesProfileFile: '',
+  allowEscapeTeleport: true,
   viewerSpeechSourceId: '',
   playerVisionOnly: false,
   controlMode: 'direct' as 'direct' | 'worker',
@@ -193,6 +194,7 @@ export interface MinecraftConfigSection {
   port: number;
   serverLoginFile?: string;
   connectedServicesProfileFile?: string;
+  allowEscapeTeleport?: boolean;
   viewerSpeechSourceId?: string;
   playerVisionOnly?: boolean;
   controlMode?: 'direct' | 'worker';
@@ -283,6 +285,9 @@ export function minecraftConfigGroup(language: Language): ConfigGroup {
         },
         'worlds.minecraft.controlMode': {
           type: 'string', enum: ['direct', 'worker'], title: language === 'zh' ? '游戏执行模式' : 'Game control mode', 'x-hot': false,
+        },
+        'worlds.minecraft.allowEscapeTeleport': {
+          type: 'boolean', title: language === 'zh' ? '允许 mc_escape 使用原版管理传送' : 'Allow operator teleport through mc_escape',
         },
         'worlds.minecraft.username': {
           type: 'string', title: t.usernameTitle, 'x-hot': true,

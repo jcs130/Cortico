@@ -158,6 +158,8 @@ export type ResourcePlacementPreview = (item: string) => { ok: boolean; reason?:
 export interface SkillContext {
   playerVisionOnly?: boolean;
   sendPlayerChat?: (text: string) => string;
+  swimToBank?: import('./connected-services.ts').BorrowedWaterRecovery;
+  safeUnwedge?: import('./connected-services.ts').BorrowedUnwedge;
   aborted: () => boolean;
   /** 谁把这一步打飞的(战斗/反射/mc_stop/顶替);没被打飞时 null */
   abortedBy?: () => string | null;
@@ -165,7 +167,7 @@ export interface SkillContext {
   /** 战斗中生命跌破此值就收手撤退;0 = 不撤 */
   fleeHealth: () => number;
   /** 技能正在脱身(flee/surface/战斗撤退)时置 true:反射不抢占正在逃的任务 */
-  escape: { active: boolean };
+  escape: { active: boolean; waterRoute?: boolean };
   /** 主动攻击独占身体与弓租约；被动战斗层只观察，不重复接管。 */
   attack: {
     acquire(targetId: number): TaskAttackLease;

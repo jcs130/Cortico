@@ -506,7 +506,10 @@ export async function gotoGoal(bot: Bot, goal: InstanceType<typeof goals.Goal>, 
     } catch (err) {
       if (!(err instanceof Wedged)) throw err;
       if (attempt > 0) throw stallBlocked(bot, err.stall, unwedged);
-      unwedged = await unwedgeBody(bot, ctx);
+      unwedged = ctx.safeUnwedge
+        ? await ctx.safeUnwedge(bot, { aborted: ctx.aborted, taskId: ctx.taskId })
+        : await unwedgeBody(bot, ctx);
+      checkAbort(ctx);
       if (unwedged < UNWEDGE_MOVED) throw stallBlocked(bot, err.stall, unwedged);
     }
   }

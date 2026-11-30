@@ -13,6 +13,10 @@ type VoiceDelivery = {
   channel: 'public' | 'private'; to?: string; text: string; callId?: string;
   boundary: 'client-transport'; recipientRead: 'unknown'; publicSpeechArtifactId?: string;
 };
+export type BorrowedWaterRecovery = (bot: Bot, options: {
+  aborted(): boolean; taskId?: number; maxDurationMs?: number;
+}) => Promise<{ outcome: 'arrived' | 'unavailable' | 'blocked' | 'aborted'; reason: string | null }>;
+export type BorrowedUnwedge = (bot: Bot, options: { aborted(): boolean; taskId?: number }) => Promise<number>;
 interface ConnectedProfile {
   host: string; port: number; username: string; version: string;
   viewerAssetsDir?: string; viewerMaxSessions?: number; remoteTextures?: boolean;
@@ -25,6 +29,11 @@ interface ServicesSdk {
   readonly SIMPLE_VOICE_CHAT_TOOL: Declaration;
   readonly MINECRAFT_CHAT_TOOL: Declaration;
   installWorldIdentity(bot: Bot): unknown;
+  installBorrowedWaterNavigation?(bot: Bot, options: {
+    passiveAscent(): boolean; isEnvironmentOwner(): boolean;
+  }): () => void;
+  swimBorrowedBodyToBank?: BorrowedWaterRecovery;
+  unwedgeBorrowedBody?: BorrowedUnwedge;
   attachConnectedViewer(bot: Bot, options: {
     port: number; assetsDir: string; maxSessions?: number; remoteTextures?: boolean;
     speakerName?: string; speechSourceId?: string; performanceBridge?: ConnectedProfile['performanceBridge'];
