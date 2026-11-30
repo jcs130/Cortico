@@ -60,6 +60,7 @@ describe('scoped identity contacts', () => {
     expect(contacts.forEvent({ ...event, meta: { ...event.meta, contactRealm: 'weak:other.example:25565|' } }, now)).toBe('');
     expect(contacts.forEvent({ ...event, meta: { ...event.meta, contactIdentityVerified: false } }, now)).toBe('');
     expect(contacts.forEvent({ ...event, senderKey: otherUuid }, now)).toBe('');
+    expect(contacts.forEvent({ ...event, senderKey: 'FixturePlayer' }, now)).toContain('小虹');
     expect(contacts.forEvent({ ...event, meta: { ...event.meta, observedAt: now - 60_000 } }, now)).toBe('');
     expect(contacts.forEvent({ ...event, meta: { ...event.meta, direction: 'outgoing' } }, now)).toBe('');
     expect(contacts.forEvent({ ...event, contextDelivery: 'archive-only' }, now)).toBe('');

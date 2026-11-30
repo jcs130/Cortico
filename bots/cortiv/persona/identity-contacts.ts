@@ -116,8 +116,10 @@ export class IdentityContacts {
     if (event.source === 'minecraft' && ['minecraft.chat', 'minecraft.chat.intent'].includes(event.type)
       && meta?.contactIdentityVerified === true && validToken(meta.contactRealm, 512)
       && validToken(meta.contactAccount) && typeof meta.senderUuid === 'string'
-      && /^[0-9a-f]{32}$/u.test(uuid(meta.senderUuid)) && uuid(meta.senderUuid) === uuid(event.senderKey)) {
-      accounts = [{ source: 'minecraft', id: event.senderKey, realm: meta.contactRealm },
+      && /^[0-9a-f]{32}$/u.test(uuid(meta.senderUuid))
+      && (uuid(meta.senderUuid) === uuid(event.senderKey) ||
+        (event.type === 'minecraft.chat' && event.senderKey === meta.contactAccount))) {
+      accounts = [{ source: 'minecraft', id: meta.senderUuid, realm: meta.contactRealm },
         { source: 'minecraft', id: meta.contactAccount, realm: meta.contactRealm }];
     } else if (event.source === 'bilibili' && event.type === 'bilibili.danmaku' && validToken(event.senderKey)) {
       accounts = [{ source: 'bilibili', id: event.senderKey }];

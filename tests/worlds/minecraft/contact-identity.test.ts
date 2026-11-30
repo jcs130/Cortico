@@ -38,7 +38,7 @@ it('marks only native player chat whose UUID and configured realm match the curr
   };
 
   expect(send(uuid)).toMatchObject({
-    source: 'minecraft', type: 'minecraft.chat', senderKey: uuid,
+    source: 'minecraft', type: 'minecraft.chat', senderKey: 'FixturePlayer',
     meta: {
       contactIdentityVerified: true, contactRealm: 'weak:fixture.example:25570|',
       contactAccount: 'FixturePlayer', senderUuid: uuid, channel: 'public', observedAt: expect.any(Number),

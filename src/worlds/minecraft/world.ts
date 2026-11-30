@@ -6341,7 +6341,7 @@ export class MinecraftWorld implements World {
       const contact = jsonMsg && this.chatContacts.get(jsonMsg);
       if (contact?.contactAccount === username) {
         this.emit('minecraft.chat', `[MC] ${username}: ${message}`, mentioned,
-          { meta: { channel: 'public', uname: username, ...contact } }, contact.senderUuid);
+          { meta: { channel: 'public', uname: username, ...contact } }, username);
       } else {
         this.emit('minecraft.chat', `[MC] ${username}: ${message}`, mentioned, undefined, username);
       }
@@ -6355,7 +6355,7 @@ export class MinecraftWorld implements World {
       const contact = jsonMsg && this.chatContacts.get(jsonMsg);
       if (contact?.contactAccount === username) {
         this.emit('minecraft.chat', `[MC 私聊] ${username}: ${message}`, true,
-          { meta: { channel: 'private', uname: username, ...contact } }, contact.senderUuid);
+          { meta: { channel: 'private', uname: username, ...contact } }, username);
       } else {
         this.emit('minecraft.chat', `[MC 私聊] ${username}: ${message}`, true, undefined, username);
       }
