@@ -315,17 +315,8 @@ export function deriveExpect(bot: Bot, call: SkillCall): Expectation | null {
       if (call.groundY) return { near: [x, '~', z] };
       return typeof y === 'number' ? { near: [x, y, z] } : null;
     }
-    case 'tunnel': {
-      // 声明了 until:终点不再是判据 —— 碰到名单里的东西提前收束是这一单的正常结局,
-      // 拿「人到终点」去核验会把她要的那个结果判成落空
-      if (call.until && call.until.length > 0) return null;
-      if (!absAnchor(call.at)) return null;
-      // 终点为当前脚下格时，near 恒真，不能用于核验是否挖通；冻结后的相对锚点也适用。
-      const c = anchorCell(call.at);
-      const p = bot.entity?.position;
-      if (p && Math.floor(p.x) === c.x && Math.floor(p.y) === c.y && Math.floor(p.z) === c.z) return null;
-      return { near: call.at };
-    }
+    // The tunnel verifies its traversable passage or its requested until condition.
+    case 'tunnel': return null;
     // collect.count 计方块，掉落数量、名称及归属均可能不同，因此不推导物品存量期望。
     // 技能按块数与入包数回报；craft.count 计产出物品，可在下方推导。
     case 'collect': return null;
@@ -3022,11 +3013,11 @@ export class Executor {
         const blocked = err instanceof SkillBlocked ? err : null;
         if (call.skill === 'transit') transitBoundary = i + 1;
         const reason = blocked ? blocked.message : `技能内部错误: ${zhErrorText((err as Error).message)}`;
-        // 技能报阻但期望已达成(战利品自己进了包、人已经在目的地):按达成算
+        // Position and inventory observations cannot certify that an obstructed tunnel was carved.
         const expect = call.expect ?? deriveExpect(bot, call);
         const verdict = expect ? evaluateExpect(bot, expect, gainBase) : null;
         const readAt = verdict ? this.clock(Date.now()) : undefined;
-        if (verdict?.met && (call.expect !== undefined || mayOverturnBlocked(expect!))) {
+        if (call.skill !== 'tunnel' && verdict?.met && (call.expect !== undefined || mayOverturnBlocked(expect!))) {
           this.opts.diag?.write({
             lane: 'skill', event: 'done', taskId: id, durMs: Date.now() - startedAt,
             msg: `${describeSkill(call)}技能报受阻但期望已达成: ${verdict.actual}`,
@@ -3243,6 +3234,8 @@ interface ReflexOptions {
   /** Optional shared SDK observation of safe ground or a breathable water surface. */
   readFallRecoverySurface?: (bot: Bot) => FallRecoverySurface | null;
   readWaterStatus?: SkillContext['readWaterStatus'];
+  findWaterReflexBreathingCell?: import('./connected-services.ts').BorrowedWaterReflexCell;
+  findWaterReflexBankCell?: import('./connected-services.ts').BorrowedWaterReflexCell;
   /** 执行器的当前任务正在逃(flee/surface/战斗撤退):受击反应整个让路,不添乱 */
   escapeActive?: () => boolean;
   /** The current surface step owns oxygen checks and swimming inputs. */
@@ -4551,6 +4544,7 @@ export class Reflexes {
   private readonly drownExcluded = new Set<string>();
 
   private async antiDrown(bot: Bot): Promise<void> {
+    if ((bot as Bot & { isAlive?: boolean }).isAlive === false || bot.health <= 0) return;
     if (this.opts.waterRouteActive?.()) return;
     const now = Date.now();
     const water = this.opts.readWaterStatus?.(bot, now);
@@ -4685,7 +4679,8 @@ export class Reflexes {
     this.lastDrownEscapeAt = now;
     const up = landSearchUp(bot);
     const excluded = (c: Cell): boolean => this.drownExcluded.has(cellKeyOf(c));
-    const breath = findBreathingCell(bot, BREATH_SEARCH_R, up, excluded);
+    const breathFinder = this.opts.findWaterReflexBreathingCell ?? findBreathingCell;
+    const breath = breathFinder(bot, BREATH_SEARCH_R, up, excluded);
     if (breath) {
       this.opts.diag?.write({
         lane: 'reflex', event: 'drown-breath',
@@ -4699,7 +4694,8 @@ export class Reflexes {
       );
       return;
     }
-    const land = findNearbyAirColumn(bot, 12, up, excluded);
+    const bankFinder = this.opts.findWaterReflexBankCell ?? findNearbyAirColumn;
+    const land = bankFinder(bot, 12, up, excluded);
     // 诊断区分朝岸移动与原地上浮,以检测横向位置没有进展的逃生循环。
     this.opts.diag?.write({
       lane: 'reflex', event: land ? 'drown-swim' : 'drown-noland',

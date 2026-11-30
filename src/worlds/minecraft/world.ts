@@ -3992,6 +3992,8 @@ export class MinecraftWorld implements World {
       resumeAfterFall: (token) => this.executor?.resumeQueue(token) ?? false,
       readFallRecoverySurface: services?.sdk.readFallRecoverySurface,
       readWaterStatus: services?.sdk.readBorrowedWaterStatus,
+      findWaterReflexBreathingCell: services?.sdk.findWaterReflexBreathingCell,
+      findWaterReflexBankCell: services?.sdk.findWaterReflexBankCell,
       escapeActive: () => (this.executor?.escaping ?? false) || Date.now() < this.escapeHoldUntil,
       waterRouteActive: () => this.executor?.waterRouteActive ?? false,
       fightBack: () => this.cfg.reflex.fightBack,

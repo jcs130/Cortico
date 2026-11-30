@@ -3053,8 +3053,8 @@ describe('deriveExpect:验收判据按 (skill,参数) 推导', () => {
     expect(derive({ skill: 'tunnel', at: [1, 2, 3], dryRun: true })).toBeNull();
   });
 
-  it('tunnel:绝对终点推「走得到那儿」,相对的不推', () => {
-    expect(derive({ skill: 'tunnel', at: [8, 64, 0] })).toEqual({ near: [8, 64, 0] });
+  it('tunnel relies on its own verification for absolute and relative targets', () => {
+    expect(derive({ skill: 'tunnel', at: [8, 64, 0] })).toBeNull();
     expect(derive({ skill: 'tunnel', at: ['~', '~-10', '~'] })).toBeNull();
   });
 
@@ -3154,14 +3154,13 @@ describe('deriveExpect:验收判据按 (skill,参数) 推导', () => {
     expect(deriveExpect(bot, { skill: 'equip', item: 'diamond_sword' })).toBeNull();
   });
 
-  // tunnel 冻结后的锚点为绝对坐标；终点等于脚下时，到达判据恒真，不能据此判断挖通。
-  it('tunnel:终点就是脚下那一格时不推(恒真判据不裁决)', () => {
+  it('tunnel uses the action outcome as proof of excavation at any target distance', () => {
     const bot = {
       ...(reg() as object),
       entity: { position: { x: 3.5, y: 64, z: 5.5 } },
     } as Parameters<typeof deriveExpect>[0];
     expect(deriveExpect(bot, { skill: 'tunnel', at: [3, 64, 5] })).toBeNull();
-    expect(deriveExpect(bot, { skill: 'tunnel', at: [8, 64, 5] })).toEqual({ near: [8, 64, 5] });
+    expect(deriveExpect(bot, { skill: 'tunnel', at: [8, 64, 5] })).toBeNull();
   });
 
   /**
@@ -4621,7 +4620,6 @@ describe('until 早停(行军型 find 与 tunnel)', () => {
 
   it('until 在场时 tunnel 不再拿终点做判据(早停不算落空)', () => {
     const bot = untilBot();
-    expect(deriveExpect(bot as never, { skill: 'tunnel', at: [30, 64, 0] })).toEqual({ near: [30, 64, 0] });
     expect(deriveExpect(bot as never, { skill: 'tunnel', at: [30, 64, 0], until: ['#ores'] })).toBeNull();
   });
 

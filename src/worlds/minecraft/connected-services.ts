@@ -28,6 +28,9 @@ export type BorrowedWaterStatus = {
   oxygen: number | null; oxygenFresh: boolean; progressingSwim: boolean;
 };
 export type BorrowedWaterReader = (bot: Bot, nowMs?: number) => BorrowedWaterStatus;
+export type BorrowedWaterReflexCell = (
+  bot: Bot, radius: number, maxUp: number, excluded: (cell: WaterRecoveryPosition) => boolean,
+) => WaterRecoveryPosition | null;
 export type BorrowedWetApproachReader = (bot: Bot) => Vec3 | null;
 export type BorrowedWaterRecovery = (bot: Bot, options: {
   aborted(): boolean; taskId?: number; maxDurationMs?: number;
@@ -82,6 +85,8 @@ interface ServicesSdk {
   readWorldIdentity?(bot: Bot): WorldObservation & { revision: number };
   readFallRecoverySurface?(bot: Bot): FallRecoverySurface | null;
   readBorrowedWaterStatus?: BorrowedWaterReader;
+  findWaterReflexBreathingCell?: BorrowedWaterReflexCell;
+  findWaterReflexBankCell?: BorrowedWaterReflexCell;
   readBorrowedWetApproachPosition?: BorrowedWetApproachReader;
   installBorrowedWaterNavigation?(bot: Bot, options: {
     passiveAscent(): boolean; isEnvironmentOwner(): boolean;

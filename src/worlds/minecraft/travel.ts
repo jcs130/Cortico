@@ -21,7 +21,7 @@ import { PLACE_REACH } from './cell-facts.ts';
 export const { goals } = pathfinderPkg;
 
 /** Run the connected swim implementation inside the current skill's body ownership. */
-export async function recoverWaterBank(bot: Bot, ctx: SkillContext) {
+export async function recoverWaterBank(bot: Bot, ctx: SkillContext, maxDurationMs?: number) {
   if (!ctx.swimToBank) return undefined;
   const scope = ctx.navigationScope?.();
   const previousEscape = ctx.escape.active;
@@ -30,10 +30,12 @@ export async function recoverWaterBank(bot: Bot, ctx: SkillContext) {
   ctx.escape.waterRoute = true;
   try {
     const result = await ctx.swimToBank(bot, {
-      aborted: () => ctx.aborted() || ctx.navigationScope?.() !== scope, taskId: ctx.taskId,
+      aborted: () => ctx.aborted() || ctx.navigationScope?.() !== scope, taskId: ctx.taskId, maxDurationMs,
     });
     checkAbort(ctx);
-    if (result.outcome === 'aborted') throw new Aborted(ctx.abortedBy?.() ?? null);
+    if (ctx.navigationScope?.() !== scope || result.outcome === 'aborted') {
+      throw new Aborted(ctx.abortedBy?.() ?? null);
+    }
     if (result.outcome === 'blocked') {
       ctx.diag?.write({ lane: 'path', event: 'swim-bank-blocked', taskId: ctx.taskId,
         msg: '沿水路登岸受阻', data: { reason: result.reason, from: result.from,
