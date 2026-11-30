@@ -4092,7 +4092,7 @@ export class MinecraftWorld implements World {
         : this.sendConnectedChat(args, ctx.callId),
     }));
     if (!this.worker) return [...native, ...serviceTools];
-    return [...native.filter(tool => !['mc_do','mc_scout','mc_escape'].includes(tool.name)), this.worker.tool, ...serviceTools];
+    return [...native, this.worker.tool, ...serviceTools];
   }
 
   private servicesTargetMatches(): boolean {

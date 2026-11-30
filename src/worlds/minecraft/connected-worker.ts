@@ -9,7 +9,7 @@ import { minecraftSkillHelp, SCOUT_SKILL_NAMES, SKILL_NAMES } from './skills.ts'
 
 export const MINECRAFT_WORKER_TOOL = {
   name: 'mc_task_agent',
-  description: 'Assign a goal to the game worker using the same connected body. Start returns its task ID and body run. Read status or cancel with the same ID and run.',
+  description: 'Start an open-ended goal on the same Minecraft body. Use mc_do for known steps and submit them together. Read worker status or cancel with the same ID and run.',
   tags: ['act'],
   parameters: { type: 'object', additionalProperties: false, required: ['action'], properties: {
     action: { type: 'string', enum: ['start', 'status', 'cancel'] },
@@ -143,7 +143,8 @@ export class ConnectedWorkerBody {
     let admitted: number | undefined;
     this.pendingCalls++;
     try {
-      const outcome = await this.options.invoke(name, args, { role: 'minecraft-worker', log: this.options.log, callId: requestId, signal }, (id) => {
+      const queued = (name === 'mc_do' || name === 'mc_scout') && args.queue === undefined ? { ...args, queue: 'append' } : args;
+      const outcome = await this.options.invoke(name, queued, { role: 'minecraft-worker', log: this.options.log, callId: requestId, signal }, (id) => {
         admitted = id;
         this.receipt = { nativeId: id, execution: { kind: 'task', id: `${this.journal.run}:${id}`, phase: 'accepted',
           terminal: false, goalCompleted: false, evidence: { nativeId: id, text: 'Accepted by the Minecraft executor.' } } };

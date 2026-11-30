@@ -122,7 +122,7 @@ export class MinecraftWorldProxy implements World {
 
   tools(): ToolDef[] {
     const native = this.opts.cfg.controlMode === 'worker'
-      ? [...MINECRAFT_TOOL_DECLS.filter(decl => !['mc_do', 'mc_scout', 'mc_escape'].includes(decl.name)), MINECRAFT_WORKER_TOOL]
+      ? [...MINECRAFT_TOOL_DECLS, MINECRAFT_WORKER_TOOL]
       : MINECRAFT_TOOL_DECLS;
     return [...native, ...this.serviceTools].map((decl) => ({
       ...decl,
