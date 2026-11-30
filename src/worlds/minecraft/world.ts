@@ -6076,27 +6076,39 @@ export class MinecraftWorld implements World {
       const what = String(soundName).includes('lightning') ? '雷击声' : '爆炸声';
       this.emit('minecraft.event', `[Minecraft] 听见${what}${dir ? ',在' + DIRECTION_ZH[dir] + '边' : ''}。`, true);
     });
-    bot.on('bossBarCreated', (bar: { title?: unknown }) => {
-      const title = String((bar?.title as { toString?(): string })?.toString?.() ?? '');
-      this.bossQuarter.set(title, 4);
-      this.emit('minecraft.event', `[Minecraft] 出现了 Boss 血条:${title}。`, true);
-    });
-    bot.on('bossBarUpdated', (bar: { title?: unknown; health?: number }) => {
-      const title = String((bar?.title as { toString?(): string })?.toString?.() ?? '');
+    // A plugin may reuse one native bar UUID for an experience HUD and a boss.
+    type BossBar = { entityUUID?: unknown; title?: unknown; health?: number };
+    const bars = new Map<string, { title: string; quarter: number; experience: boolean }>();
+    const reportBar = (phase: 'created' | 'updated' | 'deleted', bar: BossBar): void => {
+      const incomingTitle = String((bar?.title as { toString?(): string })?.toString?.() ?? '');
+      const key = typeof bar?.entityUUID === 'string' && bar.entityUUID ? bar.entityUUID : incomingTitle;
+      const previous = bars.get(key);
+      const title = incomingTitle || previous?.title || '';
+      const experience = this.connectedServices?.classifyBossBarTitle?.(title) === 'skillExperience';
+      if (phase === 'deleted') {
+        bars.delete(key);
+        if (!experience && !previous?.experience) {
+          this.emit('minecraft.event', `[Minecraft] ${title} 的血条消失了(打完了或脱离)。`, false);
+        }
+        return;
+      }
+      if (experience || phase === 'created' || previous?.experience) {
+        bars.set(key, { title, quarter: 4, experience });
+        if (!experience) this.emit('minecraft.event', `[Minecraft] 出现了 Boss 血条:${title}。`, true);
+        return;
+      }
       const health = typeof bar?.health === 'number' ? bar.health : 1;
       // 每跌破一个 25% 档报一次,逐点血量变化不吵
       const quarter = Math.ceil(health * 4);
-      const prev = this.bossQuarter.get(title) ?? 4;
-      if (quarter < prev) {
-        this.bossQuarter.set(title, quarter);
+      const previousQuarter = previous?.title === title ? previous.quarter : 4;
+      bars.set(key, { title, quarter: Math.min(quarter, previousQuarter), experience: false });
+      if (quarter < previousQuarter) {
         this.emit('minecraft.event', `[Minecraft] ${title} 血量剩 ${Math.round(health * 100)}%。`, false);
       }
-    });
-    bot.on('bossBarDeleted', (bar: { title?: unknown }) => {
-      const title = String((bar?.title as { toString?(): string })?.toString?.() ?? '');
-      this.bossQuarter.delete(title);
-      this.emit('minecraft.event', `[Minecraft] ${title} 的血条消失了(打完了或脱离)。`, false);
-    });
+    };
+    bot.on('bossBarCreated', (bar: BossBar) => reportBar('created', bar));
+    bot.on('bossBarUpdated', (bar: BossBar) => reportBar('updated', bar));
+    bot.on('bossBarDeleted', (bar: BossBar) => reportBar('deleted', bar));
     bot.on('death', () => {
       // death 是 terminal 边界：先撤掉旧技能、冻结任务、队列与 path goal，再记录/播报。
       // CombatSession 自己随后收到同一事件，只负责释放身体，不得恢复这些旧任务。
@@ -6472,8 +6484,6 @@ export class MinecraftWorld implements World {
   private escapeHoldUntil = 0;
   private lastDimension: string | null = null;
   private lastLevel: number | null = null;
-  /** Boss 血条已报过的 25% 档位(按标题) */
-  private readonly bossQuarter = new Map<string, number>();
   private lastBoomAt = 0;
   /** mineflayer 聊天模式已派发成 chat/whisper 的消息对象 */
   private readonly chatClaimed = new WeakSet<object>();

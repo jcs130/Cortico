@@ -91,8 +91,11 @@ interface KnowledgeSdk {
     signal?: AbortSignal, server?: string, bot?: Bot | null): Promise<Record<string, unknown>>;
 }
 
+type ClassifyBossBarTitle = (title: string) => 'skillExperience' | 'boss' | 'status';
+
 export function loadConnectedServices(cfg: MinecraftConfigSection): {
   profile: ConnectedProfile; sdk: ServicesSdk; knowledge: KnowledgeSdk; viewerSdkUrl?: string;
+  classifyBossBarTitle?: ClassifyBossBarTitle;
 } | undefined {
   const file = cfg.connectedServicesProfileFile;
   if (!file) return undefined;
@@ -102,6 +105,7 @@ export function loadConnectedServices(cfg: MinecraftConfigSection): {
   const sdkRequire = createRequire(join(root, 'package.json'));
   const client = sdkRequire('agent-mc-world/client') as KnowledgeSdk & {
     loadMinecraftClientConfig(path: string): { cfg: ConnectedProfile };
+    classifyBossBarTitle?: ClassifyBossBarTitle;
   };
   const { cfg: profile } = client.loadMinecraftClientConfig(file);
   if (profile.host !== cfg.host || profile.port !== cfg.port || profile.username !== cfg.username || profile.version !== cfg.version) {
@@ -111,7 +115,7 @@ export function loadConnectedServices(cfg: MinecraftConfigSection): {
   const viewerSdkUrl = profile.viewerAssetsDir
     ? pathToFileURL(sdkRequire.resolve('agent-mc-world/extension')).href
     : undefined;
-  return { profile, sdk, knowledge: client, viewerSdkUrl };
+  return { profile, sdk, knowledge: client, viewerSdkUrl, classifyBossBarTitle: client.classifyBossBarTitle };
 }
 
 /** The viewer imports its presentation state as ESM; publish to that same module instance. */
