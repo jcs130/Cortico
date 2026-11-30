@@ -5,6 +5,7 @@
  * snapshot 事件按 source/type、snapshot 工具按名称保留最后一次；相同条目合并并计数。
  * FrameEventRef 将帧拆为事件，时间取入库 ts 并按分钟分组；旧记录缺 ts 时不标时间，
  * 缺 sidecar 时整帧作为一条。
+ * 内部召回另作参考，现场条目优先用笔记预算。
  * 最近段 speak 使用 foldTokens；其他条目按年龄折叠：最近四分之一给满预算，
  * 再往前四分之一给四分之一预算，更早条目只留开头。由近到远装入 budgetTokens，
  * 超出的早期条目只记录数量。按软阈值分成历史与最近两段，分别投递并标明时间范围。
@@ -30,10 +31,9 @@ export function deliveryNotice(count: number): string {
 /** 投递计数通知的形状;子类可在条数之后、句号之前接一个逗号和补充。 */
 const DELIVERY_NOTICE_RE = /^\[system\] \d+ 条新事件(?:,.*)?。$/;
 
-/** 去掉内部文本里的投递计数通知行。外部事件正文按 sidecar 位置切出,不经过这里。 */
-function withoutDeliveryNotice(text: string): string {
-  return text.split('\n').filter((line) => !DELIVERY_NOTICE_RE.test(line)).join('\n');
-}
+const HANDOFF_NOTICE_PREFIX = '[system] 交接完了。之前的上下文已经全部清空,工作区的文件都还在。';
+const MEMORY_NOTE_RE = /^\[memory\](?:\s|$)/m;
+const REFERENCE_BUDGET_TOKENS = 512;
 
 export interface HandoffNoteOptions {
   /** speak 类工具名(core 按 'speak' tag 现场给) */
@@ -59,7 +59,7 @@ export interface HandoffNotePart {
 export interface HandoffNote {
   /** 存档用的全文(各段拼一起) */
   text: string;
-  /** 投递用的非空分段:更早的历史 + 当前语境;空笔记只保留最近段说明 */
+  /** 投递用的非空分段：更早的历史、回忆参考、当前语境。空笔记保留最近段说明。 */
   parts: HandoffNotePart[];
   /** 进了笔记的条目数 */
   entries: number;
@@ -69,6 +69,7 @@ export interface HandoffNote {
 
 interface Entry {
   speech?: boolean;
+  reference?: boolean;
   ts?: string;
   /** 状态类去重键 */
   key?: string;
@@ -78,6 +79,13 @@ interface Entry {
   body: string;
   /** 逐字相同条目的出现总次数,含保留的这一条 */
   repeats?: number;
+}
+
+/** 内部行的写入时间仅表明何时送达。记忆正文保留自己的时间。 */
+function internalEntry(text: string, ts?: string): Entry | null {
+  const body = text.split('\n').filter(line => !DELIVERY_NOTICE_RE.test(line) && !line.startsWith(HANDOFF_NOTICE_PREFIX)).join('\n');
+  if (!body.trim()) return null;
+  return MEMORY_NOTE_RE.test(body) ? { body, reference: true } : { body, ts };
 }
 
 /** 文件名用的 UTC 时间戳:冒号在 Windows 上不能进文件名,换成横线。 */
@@ -126,22 +134,29 @@ function renderEntry(e: Entry, cap: number): string {
  */
 function deliveryEntries(m: ContextRecord, skipHeader: boolean, internalOnly: boolean): Entry[] {
   const refs = m.context.frame?.events;
+  const text = textOf(m);
   if (!refs?.length) {
-    let text = skipHeader ? textOf(m).replace(EVENT_FRAME_HEADER_RE, '') : textOf(m);
-    if (internalOnly) text = withoutDeliveryNotice(text);
+    if (skipHeader) {
+      const body = text.replace(EVENT_FRAME_HEADER_RE, '');
+      return body.trim() ? [{ body, ts: m.context.ts }] : [];
+    }
+    if (internalOnly || MEMORY_NOTE_RE.test(text) || text.startsWith(HANDOFF_NOTICE_PREFIX)) {
+      const entry = internalEntry(text, m.context.ts);
+      return entry ? [entry] : [];
+    }
     return text.trim() ? [{ body: text, ts: m.context.ts }] : [];
   }
   const out: Entry[] = [];
   const first = refs[0].start;
   if (!skipHeader && first > 0) {
-    const head = withoutDeliveryNotice(textOf(m).slice(0, first - 1));
-    if (head.trim()) out.push({ body: head, ts: m.context.ts });
+    const head = internalEntry(text.slice(0, first - 1), m.context.ts);
+    if (head) out.push(head);
   }
   for (const r of refs) {
     if (r.type === HANDOFF_NOTE_TYPE) continue;
-    const text = textOf(m).slice(r.start, r.start + r.chars);
-    if (!text.trim()) continue;
-    const entry: Entry = { body: text, ts: r.ts, speech: r.tags?.includes('speak') };
+    const body = text.slice(r.start, r.start + r.chars);
+    if (!body.trim()) continue;
+    const entry: Entry = { body, ts: r.ts, speech: r.tags?.includes('speak') };
     if (r.tags?.includes('snapshot')) entry.key = `event:${r.source}/${r.type}`;
     out.push(entry);
   }
@@ -217,7 +232,9 @@ export function renderHandoffNote(snapshot: readonly ContextRecord[], opts: Hand
 
   // 状态类只留最后一次;逐字相同的也只留最后一次,并把次数记在那一条上
   const eligible = collected.filter(e => !e.speech || isCurrent(e));
-  const dupKey = (e: Entry): string => (e.call ? `${e.call.name}\0${e.call.args}\0${e.body}` : e.body);
+  const dupKey = (e: Entry): string => e.call
+    ? `call\0${e.call.name}\0${e.call.args}\0${e.body}`
+    : `${e.reference ? 'reference' : 'event'}\0${e.body}`;
   const counts = new Map<string, number>();
   for (const e of eligible) counts.set(dupKey(e), (counts.get(dupKey(e)) ?? 0) + 1);
   const lastAt = new Map<string, number>();
@@ -225,20 +242,22 @@ export function renderHandoffNote(snapshot: readonly ContextRecord[], opts: Hand
     if (e.key) lastAt.set(e.key, i);
     lastAt.set(`dup:${dupKey(e)}`, i);
   });
-  const entries = eligible.filter((e, i) => {
+  const unique = eligible.filter((e, i) => {
     if (e.key && lastAt.get(e.key) !== i) return false;
     if (lastAt.get(`dup:${dupKey(e)}`) !== i) return false;
     const n = counts.get(dupKey(e)) ?? 1;
     if (n > 1) e.repeats = n;
     return true;
   });
+  const entries = unique.filter(e => !e.reference);
+  const references = unique.filter(e => e.reference);
 
   // 折叠预算按年龄衰减,再从最近一条往前装到整份预算为止
   const caps = entries.map((e, i) => (e.speech || (e.call && opts.speechTools.has(e.call.name)))
     ? fold
     : capFor(entries.length - i, entries.length, fold));
   const sizes = entries.map((e, i) => estimateTokens(renderEntry(e, caps[i])) + 4);
-  const overhead = 160; // 为两段标题、时间范围及省略计数预留预算。
+  const overhead = 160; // 为时间段标题、时间范围及省略计数预留预算。
   let used = overhead;
   let start = entries.length;
   for (let i = entries.length - 1; i >= 0; i--) {
@@ -248,7 +267,16 @@ export function renderHandoffNote(snapshot: readonly ContextRecord[], opts: Hand
   }
   const kept = entries.slice(start);
   const keptCaps = caps.slice(start);
-  const dropped = start;
+  const referenceHeader = '# 交接笔记 · 回忆参考\n\n按正文原有的时间理解这些记忆。当前状态以实际观察和回执为准。';
+  let referenceBudget = Math.min(budget - used, REFERENCE_BUDGET_TOKENS) - estimateTokens(referenceHeader);
+  const referenceLines: string[] = [];
+  for (let i = references.length - 1; i >= 0; i--) {
+    if (referenceBudget < 32) break;
+    const line = renderEntry(references[i], Math.min(fold, referenceBudget - 4));
+    referenceBudget -= estimateTokens(line) + 4;
+    referenceLines.push(line);
+  }
+  const dropped = start + references.length - referenceLines.length;
 
   const history: Entry[] = [];
   const current: Entry[] = [];
@@ -282,8 +310,12 @@ export function renderHandoffNote(snapshot: readonly ContextRecord[], opts: Hand
       entries: history.length,
     });
   }
+  if (referenceLines.length > 0) parts.push({
+    text: `${referenceHeader}\n\n${referenceLines.reverse().join('\n\n')}\n`,
+    entries: referenceLines.length,
+  });
   const curRange = rangeOf(current);
-  if (current.length > 0 || history.length === 0) parts.push({
+  if (current.length > 0 || parts.length === 0) parts.push({
     text:
       `# 交接笔记 · 最近的一段${curRange ? `(${curRange})` : ''}\n\n` +
       `这一段紧接着现在${lastClock ? `,最后一条是 ${lastClock} 的事` : ''}。` +
@@ -297,7 +329,7 @@ export function renderHandoffNote(snapshot: readonly ContextRecord[], opts: Hand
   return {
     text: `${parts.map((p) => p.text).join('\n')}`,
     parts,
-    entries: kept.length,
+    entries: kept.length + referenceLines.length,
     dropped,
   };
 }

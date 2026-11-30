@@ -314,6 +314,37 @@ describe('BilibiliWorld', () => {
     expect(await host.deferred[0].spec.render()).toContain('1 人进场');
   });
 
+  it('uses the full source time range of folded arrivals when the live batch is delayed', async () => {
+    vi.useFakeTimers();
+    const startedAt = Date.parse('2026-12-01T00:00:00+08:00');
+    vi.setSystemTime(startedAt);
+    const host = new BatchCandidateHost();
+    const { module, feed } = await mount({}, host);
+    feed({
+      cmd: 'ENTRY_EFFECT',
+      data: { uid: 7, copy_writing: '欢迎 <%旧昵称%>', privilege_type: 0 },
+    });
+    vi.setSystemTime(startedAt + 1_200);
+    feed(danmaku(8, 'Kai', '路过看看'));
+    vi.setSystemTime(startedAt + 1_500);
+    feed({ cmd: 'INTERACT_WORD', data: { uid: 7, uname: 'Yuko', msg_type: 1 } });
+    await module.stop();
+    vi.setSystemTime(startedAt + 6_000);
+    host.projectBatch();
+
+    const source = host.archivedEvents.filter(event => event.senderKey === '7');
+    expect(source).toHaveLength(2);
+    const folded = host.events.find(event => event.type === 'bilibili.enter');
+    expect(folded?.meta).toMatchObject({
+      arrivalSignalTypes: ['bilibili.entry', 'bilibili.enter'],
+      sourceCursors: source.map(event => event.cursor),
+      sourceTimeRange: { from: source[0].ts, to: source[1].ts },
+    });
+    expect(Date.parse(source[1].ts) - Date.parse(source[0].ts)).toBe(1_500);
+    expect(folded?.text).toMatch(/^\[较早收到：[^\]]+ 至 [^\]]+\] /);
+    expect(host.events.find(event => event.type === 'bilibili.danmaku')?.text).toMatch(/^\[较早收到：[^\]]+\] /);
+  });
+
   it('pairs arrival signals one to one and keeps repeated arrivals, follows and shares', async () => {
     const host = new BatchCandidateHost();
     const { module, feed } = await mount({}, host);
@@ -429,14 +460,17 @@ describe('BilibiliWorld', () => {
 
   it('falls back with the original speaker after an explicit reject and cancels on stream loss', async () => {
     vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-01T00:00:00+08:00'));
     const submissions: string[] = [];
     let finishDraft: ((value: { text: string }) => void) | undefined;
     const { module, host, feed, setStatus } = await mount({
       fastReply: (receipt) => new FastReply({
         aliases: ['可米'],
-        draft: async ({ payload }) => payload.includes('晚上好')
-          ? { text: '{"action":"reply","text":"你好呀。"}' }
-          : new Promise((resolve) => { finishDraft = resolve; }),
+        draft: async ({ payload }) => {
+          if (!payload.includes('晚上好')) return new Promise((resolve) => { finishDraft = resolve; });
+          await new Promise<void>(resolve => setTimeout(resolve, 2_000));
+          return { text: '{"action":"reply","text":"你好呀。"}' };
+        },
         submit: async (text) => {
           submissions.push(text);
           return { status: 'fallback' };
@@ -445,9 +479,11 @@ describe('BilibiliWorld', () => {
       }),
     });
     feed(danmaku(41, '甲', '可米晚上好'));
-    await vi.advanceTimersByTimeAsync(500);
+    await vi.advanceTimersByTimeAsync(2_500);
     const fallback = host.events.find((event, index) => event.type === 'bilibili.danmaku' && host.pushOpts[index]?.deliver !== false);
-    expect(fallback).toMatchObject({ senderKey: '41', meta: { uid: 41, uname: '甲', sourceCursors: [1] } });
+    expect(fallback).toMatchObject({ senderKey: '41', ts: host.events[0].ts,
+      meta: { uid: 41, uname: '甲', sourceCursors: [1], sourceTimeRange: { from: host.events[0].ts, to: host.events[0].ts } } });
+    expect(fallback?.text).toMatch(/^\[较早收到：[^\]]+\] \[弹幕\|甲\] 可米晚上好$/);
     feed(danmaku(42, '乙', '可米早上好'));
     await vi.advanceTimersByTimeAsync(500);
     setStatus({ ...STATUS, phase: 'retrying' });

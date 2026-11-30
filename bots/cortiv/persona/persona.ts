@@ -17,8 +17,8 @@ import { hasRole, textOf } from 'cortico/protocol/open-responses/context-helpers
  *  - 笔记写入后尝试提交工作区 Git 历史；提交失败时文件写入仍保留。
  *    `git_log`/`git_show` 让她自己读得到这份历史,覆写缩水时回执点名丢的小节。
  *  - 并行梦:交接立即返回(直播不断流),交接前完整快照头部优先渲染交后台
- *    dream fork 整理(档案合并/场次蒸馏);单实例排队,同档模型;浮现非 (nothing)
- *    才注入打扰她。
+ *    dream fork 整理(档案合并/场次蒸馏);单实例排队,同档模型。结果保存在工作区和 fork 记录，
+ *    以旧快照的时间和游标登记出处，主会话按需读取。
  *  - 认知外包受理(cognition):World 请托她在后台想一件事(如设计一份蓝图)。
  *    保留前缀的 fork(继承主 session 出线态快照)+ 一条说明来源的任务框架消息;
  *    工具面 = World 点名的那几把 + 她自己的工作区文件工具;单实例、15 分钟封顶。
@@ -44,6 +44,7 @@ import { CORMINI_TOOL_DECLS, Cormini, HANDOFF_DIR, MAIN, type CorminiOptions } f
 import { AUTHOR_SELF, type WorkspaceGit } from '../../cormini/persona/workspaceGit.ts';
 import { personaWebUiDecl } from './webUiSurface.ts';
 import { VIEWERS_DIR, VIEWER_MEMORY_NOTE_FILE, viewerMemoryNote } from './viewers.ts';
+import { IdentityContacts } from './identity-contacts.ts';
 
 export { HANDOFF_DIR, VIEWERS_DIR, VIEWER_MEMORY_NOTE_FILE, viewerMemoryNote };
 
@@ -78,6 +79,7 @@ const LIMITED_VIEWER_RECALL_TOKENS = 2445;
 const ENROLL_NUDGE_WINDOWS = 3;
 /** recall_viewer 按名字多命中时列出的条数上限 */
 const RECALL_LIST_MAX = 12;
+const CONTACT_RECALL_LIMIT = 3;
 /** 摘要指纹跨热重启保存；全新 session 开场时清空。 */
 const VIEWER_RECALL_STATE_KEY = 'cortiv.viewerRecallDigests';
 
@@ -117,7 +119,7 @@ interface ViewerProfile {
   content: string;
 }
 
-/** 交接后由梦写给醒着的她的「最近在说的事」;runDream 读它并推回主 session */
+/** 后台归档的旧会话短笺，主会话按需读取。 */
 export const RECENT_FILE = 'sessions/_recent.md';
 
 function clip(text: string, max: number): string {
@@ -177,7 +179,10 @@ export function renderDreamTranscript(snapshot: ContextRecord[], maxChars = DREA
   let cut = 0;
   for (const m of snapshot) {
     let piece: string | null = null;
-    if (hasRole(m, 'user')) piece = `[user]\n${clip(textOf(m), 1500)}`;
+    if (hasRole(m, 'user')) {
+      const text = dreamInputText(m);
+      if (text.trim()) piece = `[user]\n${clip(text, 1500)}`;
+    }
     else if (hasRole(m, 'assistant') && textOf(m).trim()) piece = `[assistant]\n${clip(textOf(m), 1500)}`;
     else if (m.item.type === 'function_call') piece = `[调用 ${m.item.name}] ${clip(m.item.arguments, 300)}`;
     else if (m.item.type === 'function_call_output') piece = `[工具回执]\n${clip(textOf(m), 800)}`;
@@ -192,6 +197,51 @@ export function renderDreamTranscript(snapshot: ContextRecord[], maxChars = DREA
   }
   if (cut > 0) parts.push(`[……之后还有 ${cut} 条消息未展开]`);
   return parts.join('\n\n');
+}
+
+/** Legacy internal dream excerpts are already archived. Retain framed player text verbatim. */
+function dreamInputText(record: ContextRecord): string {
+  const text = textOf(record);
+  const refs = record.context.frame?.events;
+  if (!refs?.length) return /^\[memory\] (?:最近在说的事|后台整理浮现)[:：]/u.test(text.trimStart()) ? '' : text;
+  const oldDreams = refs.filter(ref => ref.source === 'persona' && ref.type === 'dream').sort((a, b) => a.start - b.start);
+  if (!oldDreams.length) return text;
+  const retained: string[] = [];
+  let from = 0;
+  for (const ref of oldDreams) {
+    if (ref.start < from || ref.chars < 0 || ref.start + ref.chars > text.length) continue;
+    retained.push(text.slice(from, ref.start));
+    from = ref.start + ref.chars;
+  }
+  retained.push(text.slice(from));
+  return retained.join('');
+}
+
+function dreamSnapshotSource(snapshot: readonly ContextRecord[]) {
+  let fromAt: string | null = null;
+  let toAt: string | null = null;
+  let earliest = Infinity;
+  let latest = -Infinity;
+  let fromCursor: number | null = null;
+  let toCursor: number | null = null;
+  for (const record of snapshot) {
+    for (const ref of record.context.frame?.events ?? []) {
+      // Persona notices and prior handoffs can contain the same original story.
+      const at = Date.parse(ref.ts);
+      if (ref.source === 'persona' || !Number.isFinite(at) || !Number.isSafeInteger(ref.cursor)) continue;
+      if (at < earliest) {
+        earliest = at;
+        fromAt = ref.ts;
+      }
+      if (at > latest) {
+        latest = at;
+        toAt = ref.ts;
+      }
+      if (fromCursor === null || ref.cursor < fromCursor) fromCursor = ref.cursor;
+      if (toCursor === null || ref.cursor > toCursor) toCursor = ref.cursor;
+    }
+  }
+  return { fromAt, toAt, fromCursor, toCursor };
 }
 
 /**
@@ -226,12 +276,13 @@ const RECALL_VIEWER_DECL: Omit<ToolDef, 'handler'> = {
     + 'The [memory] line you get when a person first shows up is only the first line of their file; '
     + 'this returns the whole file when the id is given or the name matches exactly one file. '
     + 'A name search also covers people seen this session who have no file yet and gives their id. '
-    + 'Use this instead of list_files to find people.',
+    + 'The optional source restricts viewer files. Exact queries can also find operator-confirmed historical identities.',
   tags: ['read'],
   parameters: {
     type: 'object',
     properties: {
       id: { type: 'string', description: 'Numeric id, the one shown in a [memory] line.' },
+      source: { type: 'string', description: 'Optional exact World source, such as bilibili or minecraft.' },
       name: {
         type: 'string',
         description: 'Display name or part of it; case-insensitive. Ignored when id is given.',
@@ -318,6 +369,7 @@ export interface CortiVOptions extends CorminiOptions {
 }
 
 export class CortiV extends Cormini {
+  private readonly identityContacts: IdentityContacts;
   /** `<来源>/<键>` 对应上次唤起摘要的指纹；热重启续用，交接与新 session 清空。 */
   private readonly recalledSummary = new Map<string, string>();
   /** `<来源>/<键>` → 本场最近一次见到的昵称;recall_viewer 按名字找人用。新 session 清空。 */
@@ -344,6 +396,7 @@ export class CortiV extends Cormini {
 
   constructor(opts: CortiVOptions) {
     super(opts);
+    this.identityContacts = new IdentityContacts(this.memoryDir);
     this.cognitionEnabled = opts.cognitionEnabled ?? ((): boolean => true);
   }
 
@@ -514,11 +567,24 @@ export class CortiV extends Cormini {
             : t.name === 'delete_file' ? this.committed(t, 'delete', '[deleted] ')
               : t.name === 'append_file' ? this.committed(t, 'append', '[appended] ')
                 : t.name === 'move_file' ? this.committed(t, 'move', '[moved] ')
-                  : t.name === 'save_blob' ? this.committed(t, 'save', '[saved] ')
-                    : t)),
+                      : t.name === 'save_blob' ? this.committed(t, 'save', '[saved] ')
+                        : t.name === 'read_file' ? this.withRecentArchiveRead(t)
+                          : t)),
       ...this.historyTools(),
       this.recallTool(),
     ];
+  }
+
+  private withRecentArchiveRead(tool: ToolDef): ToolDef {
+    return {
+      ...tool,
+      handler: async (args, ctx) => {
+        const result = await tool.handler(args, ctx);
+        if (this.memory.normalize(String(args.path ?? '')) !== RECENT_FILE
+          || typeof result !== 'string' || result.startsWith('[not found]')) return result;
+        return `[旧会话短笺 · ${RECENT_FILE}] 以下按原记录时间理解。任务进度、现场和说话人以当前事件及回执为准。版本可用 git_log 和 git_show 回查。\n${result}`;
+      },
+    };
   }
 
   /** 成功回执触发一次提交尝试；失败回执不提交。 */
@@ -545,13 +611,17 @@ export class CortiV extends Cormini {
   private recallTool(): ToolDef {
     return {
       ...RECALL_VIEWER_DECL,
-      handler: async (args) => this.renderRecall(String(args.id ?? '').trim(), String(args.name ?? '').trim()),
+      handler: async (args) => this.renderRecall(
+        String(args.id ?? '').trim(), String(args.name ?? '').trim(), String(args.source ?? '').trim() || undefined,
+      ),
     };
   }
 
-  private renderRecall(id: string, name: string): string {
+  private renderRecall(id: string, name: string, source?: string): string {
     if (!id && !name) return '[缺参数] 给 id 或 name 其中一个。';
-    const profiles = this.viewerProfiles();
+    const identity = this.identityContacts.lookup(id || name, source, Boolean(id));
+    const filesAndIdentity = (detail: string) => [identity, detail].filter(Boolean).join('\n\n');
+    const profiles = this.viewerProfiles(source);
     const seenAs = (source: string, key: string): string => {
       const n = this.viewerNames.get(`${source}/${key}`);
       return n ? `(本场叫「${n}」)` : '';
@@ -559,15 +629,17 @@ export class CortiV extends Cormini {
     const whole = (p: ViewerProfile): string => `${p.path}${seenAs(p.source, p.key)}\n${p.content.trimEnd()}`;
     if (id) {
       const hits = profiles.filter((p) => p.key === id);
-      if (hits.length > 0) return hits.map(whole).join('\n\n');
-      const seen = [...this.viewerNames].find(([k]) => k.endsWith(`/${id}`));
+      if (hits.length > 0) return filesAndIdentity(hits.map(whole).join('\n\n'));
+      const seen = [...this.viewerNames].find(([k]) => source ? k === `${source}/${id}` : k.endsWith(`/${id}`));
+      if (identity) return filesAndIdentity(seen ? `本场见过当前来源中的 id ${id}。` : '');
       return seen
         ? `id ${id} 还没有档案;本场见过,叫「${seen[1]}」。`
         : `没有 id ${id} 的档案,本场也没见过这个 id。`;
     }
     // 名字对本场名字表与档案首行两处;本场改了名的人首行还是旧名,靠名字表对回那份档案。
     const needle = name.toLowerCase();
-    const liveHits = [...this.viewerNames].filter(([, n]) => n.toLowerCase().includes(needle));
+    const liveHits = [...this.viewerNames].filter(([key, n]) =>
+      (!source || key.startsWith(source + '/')) && n.toLowerCase().includes(needle));
     const liveKeys = new Set(liveHits.map(([k]) => k));
     const files = profiles.filter(
       (p) => p.summary.toLowerCase().includes(needle) || liveKeys.has(`${p.source}/${p.key}`),
@@ -577,9 +649,10 @@ export class CortiV extends Cormini {
       .filter(([k]) => !filed.has(k))
       .map(([k, n]) => `- id ${k.slice(k.indexOf('/') + 1)}「${n}」本场见过,还没有档案。`);
     if (files.length === 0 && live.length === 0) {
+      if (identity) return identity;
       return `没找到叫「${name}」的人:本场没见过这个名字,档案首行里也没有。名字可能改过——他这一场说过话的话,[memory] 行里给过 id。`;
     }
-    if (files.length === 1 && live.length === 0) return whole(files[0]);
+    if (files.length === 1 && live.length === 0) return filesAndIdentity(whole(files[0]));
     const items = [
       ...files.map((p) => `- ${p.path}${seenAs(p.source, p.key)} — ${p.summary}`),
       ...live,
@@ -587,11 +660,11 @@ export class CortiV extends Cormini {
     const lines = [`找到 ${items.length} 个:`, ...items.slice(0, RECALL_LIST_MAX)];
     if (items.length > RECALL_LIST_MAX) lines.push(`…还有 ${items.length - RECALL_LIST_MAX} 个没列;名字给得更完整一点。`);
     if (files.length > 0) lines.push('要整份档案,用 id 再调一次。');
-    return lines.join('\n');
+    return filesAndIdentity(lines.join('\n'));
   }
 
   /** viewers/ 下每份档案。目录不存在返回空。 */
-  private viewerProfiles(): ViewerProfile[] {
+  private viewerProfiles(onlySource?: string): ViewerProfile[] {
     const root = join(this.memoryDir, VIEWERS_DIR);
     const out: ViewerProfile[] = [];
     let sources: string[];
@@ -601,6 +674,7 @@ export class CortiV extends Cormini {
       return out;
     }
     for (const source of sources) {
+      if (onlySource && source !== onlySource) continue;
       if (source.startsWith('.')) continue;
       const dir = join(root, source);
       if (!statSync(dir).isDirectory()) continue;
@@ -781,9 +855,21 @@ export class CortiV extends Cormini {
   onDelivery(ctx: { events: EventEnvelope[] }): void {
     super.onDelivery(ctx);
     let recallChanged = false;
+    let contactsLeft = CONTACT_RECALL_LIMIT;
     const limitedBudget = { remaining: LIMITED_VIEWER_RECALL_TOKENS };
     for (const e of ctx.events) {
       if (e.origin !== 'external') continue;
+      if (contactsLeft > 0 && !isAudienceLimited(e)) {
+        const identity = this.identityContacts.forEvent(e);
+        if (identity) {
+          const key = 'contact:' + createHash('sha256').update(identity).digest('base64url');
+          if (!this.recalledSummary.has(key) && this.injectViewerMemory(identity, limitedBudget)) {
+            this.recalledSummary.set(key, key);
+            contactsLeft--;
+            recallChanged = true;
+          }
+        }
+      }
       recallChanged = (isAudienceLimited(e)
         ? this.recallImportantViewers(e, limitedBudget)
         : this.recallViewers(e)) || recallChanged;
@@ -947,7 +1033,7 @@ export class CortiV extends Cormini {
     const unfinished = this.dreamUnfinished
       ? '上一次的后台整理没跑成,重试也没成,那一段没有短笺。'
       : '';
-    lines.splice(empty, 0, '后台正在整理,过一会儿会把你刚才在忙的事写成一张短笺送来。' + unfinished);
+    lines.splice(empty, 0, `后台整理的旧会话短笺完成后可按需读 ${RECENT_FILE}，以原记录日期理解。` + unfinished);
     return lines;
   }
 
@@ -1008,25 +1094,28 @@ export class CortiV extends Cormini {
   private async runDream(snapshot: ContextRecord[]): Promise<void> {
     const core = this.core;
     if (!core) return;
+    const transcript = renderDreamTranscript(snapshot);
+    if (!transcript.trim()) return;
+    const source = dreamSnapshotSource(snapshot);
     const before = this.readRecent();
     const surfaced = await core.spawnFork({
       id: DREAM,
       messages: [
         message('system', this.dreamPrompt()),
-        message('user', renderDreamTranscript(snapshot)),
+        message('user', `[旧会话快照来源] ${JSON.stringify(source)}\n\n${transcript}`),
       ],
       capNote: `(这次后台整理没做完:${DREAM_ROUNDS} 轮用满被收线了,已经落盘的部分有效,剩下的没整理。)`,
       wrapUpHint: '收线:该落盘的现在写完,下一轮直接给结论,不要再调工具。',
     });
-    // 从本次更新的 recent 文件读取摘要，独立于 fork 最终文本。
+    // 工作区和 fork 已保存原文。诊断只登记来源，不把整理完成时间当新事件交给主会话。
     const recent = this.readRecent();
-    if (recent && recent !== before) {
-      core.injectInternal(`[memory] 最近在说的事:${clip(recent, 900)}`, 'dream');
-    }
     const text = surfaced.trim();
-    if (text && text !== '(nothing)') {
-      core.injectInternal(`[memory] 后台整理浮现:${clip(text, 600)}`, 'dream');
-    }
+    const noteChanged = Boolean(recent && recent !== before);
+    const hasForkText = Boolean(text && text !== '(nothing)');
+    if (noteChanged || hasForkText) core.log.emit('info', '后台整理已归档', {
+      event: 'memory.reference',
+      data: { session: DREAM, source, ...(noteChanged ? { path: RECENT_FILE } : {}), hasForkText, historical: true },
+    });
   }
 
   /** 梦这一轮写的交接笔记;没写成就返回空串(上一场的旧文件不冒充新的) */
@@ -1051,13 +1140,13 @@ export class CortiV extends Cormini {
       `一轮里可以同时发多个互不依赖的调用——要读的档案一次读齐,整理好的文件一次写齐,`,
       `回执会一起回来。轮数有限(最多 ${DREAM_ROUNDS} 轮),一轮只发一个调用会让你做不完;`,
       '每轮先想清楚这一轮要动哪几个文件,然后一次发齐。',
-      '要做的事(第 1 件先写,写完会原样浮到主意识那一侧,别等最后):',
-      `1. 交接笔记 ${RECENT_FILE}:把我这一段的话题和行动整理成「最近在说的事」。`,
+      '第 1 件先写，方便主会话需要时查询。',
+      `1. 写 ${RECENT_FILE}，整理这段旧会话。标上快照的原时间和游标，缺失则写未知。`,
       '   300 字以内、连贯的中文散文,只留还没了结的线索——我答应观众的事、在追的',
       '   目标、卡住的问题、跟观众之间还挂着的梗;并写清哪些已经完结、不必再提。',
       '   不要罗列、不要编号、不要照抄我的原句,也不要转抄上一份交接笔记或反复传递旧台词。',
       '   调用入参是拟发内容;观众是否听到、听到多少以实际回执和后续事件为准,保留失败、未播完和修订的区别。',
-      '   主意识会原样读到整份文件,用它自然接续当前话题或动作;不必口头表示意识到暂停、清空或交接。',
+      '   对任务只记截至快照时已知的状态，保留随后回执待核验的边界。主会话按需查询这份旧短笺。',
       `2. 人物档案:值得记住的人写/并入 ${VIEWERS_DIR}/<来源>/<键>.md。`,
       '   键=[memory] 行里给出的那个 id(「××(id 12345)还没有档案」/「你记得××的12345:…」),',
       '   记录里没给 id 的人就别立档——猜一个键出来,下次认人会永远查不到。',
@@ -1088,8 +1177,7 @@ export class CortiV extends Cormini {
       '   笔记顶部已有的 # 开头那行是 WebUI 留给你的,原样保留,别删也别改。',
       '5. 外部世界的结论,只收记录里的回执能支持的、或者我核对过的;对不上的写成「我以为」。',
       '6. 别改宪法(CONSTITUTION.md)。',
-      '全部落盘后结束。最后一段话:若没有必须浮给主意识的事,只写 (nothing);',
-      '若有(比如旧会话头部有还在跟、但主意识可能已经忘了的事),用第一人称一两行写回。',
+      '把仍需接续的承诺写入短笺，注明原记录时间和待核验的回执。全部落盘后返回 (nothing)。',
       '不要把自己写成“她”、另一个人或给主意识做旁白。',
     ].join('\n');
   }

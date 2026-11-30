@@ -14,6 +14,7 @@ import type {
 } from '../../core/types.ts';
 import type { Language } from '../../core/language.ts';
 import { nowIso, SYSTEM_TIMEZONE } from '../../core/util.ts';
+import { delayedSourceText, sourceTimeRange } from '../source-time.ts';
 import {
   AudienceAdmission,
   type AudienceAdmissionCandidate,
@@ -1218,13 +1219,18 @@ export class BilibiliWorld implements World {
     if (receipt.status !== 'fallback') return;
     for (const [index, message] of messages.entries()) {
       const cursor = receipt.sources[index].cursor;
+      const timing = sourceTimeRange([message.ts]);
       void host.pushEvent({
         source: this.id,
         ts: message.ts,
         type: 'bilibili.danmaku',
         senderKey: message.senderKey,
-        text: message.text,
-        meta: { ...message.meta, ...(cursor === undefined ? {} : { sourceCursors: [cursor] }) },
+        text: delayedSourceText(message.text, timing, Date.now()),
+        meta: {
+          ...message.meta,
+          ...(cursor === undefined ? {} : { sourceCursors: [cursor] }),
+          ...(timing ? { sourceTimeRange: timing } : {}),
+        },
       }, { trigger: 'debounce' }).catch((error) => host.log.warn('弹幕快速回复回退失败', { err: String(error) }));
     }
   }
@@ -1255,19 +1261,22 @@ export class BilibiliWorld implements World {
         totalDropped: this.admissionDropped,
       });
     }
+    const deliveredAt = Date.now();
     return projected.selected.map((selection) => {
       const item = selection.candidate.meta!.item;
       const { indexes, arrivalSignalTypes } = groups[selection.index];
+      const timing = sourceTimeRange(indexes.flatMap(index => sourceCandidates[index].sourceEvents.map(event => event.ts)));
       const importantParticipants = audienceParticipantDetails(item, selection.importantParticipants);
       return {
         candidateIndexes: indexes,
         event: {
           type: item.type,
-          text: item.text,
+          text: delayedSourceText(item.text, timing, deliveredAt),
           ...(item.senderKey ? { senderKey: item.senderKey } : {}),
           meta: {
             ...item.meta,
             ...(arrivalSignalTypes ? { arrivalSignalTypes } : {}),
+            ...(timing ? { sourceTimeRange: timing } : {}),
             audienceAdmission: {
               limitingActive: projected.metrics.limitingActive,
               lane: selection.lane,

@@ -558,12 +558,14 @@ describe('CortiV 并行梦', () => {
   let externals: Array<{ text: string; kind?: string }>;
   let forks: ForkOptions[];
   let forkResult: () => Promise<string>;
+  let references: Array<unknown>;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'cormini-mem-'));
     injected = [];
     externals = [];
     forks = [];
+    references = [];
     forkResult = async () => '(nothing)';
     p = new CortiV({ memoryDir: dir, context: NOTE_CONTEXT });
     p.attach(
@@ -572,6 +574,12 @@ describe('CortiV 并行梦', () => {
         injectExternal: (text, kind) => externals.push({ text, kind }),
         toolsTagged: (tag) => new Set(tag === 'speak' ? ['vtuber_act'] : []),
         sessionInfo: sessionInfoOf(900),
+        log: {
+          ...nullLogger(),
+          emit: (_level, _text, opts) => {
+            if (opts?.event === 'memory.reference') references.push(opts.data);
+          },
+        },
         spawnFork: async (opts) => {
           forks.push(opts);
           return forkResult();
@@ -729,25 +737,39 @@ describe('CortiV 并行梦', () => {
     }
   });
 
-  it('梦写了交接笔记就推回主 session;没写就不推', async () => {
+  it('后台笔记晚到时只登记旧快照的时间和游标，原文可按需分页读', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     // 没写:只有 (nothing),不打扰
     await p.onHandoff(records([{ role: 'user', content: 'x' }]), HANDOFF_CTX);
     await vi.advanceTimersByTimeAsync(0);
     expect(injected.filter((i) => i.text.includes('最近在说的事'))).toHaveLength(0);
 
-    // 写了:整份原样送到她面前
+    // 工作区保留原文，主会话不会收到一次新投递。
     forkResult = async () => {
       mkdirSync(join(dir, 'sessions'), { recursive: true });
       writeFileSync(join(dir, RECENT_FILE), '还差两只羊做床,云那个梗还挂着。', 'utf8');
       return '(nothing)';
     };
-    await p.onHandoff(records([{ role: 'user', content: 'y' }]), HANDOFF_CTX);
+    const source = { fromAt: '2026-12-01T00:09:22+08:00', toAt: '2026-12-01T00:10:18+08:00',
+      fromCursor: 19, toCursor: 24 };
+    await p.onHandoff(records([{
+      role: 'user', content: 'abc',
+      frame: { events: [
+        { cursor: 22, ts: source.toAt, source: 'minecraft', type: 'minecraft.task', start: 0, chars: 1 },
+        { cursor: 19, ts: source.fromAt, source: 'bilibili', type: 'bilibili.danmaku', start: 1, chars: 1 },
+        { cursor: 24, ts: source.fromAt, source: 'minecraft', type: 'minecraft.task', start: 2, chars: 1 },
+        { cursor: 30, ts: '2026-12-01T00:13:05+08:00', source: 'persona', type: 'dream', start: 3, chars: 0 },
+      ] },
+    }]), HANDOFF_CTX);
     await vi.advanceTimersByTimeAsync(0);
-    const notes = injected.filter((i) => i.text.includes('最近在说的事'));
-    expect(notes).toHaveLength(1);
-    expect(notes[0].kind).toBe('dream');
-    expect(notes[0].text).toContain('还差两只羊做床');
+    expect(injected.some((i) => i.kind === 'dream' || i.text.includes('还差两只羊做床'))).toBe(false);
+    expect(externals.some((i) => i.text.includes('还差两只羊做床'))).toBe(false);
+    expect(references).toEqual([{ session: 'dream', source, path: RECENT_FILE, hasForkText: false, historical: true }]);
+    expect(forks.at(-1)?.messages.find((m) => m.role === 'user')?.content).toContain(JSON.stringify(source));
+    const reader = p.declareSessions().find((d) => d.id === 'main')!.tools().find((t) => t.name === 'read_file')!;
+    expect(await reader.handler({ path: RECENT_FILE, offset: 1, limit: 1 }, { role: 'main', log: nullLogger() }))
+      .toMatch(/^\[旧会话短笺[\s\S]*以当前事件及回执为准[\s\S]*第 1-1 行[\s\S]*还差两只羊做床/);
+    expect(readFileSync(join(dir, RECENT_FILE), 'utf8')).toBe('还差两只羊做床,云那个梗还挂着。');
   });
 
   it('上一场留下的旧交接笔记不冒充这一场的', async () => {
@@ -759,7 +781,7 @@ describe('CortiV 并行梦', () => {
     expect(injected.filter((i) => i.text.includes('最近在说的事'))).toHaveLength(0);
   });
 
-  it('梦浮现 (nothing) 不打扰;非空浮现注入 [memory] 行', async () => {
+  it('梦的最终历史说明仍留在 fork 中，无新对话投递', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     await p.onHandoff(records([{ role: 'user', content: 'x' }]), HANDOFF_CTX);
     await vi.advanceTimersByTimeAsync(0);
@@ -768,9 +790,10 @@ describe('CortiV 并行梦', () => {
     forkResult = async () => '老王托我明天提醒他交房租,这事在旧会话开头。';
     await p.onHandoff(records([{ role: 'user', content: 'y' }]), HANDOFF_CTX);
     await vi.advanceTimersByTimeAsync(0);
-    const dreams = injected.filter((i) => i.kind === 'dream');
-    expect(dreams).toHaveLength(1);
-    expect(dreams[0].text).toContain('老王托我明天提醒他交房租');
+    expect(injected.filter((i) => i.kind === 'dream')).toHaveLength(0);
+    expect(references).toEqual([{ session: 'dream', source: {
+      fromAt: null, toAt: null, fromCursor: null, toCursor: null,
+    }, hasForkText: true, historical: true }]);
   });
 
   it('单实例排队:上一场梦没结束,下一场快照排队等', async () => {
@@ -884,6 +907,21 @@ describe('CortiV 梦整理失败重试', () => {
 });
 
 describe('renderDreamTranscript', () => {
+  it('省略旧后台整理，保留同帧外部事件原文', () => {
+    const old = '[memory] 后台整理浮现:任务还在跑';
+    const live = '[memory] 后台整理浮现:我想问的是刚才的回执';
+    const ts = '2026-12-01T00:13:05+08:00';
+    const out = renderDreamTranscript(records([
+      { role: 'user', content: old },
+      { role: 'user', content: `${old}\n${live}`, frame: { events: [
+        { cursor: 27, ts, start: 0, chars: old.length, source: 'persona', type: 'dream' },
+        { cursor: 28, ts, start: old.length + 1, chars: live.length, source: 'minecraft', type: 'minecraft.chat' },
+      ] } },
+    ]));
+    expect(out).not.toContain(old);
+    expect(out).toContain(live);
+  });
+
   it('头部优先:超预算截掉尾部并注明未展开,不宣称原始尾巴仍在新会话', () => {
     const snapshot: ChatMessage[] = [
       { role: 'system', content: 'sys' },
