@@ -863,7 +863,7 @@ export class CortiV extends Cormini {
         const identity = this.identityContacts.forEvent(e);
         if (identity) {
           const key = 'contact:' + createHash('sha256').update(identity).digest('base64url');
-          if (!this.recalledSummary.has(key) && this.injectViewerMemory(identity, limitedBudget)) {
+          if (!this.recalledSummary.has(key) && this.injectViewerMemory(`[memory] ${identity}`, limitedBudget)) {
             this.recalledSummary.set(key, key);
             contactsLeft--;
             recallChanged = true;
