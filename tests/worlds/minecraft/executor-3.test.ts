@@ -1988,6 +1988,8 @@ describe('要炉子:与工作台同一套三档', () => {
 });
 
 describe('Reflexes 摔落', () => {
+  type ReadRecoverySurface = () => 'dry' | 'water-surface' | null;
+
   function fallBot() {
     const pf = fakePathfinder();
     const events = new EventEmitter();
@@ -2016,7 +2018,7 @@ describe('Reflexes 摔落', () => {
     };
   }
 
-  function recoveryReflex(bot: ReturnType<typeof fallBot>) {
+  function recoveryReflex(bot: ReturnType<typeof fallBot>, readFallRecoverySurface?: ReadRecoverySurface) {
     const resumed: object[] = [];
     const hold = { owner: Symbol('test-fall-hold') };
     const { exec: environmentExec } = makeExecutorOn(bot);
@@ -2034,8 +2036,26 @@ describe('Reflexes 摔落', () => {
       reactCooldownSec: () => 8,
       antiDrown: () => false,
       antiLava: () => false,
+      ...(readFallRecoverySurface ? { readFallRecoverySurface } : {}),
     });
     return { hold, reflexes, resumed };
+  }
+
+  function queuedRecovery(bot: ReturnType<typeof fallBot>, readFallRecoverySurface: ReadRecoverySurface, antiDrown = false) {
+    const { exec, reports } = makeExecutorOn(bot);
+    const reflexes = new Reflexes({
+      getBot: () => bot as never,
+      pauseEnvironment: (reason) => exec.pauseForEnvironment(reason),
+      resumeEnvironment: (token) => exec.resumeAfterEnvironment(token),
+      report: (report) => reports.push(report), log,
+      preempt: (reason) => exec.preempt(reason),
+      stopFallTask: (reason) => exec.stopCurrent(reason),
+      resumeAfterFall: (token) => exec.resumeQueue(token),
+      fightBack: () => false, fleeHealth: () => 10, reactCooldownSec: () => 8,
+      antiDrown: () => antiDrown, antiLava: () => false,
+      readFallRecoverySurface,
+    });
+    return { exec, reports, reflexes };
   }
 
   function crossStopThreshold(bot: ReturnType<typeof fallBot>, reflexes: Reflexes): void {
@@ -2043,6 +2063,16 @@ describe('Reflexes 摔落', () => {
     vi.advanceTimersByTime(200);
     bot.entity.position = new V(0.5, 73, 0.5);
     vi.advanceTimersByTime(200);
+  }
+
+  function setFallBlocks(
+    bot: ReturnType<typeof fallBot>,
+    blocks: Partial<Record<number, { name: string; boundingBox: string } | null>>,
+  ): void {
+    bot.blockAt = ((pos: V) => {
+      const y = Math.floor(pos.y);
+      return y in blocks ? blocks[y] : { name: 'air', boundingBox: 'empty' };
+    }) as typeof bot.blockAt;
   }
 
   it('普通受伤落差只记录:未到深坠阈值不抢占任务', () => {
@@ -2393,6 +2423,123 @@ describe('Reflexes 摔落', () => {
     vi.advanceTimersByTime(800);
     expect(resumed).toEqual([hold]);
     reflexes.stop();
+  });
+
+  it('深坠后在水面连续换气:浮动仍会按原顺序交还队列', async () => {
+    const bot = fallBot();
+    const { exec, reports, reflexes } = queuedRecovery(bot, () => 'water-surface');
+
+    try {
+      crossStopThreshold(bot, reflexes);
+      exec.submit([{ skill: 'chat', text: '一' }], 'append');
+      exec.submit([{ skill: 'chat', text: '二' }], 'append');
+      expect(exec.status().hold).toContain('深坠落超过 6 格');
+
+      setFallBlocks(bot, { 73: { name: 'water', boundingBox: 'empty' } });
+      bot.entity.velocity.y = 0;
+      await vi.advanceTimersByTimeAsync(200);
+      bot.entity.position = new V(0.65, 73.12, 0.5);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(bot.said).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(250);
+      expect(exec.status().hold).toBeNull();
+      expect(bot.said).toEqual(['一', '二']);
+      expect(reports.filter((report) => report.kind === 'done')).toHaveLength(2);
+      expect(reports.some((report) => report.text.includes('浮在水面且连续换气'))).toBe(true);
+    } finally {
+      reflexes.stop();
+    }
+  });
+
+  it.each([
+    ['再次淹没头部', { 74: { name: 'water', boundingBox: 'empty' } }],
+    ['头部区块未加载', { 74: null }],
+    ['身体碰到岩浆', { 72: { name: 'lava', boundingBox: 'empty' } }],
+  ])('深坠后%s:水面恢复窗口必须重新计时', (_label, obstruction) => {
+    const bot = fallBot();
+    let recovery: 'water-surface' | null = 'water-surface';
+    const { hold, reflexes, resumed } = recoveryReflex(bot, () => recovery);
+    const water = { name: 'water', boundingBox: 'empty' };
+    try {
+      crossStopThreshold(bot, reflexes);
+      bot.entity.velocity.y = 0;
+      setFallBlocks(bot, { 73: water });
+      vi.advanceTimersByTime(400);
+      recovery = null;
+      setFallBlocks(bot, { 73: water, ...obstruction });
+      vi.advanceTimersByTime(1_000);
+      expect(resumed).toEqual([]);
+
+      recovery = 'water-surface';
+      setFallBlocks(bot, { 73: water });
+      vi.advanceTimersByTime(600);
+      expect(resumed).toEqual([]);
+      vi.advanceTimersByTime(200);
+      expect(resumed).toEqual([hold]);
+    } finally {
+      reflexes.stop();
+    }
+  });
+
+  it('深坠由短暂干地变到水面:两个安全窗口不叠加', () => {
+    const bot = fallBot();
+    let recovery: 'dry' | 'water-surface' = 'dry';
+    const { hold, reflexes, resumed } = recoveryReflex(bot, () => recovery);
+    try {
+      crossStopThreshold(bot, reflexes);
+      bot.entity.velocity.y = 0;
+      bot.entity.onGround = true;
+      setFallBlocks(bot, { 72: { name: 'stone', boundingBox: 'block' } });
+      vi.advanceTimersByTime(400);
+      expect(resumed).toEqual([]);
+
+      bot.entity.onGround = false;
+      recovery = 'water-surface';
+      setFallBlocks(bot, { 73: { name: 'water', boundingBox: 'empty' } });
+      vi.advanceTimersByTime(600);
+      expect(resumed).toEqual([]);
+      vi.advanceTimersByTime(200);
+      expect(resumed).toEqual([hold]);
+    } finally {
+      reflexes.stop();
+    }
+  });
+
+  it('头已在水面但溺水自救仍占身体:等待危险解除后再计时', async () => {
+    const bot = fallBot();
+    let recovery: 'water-surface' | null = null;
+    const { exec, reflexes } = queuedRecovery(bot, () => recovery, true);
+    const water = { name: 'water', boundingBox: 'empty' };
+    try {
+      crossStopThreshold(bot, reflexes);
+      exec.submit([{ skill: 'chat', text: '恢复后继续' }], 'append');
+      bot.entity.velocity.y = 0;
+      bot.oxygenLevel = 4;
+      setFallBlocks(bot, { 73: water, 74: water });
+      await vi.advanceTimersByTimeAsync(2_400);
+      expect(reflexes.environmentOwnerKind).toBe('drown');
+      expect(exec.status().hold).toContain('防溺水上浮找岸');
+
+      recovery = 'water-surface';
+      setFallBlocks(bot, { 73: water });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(reflexes.environmentOwnerKind).toBe('drown');
+      expect(exec.status().hold).toContain('深坠落超过 6 格');
+      expect(bot.said).toEqual([]);
+
+      bot.oxygenLevel = 20;
+      await vi.advanceTimersByTimeAsync(600);
+      expect(reflexes.environmentOwnerKind).toBeNull();
+      expect(exec.status().hold).toContain('深坠落超过 6 格');
+      expect(bot.said).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(250);
+      expect(exec.status().hold).toBeNull();
+      expect(bot.said).toEqual(['恢复后继续']);
+    } finally {
+      reflexes.stop();
+    }
   });
 
   it.each(['death', 'reconnect', 'stop'] as const)('%s 清除旧身体的深坠恢复代次', (terminal) => {
