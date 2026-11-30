@@ -654,7 +654,7 @@ export function renderChecks(parsed: readonly CheckParsed[], world: CheckWorld):
     [
       `${ok.length} 条符合`,
       bad.length > 0 ? `${bad.length} 条不符` : '',
-      unknown.length > 0 ? `${unknown.length} 条没对上(区块没加载)` : '',
+      unknown.length > 0 ? `${unknown.length} 条${world.playerVisionOnly ? '未能观测' : '没对上(区块没加载)'}` : '',
       errored.length > 0 ? `${errored.length} 条没受理` : '',
     ].filter(Boolean).join('、'),
   ].join(':');
