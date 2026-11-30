@@ -1,0 +1,74 @@
+import { createRequire } from 'node:module';
+import { isAbsolute, join } from 'node:path';
+import type { Bot } from 'mineflayer';
+import type { ToolDef } from '../../core/types.ts';
+import type { MinecraftConfigSection } from './config.ts';
+
+type Declaration = Omit<ToolDef, 'handler'>;
+export type VoiceBlob = { bytes: Uint8Array; mime: string };
+type VoiceTranscript = { speaker: { name: string; uuid: string }; text: string; observedAt: string; utteranceId: string };
+type WorldObservation = { key: string | null; dimensionType: string | null };
+type VoiceDelivery = {
+  protocol: 'agent-mc/chat-delivery/v1'; id: string; status: 'sent'; sentAt: string;
+  channel: 'public' | 'private'; to?: string; text: string; callId?: string;
+  boundary: 'client-transport'; recipientRead: 'unknown'; publicSpeechArtifactId?: string;
+};
+interface ConnectedProfile {
+  host: string; port: number; username: string; version: string;
+  viewerAssetsDir?: string; viewerMaxSessions?: number; remoteTextures?: boolean;
+  viewerSpeakerName?: string; viewerSpeechSourceId?: string;
+  performanceBridge?: { module: string; endpoint: string };
+  simpleVoiceChat?: { enabled: boolean };
+}
+
+interface ServicesSdk {
+  readonly SIMPLE_VOICE_CHAT_TOOL: Declaration;
+  readonly MINECRAFT_CHAT_TOOL: Declaration;
+  installWorldIdentity(bot: Bot): unknown;
+  attachConnectedViewer(bot: Bot, options: {
+    port: number; assetsDir: string; maxSessions?: number; remoteTextures?: boolean;
+    speakerName?: string; speechSourceId?: string; performanceBridge?: ConnectedProfile['performanceBridge'];
+    signal: AbortSignal;
+  }): Promise<{ url: string; close(): Promise<void> }>;
+  createBorrowedSimpleVoiceChat(options: {
+    config(): NonNullable<ConnectedProfile['simpleVoiceChat']>;
+    currentBot(): Bot | null;
+    serverHost(): string;
+    blob(handle: string): Promise<VoiceBlob | null>;
+    deliver(row: VoiceTranscript, world: WorldObservation): void;
+    publicSpeechReceipt?(receipt: Readonly<Record<string, unknown>>): void;
+    performanceReceipt?(receipt: Readonly<Record<string, unknown>>): void;
+  }): {
+    sync(): void;
+    publicChat(delivery: VoiceDelivery): string | undefined;
+    call(args: Record<string, unknown>, signal?: AbortSignal): Promise<{text: string; data?: Record<string, unknown>}>;
+    status(): {connected?: boolean; udpAuthenticated?: boolean; udpValidated?: boolean};
+    stop(): Promise<void>;
+  };
+  playerChatLine(args: Record<string, unknown>): { line: string } | { error: string };
+  sendChat(bot: Bot, text: string, dispatch: (line: string, send: () => void) => void): string | void;
+  chatDeliveryMessage(text: string): Pick<VoiceDelivery, 'channel' | 'text' | 'to'> | null;
+}
+
+export function loadConnectedServices(cfg: MinecraftConfigSection): { profile: ConnectedProfile; sdk: ServicesSdk } | undefined {
+  const file = cfg.connectedServicesProfileFile;
+  if (!file) return undefined;
+  if (!isAbsolute(file)) throw new Error('Minecraft connectedServicesProfileFile must be an absolute path');
+  const root = process.env.CORTICO_MINECRAFT_SDK_ROOT;
+  if (!root || !isAbsolute(root)) throw new Error('Minecraft connected services require CORTICO_MINECRAFT_SDK_ROOT');
+  const sdkRequire = createRequire(join(root, 'package.json'));
+  const { loadMinecraftClientConfig } = sdkRequire('agent-mc-world/client') as {
+    loadMinecraftClientConfig(path: string): { cfg: ConnectedProfile };
+  };
+  const { cfg: profile } = loadMinecraftClientConfig(file);
+  if (profile.host !== cfg.host || profile.port !== cfg.port || profile.username !== cfg.username || profile.version !== cfg.version) {
+    throw new Error('Minecraft connected services profile does not match the selected server, account and version');
+  }
+  const sdk = sdkRequire('agent-mc-world/extension') as ServicesSdk;
+  return { profile, sdk };
+}
+
+export function connectedServicesToolDecls(cfg: MinecraftConfigSection): readonly Declaration[] {
+  const services = loadConnectedServices(cfg);
+  return services?.profile.simpleVoiceChat?.enabled ? [services.sdk.SIMPLE_VOICE_CHAT_TOOL, services.sdk.MINECRAFT_CHAT_TOOL] : [];
+}

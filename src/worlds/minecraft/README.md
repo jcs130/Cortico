@@ -202,6 +202,8 @@ WebUI 隔着代理看到的表面必须与直连时一模一样。
 - **外部服务器**：`start`/`stop`/`reconnect` 只开关 bot 的连接，不启停对方的服务器，也不读本地服务器目录。断开后不再自动重连，直到再次连接。最近一次点的连接或断开记在 `data/minecraft-link.json`，World 启动时照它连接或保持断开；没有记录时启动即连接。`reconnect` 结束当前连接上的任务后按配置里的目标重新连接。
 - **私服登录**：`worlds.minecraft.serverLoginFile` 可填写私有账号绑定文件的绝对路径。使用此功能时，部署进程的 `CORTICO_MINECRAFT_SDK_ROOT` 指向已安装的 `agent-mc-world` 包目录。引擎按服务器地址与游戏账号匹配绑定，收到登录确认并出生后开放游戏工具。修改路径后重新挂载 World。
 - **本机观战网页**：部署环境中设置 `CORTICO_MINECRAFT_VIEWER_LOOPBACK=1` 时，内置 viewer 仅监听 `127.0.0.1`。
+- **增强观战与游戏语音**：`worlds.minecraft.connectedServicesProfileFile` 指向已安装 SDK 的游戏档案。服务器、账号与版本须与当前连接一致。增强 viewer 和 SVC 都附着在认证完成的连接上，随连接释放。
+- **执行模式**：`worlds.minecraft.controlMode` 默认 `direct`，主人格直接交给原版队列。选择 `worker` 时，`worlds.minecraft.worker` 配置决策模型；目标执行者使用同一个原版队列并等待原生终态。语音、观战和连接档案由两种模式共用。更改模式在重载后生效。
 - **连接目标**：host、port、username、version 在连接开启时锁定，自动重连沿用同一目标；配置改动在下一次连接（断开后连接、`reconnect`，或本地托管停止后重新启动）时采用，之前 `server.state` 的 `pending` 给出待采用的目标。观察者与玩家客户端连同一个目标。
 - **状态**：`server.state` 里 `reachable` 只表示端口能建立 TCP 连接；bot 是否进入世界看 `link.phase`（`stopped`/`connecting`/`online`/`retrying`），`online` 只在 spawn 之后出现。`link.failure` 转述最近一次失败：服务器的断开理由原文（JSON 文本或 NBT 组件取出的文字、翻译键），能从翻译键或原版英文措辞认出时标出白名单、认证、版本、封禁、同名在线类别；或网络错误原文。
 - **观察者客户端**：窗口出现表示客户端进程已就绪，进服和附身另按玩家列表确认。`client.enabled=false` 时仍可手动启停；World 启动及一键挂载不自动启动它。

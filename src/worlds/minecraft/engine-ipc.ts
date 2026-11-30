@@ -52,7 +52,13 @@ export type EngineCast =
   /** x-hot 配置快照(整段替换值,不换对象身份) */
   | { kind: 'config'; cfg: MinecraftConfigSection }
   /** 主进程可选宿主能力的当前状态；子进程据此提供或移除对应句柄。 */
-  | { kind: 'caps'; cognition: boolean };
+  | { kind: 'caps'; cognition: boolean }
+  | { kind: 'cancel-voice'; id: number };
+
+export interface VoiceBlobReply { b64: string; mime: string }
+
+/** Maximum PCM16 upload supported by the native voice SDK. */
+export const MAX_VOICE_BLOB_BYTES = 4 * 1024 * 1024;
 
 /** StoragePart 的可序列化描述(stat 现值随状态推送,clear 走请求) */
 export interface StorageStat {
@@ -96,6 +102,7 @@ export type HostRequest =
       opts?: PushOptions;
     }
   | { kind: 'drain' }
+  | { kind: 'voice-blob'; handle: string }
   /**
    * 主进程按 World 声明的工具名校验 req.tools。
    * 宿主能力不可用时，error 以 COGNITION_ABSENT 开头。

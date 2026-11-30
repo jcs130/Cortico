@@ -11,6 +11,7 @@ import type {
   IpcToolOutcome,
   MainToChild,
   StorageStat,
+  VoiceBlobReply,
 } from './engine-ipc.ts';
 import type {
   EventEnvelope,
@@ -35,6 +36,7 @@ const HOST_RPC_TIMEOUT_MS = 10_000;
 const COGNITION_RPC_TIMEOUT_MS = 16 * 60_000;
 let nextHostReqId = 1;
 const pendingHost = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
+const voiceCalls = new Map<number, AbortController>();
 
 function hostRpc(req: HostRequest, timeoutMs = HOST_RPC_TIMEOUT_MS): Promise<unknown> {
   const id = nextHostReqId++;
@@ -47,6 +49,11 @@ function hostRpc(req: HostRequest, timeoutMs = HOST_RPC_TIMEOUT_MS): Promise<unk
     pendingHost.set(id, { resolve, reject, timer });
     send({ t: 'hreq', id, req });
   });
+}
+
+async function readVoiceBlob(handle: string): Promise<{ bytes: Uint8Array; mime: string } | null> {
+  const blob = await hostRpc({ kind: 'voice-blob', handle }) as VoiceBlobReply | null;
+  return blob === null ? null : { bytes: Buffer.from(blob.b64, 'base64'), mime: blob.mime };
 }
 
 /** 同步 Core 接口不能经异步 IPC 调用，使用时抛错。 */
@@ -183,7 +190,7 @@ function pushStatus(): void {
   send({ t: 'note', note });
 }
 
-async function handleRequest(req: EngineRequest): Promise<unknown> {
+async function handleRequest(req: EngineRequest, requestId: number): Promise<unknown> {
   if (req.kind === 'init') {
     if (mod) throw new Error('已经 init 过了');
     cfg = req.init.cfg;
@@ -191,6 +198,7 @@ async function handleRequest(req: EngineRequest): Promise<unknown> {
       cfg,
       timezone: req.init.timezone,
       botName: req.init.botName,
+      voiceBlob: readVoiceBlob,
       ...(req.init.dataDir ? { dataDir: req.init.dataDir } : {}),
     });
     await mod.start(host);
@@ -215,13 +223,20 @@ async function handleRequest(req: EngineRequest): Promise<unknown> {
   if (req.kind === 'tool') {
     const tool = mod.tools().find((t) => t.name === req.name);
     if (!tool) throw new Error(`未知工具「${req.name}」`);
-    const out = await withAnchors({ sess: req.role, ...(req.callId ? { call: req.callId } : {}), ...(req.round !== null ? { round: req.round } : {}) }, () => tool.handler(req.args, {
-      role: req.role,
-      log,
-      ...(req.callId ? { callId: req.callId } : {}),
-      ...(req.round !== null ? { round: req.round } : {}),
-    }));
-    return toolOutcomeOverIpc(out);
+    const voice = req.name === 'mc_svc' ? new AbortController() : null;
+    if (voice) voiceCalls.set(requestId, voice);
+    try {
+      const out = await withAnchors({ sess: req.role, ...(req.callId ? { call: req.callId } : {}), ...(req.round !== null ? { round: req.round } : {}) }, () => tool.handler(req.args, {
+        role: req.role,
+        log,
+        ...(req.callId ? { callId: req.callId } : {}),
+        ...(req.round !== null ? { round: req.round } : {}),
+        ...(voice ? { signal: voice.signal } : {}),
+      }));
+      return toolOutcomeOverIpc(out);
+    } finally {
+      if (voice) voiceCalls.delete(requestId);
+    }
   }
   if (req.kind === 'storage-clear') {
     const part = (mod.webUi().storage ?? []).find((p) => p.key === req.key);
@@ -236,7 +251,7 @@ async function handleRequest(req: EngineRequest): Promise<unknown> {
 process.on('message', (msg: MainToChild) => {
   if (msg.t === 'req') {
     void Promise.resolve()
-      .then(() => handleRequest(msg.req))
+      .then(() => handleRequest(msg.req, msg.id))
       .then(
         (value) => send({ t: 'rep', id: msg.id, ok: true, value }),
         (err: unknown) =>
@@ -254,6 +269,10 @@ process.on('message', (msg: MainToChild) => {
     return;
   }
   const cast = msg.cast;
+  if (cast.kind === 'cancel-voice') {
+    voiceCalls.get(cast.id)?.abort(new Error('Voice request cancelled by the host'));
+    return;
+  }
   if (cast.kind === 'caps') {
     cognitionOn = cast.cognition;
     return;

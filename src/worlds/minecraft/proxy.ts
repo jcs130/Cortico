@@ -26,7 +26,11 @@ import type {
   HostRequest,
   IpcToolOutcome,
   StorageStat,
+  VoiceBlobReply,
 } from './engine-ipc.ts';
+import { MAX_VOICE_BLOB_BYTES } from './engine-ipc.ts';
+import { connectedServicesToolDecls } from './connected-services.ts';
+import { MINECRAFT_WORKER_TOOL } from './connected-worker.ts';
 import { roundTokenOf } from './round.ts';
 import { loadExplored, renderExploredLedger } from './explored.ts';
 import { loadPolicy, renderPolicyEnv } from './policy.ts';
@@ -85,8 +89,11 @@ export class MinecraftWorldProxy implements World {
   private configTimer: ReturnType<typeof setInterval> | null = null;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly retiring = new WeakMap<ChildProcess, Promise<void>>();
+  private readonly serviceTools: readonly Omit<ToolDef, 'handler'>[];
 
-  constructor(private readonly opts: MinecraftWorldOptions) {}
+  constructor(private readonly opts: MinecraftWorldOptions) {
+    this.serviceTools = connectedServicesToolDecls(opts.cfg);
+  }
 
   /**
    * 前缀从子进程持有的落盘文件读取探索摘要与常驻规则。世界身份取子进程按当前连接目标算的
@@ -106,7 +113,10 @@ export class MinecraftWorldProxy implements World {
   }
 
   tools(): ToolDef[] {
-    return MINECRAFT_TOOL_DECLS.map((decl) => ({
+    const native = this.opts.cfg.controlMode === 'worker'
+      ? [...MINECRAFT_TOOL_DECLS.filter(decl => !['mc_do', 'mc_scout', 'mc_escape'].includes(decl.name)), MINECRAFT_WORKER_TOOL]
+      : MINECRAFT_TOOL_DECLS;
+    return [...native, ...this.serviceTools].map((decl) => ({
       ...decl,
       handler: async (args, ctx) => {
         try {
@@ -117,6 +127,7 @@ export class MinecraftWorldProxy implements World {
               round: roundTokenOf(ctx),
             },
             RPC_TIMEOUT_MS,
+            decl.name === 'mc_svc' ? ctx.signal : undefined,
           )) as string | IpcToolOutcome);
         } catch (err) {
           return `[${decl.name} 失败] 引擎进程不可用:${err instanceof Error ? err.message : String(err)}`;
@@ -367,6 +378,13 @@ export class MinecraftWorldProxy implements World {
         value = await host.pushEvent(req.evt, req.opts);
       } else if (req.kind === 'drain') {
         value = await host.drainPendingEvents((e) => e.source === this.id);
+      } else if (req.kind === 'voice-blob') {
+        const handle = req.handle;
+        const blob = this.serviceTools.some(tool => tool.name === 'mc_svc') && typeof handle === 'string'
+          && handle.length > 0 && handle.length <= 300 ? host.blob(handle) : null;
+        value = blob && /^audio\/(wav|x-wav|wave)$/.test(blob.mime) && blob.bytes.length <= MAX_VOICE_BLOB_BYTES
+          ? { b64: Buffer.from(blob.bytes).toString('base64'), mime: blob.mime } satisfies VoiceBlobReply
+          : null;
       } else if (req.kind === 'cognition') {
         /** 能力按当前 getter 读取，跨进程只发送白名单字段。 */
         const port = host.cognition;
@@ -422,17 +440,37 @@ export class MinecraftWorldProxy implements World {
     }
   }
 
-  private rpc(req: EngineRequest, timeoutMs: number): Promise<unknown> {
+  private rpc(req: EngineRequest, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
     const child = this.child;
     if (!child || !child.connected) return Promise.reject(new Error('Minecraft 引擎子进程未运行'));
+    if (signal?.aborted) return Promise.reject(signal.reason);
     const id = this.nextReqId++;
     return new Promise((resolve, reject) => {
+      const cancelVoice = () => {
+        if (req.kind === 'tool' && req.name === 'mc_svc' && this.child === child && child.connected) {
+          child.send({ t: 'cast', cast: { kind: 'cancel-voice', id } });
+        }
+      };
+      const abort = () => {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        cancelVoice();
+        reject(signal?.reason);
+      };
+      const detach = () => signal?.removeEventListener('abort', abort);
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        detach();
+        cancelVoice();
         reject(new Error(`子进程 ${timeoutMs / 1000}s 未回执(${req.kind})`));
       }, timeoutMs);
       timer.unref?.();
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, {
+        resolve: (value) => { detach(); resolve(value); },
+        reject: (error) => { detach(); reject(error); },
+        timer,
+      });
+      signal?.addEventListener('abort', abort, { once: true });
       child.send({ t: 'req', id, req });
     });
   }

@@ -29,6 +29,8 @@ interface BridgeOptions extends LinkTarget {
   /** prismarine-viewer 网页端口;0=不开 viewer */
   viewerPort: number;
   serverLogin?: ServerLoginSetup;
+  prepareBot?: (bot: mineflayer.Bot) => void;
+  attachViewer?: (bot: mineflayer.Bot, signal: AbortSignal) => Promise<{close(): Promise<void>}>;
   log: Logger;
   /** World 日志;不给就不记(合成与放置的包流走它) */
   diag?: MinecraftLog;
@@ -373,6 +375,7 @@ export class Bridge {
     }
     this._bot = bot;
     this._invSynced = false;
+    this.opts.prepareBot?.(bot);
     // 包里地图的整张画面服务端只在登录后第一刻推一次,早于 spawn;挂在 spawn 上就只剩增量
     trackMaps(bot);
     trackDamageSources(bot);
@@ -833,11 +836,24 @@ export class Bridge {
           );
           return;
         }
-        const mod = await this.loadViewer();
         if (this.stopped || this._bot !== bot || this.generation !== gen || this.bagFor(gen).disposed) return;
-        mod.mineflayer(bot, { port, firstPerson: true });
-        // 取得句柄后必须同步注册到资源袋，中间不能 await，以免 stop 时漏收。
-        const close = (bot as unknown as { viewer?: { close?: () => void } }).viewer?.close;
+        let close: (() => void | Promise<void>) | undefined;
+        if (this.opts.attachViewer) {
+          const generation = this.bagFor(gen);
+          const controller = new AbortController();
+          const startup = this.opts.attachViewer(bot, controller.signal);
+          generation.register('connected-viewer startup', async () => {
+            controller.abort();
+            await startup.catch(() => undefined);
+          });
+          const handle = await startup;
+          close = () => handle.close();
+        } else {
+          const mod = await this.loadViewer();
+          if (this.stopped || this._bot !== bot || this.generation !== gen || this.bagFor(gen).disposed) return;
+          mod.mineflayer(bot, { port, firstPerson: true });
+          close = (bot as unknown as { viewer?: { close?: () => void } }).viewer?.close;
+        }
         this.bagFor(gen).register('prismarine-viewer', () => this.releaseViewer(gen, port, close));
         if (this.stopped || this.generation !== gen) return; // 旧代不得改新代状态
         this.viewer = { gen, url: `http://127.0.0.1:${port}` };

@@ -21,6 +21,10 @@ import { Vec3 } from 'vec3';
 import { nowIso, SYSTEM_TIMEZONE, readTextFile } from '../../core/util.ts';
 import { Bridge } from './bridge.ts';
 import { serverLoginSetup } from './server-login.ts';
+import { randomUUID } from 'node:crypto';
+import { loadConnectedServices, type VoiceBlob } from './connected-services.ts';
+import { createConnectedWorker } from './connected-worker.ts';
+import { SkillBlocked } from './skill-context.ts';
 import {
   REPEATED_QUERY_RECEIPT, RoundOnceGate, roundTokenOf,
 } from './round.ts';
@@ -263,6 +267,8 @@ interface WorldGenChoice {
  * 进入世界只看 `link.phase`。
  */
 export interface MinecraftServerWebUiState extends MinecraftServerState {
+  controlMode?: 'direct' | 'worker';
+  voice?: {connected: boolean; udpAuthenticated: boolean; udpValidated: boolean};
   /** bot 要不要连着:启动/连接置真,停止/断开置假 */
   wanted: boolean;
   mode: MinecraftServerMode;
@@ -2399,6 +2405,7 @@ export interface MinecraftWorldOptions {
    * 外加两个角色选中的皮肤);不给就只在内存里,皮肤也就留不了底。
    */
   dataDir?: string;
+  voiceBlob?: (handle: string) => Promise<VoiceBlob | null>;
 }
 
 /**
@@ -2418,6 +2425,12 @@ export class MinecraftWorld implements World {
   /** 这份部署的账本目录;'' = 没给,几本账只在内存里,皮肤留不了底 */
   private readonly dataDir: string;
   private bridge: Bridge | null = null;
+  private readonly voiceBlob: NonNullable<MinecraftWorldOptions['voiceBlob']>;
+  private connectedServices?: ReturnType<typeof loadConnectedServices>;
+  private voice?: ReturnType<NonNullable<ReturnType<typeof loadConnectedServices>>['sdk']['createBorrowedSimpleVoiceChat']>;
+  private voiceBody: Bridge['bot'] = null;
+  private voiceReady = false;
+  private worker?: Awaited<ReturnType<typeof createConnectedWorker>>;
   private itemBreak: ItemBreakDecoder | null = null;
   private executor: Executor | null = null;
   private reflexes: Reflexes | null = null;
@@ -2538,6 +2551,10 @@ export class MinecraftWorld implements World {
   private escapeLog: Array<{ key: string; at: number }> = [];
 
   constructor(opts: MinecraftWorldOptions) {
+    this.voiceBlob = opts.voiceBlob ?? (async (handle) => {
+      const blob = this.host?.blob(handle);
+      return blob ? { bytes: blob.bytes, mime: blob.mime } : null;
+    });
     this.cfg = opts.cfg;
     this.timezone = opts.timezone ?? SYSTEM_TIMEZONE;
     this.botName = opts.botName ?? 'bot';
@@ -2778,8 +2795,12 @@ export class MinecraftWorld implements World {
     const link = this.bridge?.link;
     const target = this.linkTarget();
     const configured = this.configuredTarget();
+    const voice = this.voice?.status();
     return {
       ...state,
+      ...(this.cfg.controlMode ? {controlMode: this.cfg.controlMode} : {}),
+      ...(voice ? {voice: {connected: voice.connected === true, udpAuthenticated: voice.udpAuthenticated === true,
+        udpValidated: voice.udpValidated === true}} : {}),
       wanted: this.serverWanted,
       mode: this.serverMode(),
       modeInferred: this.cfg.serverMode !== 'local' && this.cfg.serverMode !== 'external',
@@ -2851,6 +2872,8 @@ export class MinecraftWorld implements World {
    * 旧连接上的任务，重开后不能被 frozen/busyWith 卡住，也不会把动作送到新连接上。
    */
   private endConnection(reason: string): void {
+    this.worker?.onDisconnect();
+    this.detachVoice();
     this.detachItemBreak();
     this.detachRanged();
     this.executor?.onConnectionLost(reason);
@@ -3682,12 +3705,67 @@ export class MinecraftWorld implements World {
   async start(host: WorldHost): Promise<void> {
     const serverLoginFile = this.cfg.serverLoginFile;
     const serverLogin = serverLoginFile === undefined || serverLoginFile === '' ? undefined : await serverLoginSetup(serverLoginFile);
+    const services = loadConnectedServices(this.cfg);
+    this.connectedServices = services;
+    const svcConfig = services?.profile.simpleVoiceChat;
+    if (svcConfig?.enabled && services) {
+      this.voice = services.sdk.createBorrowedSimpleVoiceChat({
+        config: () => svcConfig,
+        currentBot: () => this.servicesTargetMatches() && this.voiceBody === this.bridge?.bot ? this.voiceBody : null,
+        serverHost: () => services.profile.host,
+        blob: this.voiceBlob,
+        deliver: (row, world) => {
+          void this.host?.pushEvent({
+            source: this.id, type: 'minecraft.chat', origin: 'external', senderKey: row.speaker.uuid,
+            ts: nowIso(this.timezone), text: `[附近语音] ${row.speaker.name}: ${row.text}`,
+            meta: { source: 'simple-voice-chat', channel: 'nearby', senderUuid: row.speaker.uuid, uname: row.speaker.name,
+              utteranceId: row.utteranceId, observedAt: row.observedAt, chatBody: row.text, deliveryWorld: world.dimensionType,
+              deliveryWorldKey: world.key },
+          }).catch((error) => this.host?.log.warn('游戏语音事件投递失败', {error: String(error)}));
+        },
+        publicSpeechReceipt: receipt => this.archiveVoiceReceipt('svcPublicSpeech', receipt),
+        performanceReceipt: receipt => this.archiveVoiceReceipt('svcPerformance', receipt),
+      });
+    }
+    if (this.cfg.controlMode === 'worker') {
+      if (!this.cfg.worker) throw new Error('Minecraft worker mode needs a configured model');
+      this.worker = await createConnectedWorker(this.cfg.worker, {
+        tools: () => this.nativeTools(),
+        invoke: async (name, args, ctx, accepted) => {
+          if (name === 'mc_do' || name === 'mc_scout') {
+            const parse = name === 'mc_do' ? parseSteps : parseScoutSteps;
+            return this.enqueueTool(name, args, raw => parse(raw, this.markLookup()), accepted);
+          }
+          const tool = this.nativeTools().find(tool => tool.name === name);
+          return tool ? tool.handler(args, ctx) : {text:'Minecraft tool unavailable.', failed:true};
+        },
+        facts: () => {
+          const current = this.snapshot();
+          return current ? [{key:'scene',text:narrateWorld(current, this.nearMarkNote(current.position))}] : [];
+        },
+        ready: () => !!this.bridge?.bot?.entity && this.bridge.bot.health > 0,
+        queueSize: () => {
+          const queue = this.executor?.status();
+          return queue ? Number(Boolean(queue.running)) + queue.waiting.length : 0;
+        },
+        log: host.log,
+        settled: async (id, result) => {
+          await this.host?.pushEvent({ source: this.id, type: 'minecraft.worker', origin: 'internal',
+            ts: nowIso(this.timezone), text: result.summary, meta: {...result, executionId: result.id, id} }, {trigger:'flush'});
+        },
+      });
+    }
     this.host = host;
     this.shuttingDown = false; // 重新启用同一个实例时要把收摊闸放开
     const log = host.log;
 
     this.executor = new Executor({
       getBot: () => this.bridge?.bot ?? null,
+      sendPlayerChat: this.voice ? text => {
+        const result = this.sendConnectedChat({text});
+        if (result.failed) throw new SkillBlocked(result.text);
+        return result.text;
+      } : undefined,
       report: (r) => this.onTaskReport(r),
       log,
       nextId: () => ++this.taskSeq,
@@ -3832,6 +3910,16 @@ export class MinecraftWorld implements World {
       ...this.appliedTarget,
       viewerPort: this.cfg.viewerPort,
       serverLogin,
+      prepareBot: services ? bot => { services.sdk.installWorldIdentity(bot); } : undefined,
+      attachViewer: services?.profile.viewerAssetsDir ? async (bot, signal) => {
+        if (!this.servicesTargetMatches()) throw new Error('Viewer profile does not match the current connection');
+        const profile = services.profile;
+        return services.sdk.attachConnectedViewer(bot, {
+          port: this.cfg.viewerPort, assetsDir: profile.viewerAssetsDir!, maxSessions: profile.viewerMaxSessions,
+          remoteTextures: profile.remoteTextures, speakerName: profile.viewerSpeakerName,
+          speechSourceId: profile.viewerSpeechSourceId, performanceBridge: profile.performanceBridge, signal,
+        });
+      } : undefined,
       log,
       diag: this.diag,
       shuttingDown: () => this.shuttingDown,
@@ -3864,6 +3952,8 @@ export class MinecraftWorld implements World {
       // 第一次掉线立即投递:排着的任务已随连接结束。之后每次重连没成用 piggyback,
       // 不单独触发投递,随下一批带上。
       onDisconnect: (reason, willReconnect, attempt) => {
+        this.worker?.onDisconnect();
+        this.detachVoice();
         this.bodyLease.invalidate('disconnect', Date.now());
         this.resetBodyOwners();
         this.diag.write({
@@ -3903,6 +3993,7 @@ export class MinecraftWorld implements World {
 
   async stop(): Promise<void> {
     this.shuttingDown = true;
+    this.worker?.onDisconnect();
     this.bodyLease.invalidate('stop', Date.now());
     this.flushBodyRejectFold();
     this.resetBodyOwners();
@@ -3926,9 +4017,15 @@ export class MinecraftWorld implements World {
     this.detachRanged();
     this.combat = null;
     this.executor?.shutdown();
+    if (this.worker) await this.worker.close();
+    this.worker = undefined;
     this.reflexes?.stop();
     const bridge = this.bridge;
     this.bridge = null;
+    if (this.voice) await this.voice.stop();
+    this.voiceBody = null;
+    this.voice = undefined;
+    this.connectedServices = undefined;
     this.blueprintPlacementHolds = 0;
     /* 先停止 bridge 与两份客户端，再停止 MC 服务器，避免退出期间安排重连或重启。 */
     const bridgeStop = Promise.allSettled([bridge?.stop() ?? Promise.resolve()]);
@@ -3948,7 +4045,7 @@ export class MinecraftWorld implements World {
     }
   }
 
-  tools(): ToolDef[] {
+  private nativeTools(): ToolDef[] {
     const handlers: Record<string, ToolDef['handler']> = {
       // 路标表在受理这一刻取一次:at 写名字时按当刻登记解析
       mc_do: async (args) => this.enqueueTool('mc_do', args, (raw) => parseSteps(raw, this.markLookup())),
@@ -3972,12 +4069,68 @@ export class MinecraftWorld implements World {
       },
       mc_escape: async () => this.toolLog('mc_escape', {}, await this.doEscape()),
     };
-    return MINECRAFT_TOOL_DECLS.map((decl) => ({
+    return MINECRAFT_TOOL_DECLS.map((decl): ToolDef => ({
       ...decl,
       handler: async (args, ctx) => this.bridge?.awaitingServerLogin
         ? { text: '服务器登录尚未确认，游戏工具暂不可用。', failed: true }
         : handlers[decl.name](args, ctx),
     }));
+  }
+
+  tools(): ToolDef[] {
+    const native = this.nativeTools();
+    const sdk = this.connectedServices?.sdk;
+    const serviceTools = (sdk && this.voice ? [sdk.SIMPLE_VOICE_CHAT_TOOL, sdk.MINECRAFT_CHAT_TOOL] : []).map((decl): ToolDef => ({
+      ...decl,
+      handler: async (args, ctx) => decl.name === 'mc_svc'
+        ? this.voice?.call(args, ctx.signal) ?? { text: '游戏语音尚未启用。', failed: true }
+        : this.sendConnectedChat(args, ctx.callId),
+    }));
+    if (!this.worker) return [...native, ...serviceTools];
+    return [...native.filter(tool => !['mc_do','mc_scout','mc_escape'].includes(tool.name)), this.worker.tool, ...serviceTools];
+  }
+
+  private servicesTargetMatches(): boolean {
+    const profile = this.connectedServices?.profile;
+    if (!profile) return false;
+    const target = this.linkTarget();
+    return target.host === profile.host && target.port === profile.port && target.username === profile.username && target.version === profile.version;
+  }
+
+  private detachVoice(): void {
+    this.voiceBody = null;
+    this.voiceReady = false;
+    this.voice?.sync();
+  }
+
+  private archiveVoiceReceipt(kind: 'svcPublicSpeech' | 'svcPerformance', receipt: Readonly<Record<string, unknown>>): void {
+    void this.host?.pushEvent({ ts: nowIso(this.timezone), source: this.id, type: 'minecraft.voice', origin: 'internal',
+      text: '[游戏语音回执]', meta: { [kind]: receipt } }, {deliver: false})
+      .catch((error) => this.host?.log.warn('游戏语音回执保存失败', {error: String(error)}));
+  }
+
+  private sendConnectedChat(args: Record<string, unknown>, callId?: string): {text:string;failed?:true} {
+    const services = this.connectedServices;
+    const bot = this.servicesTargetMatches() ? this.bridge?.bot : null;
+    if (!services || !bot) return { text: '当前连接尚未完成认证。', failed: true };
+    const parsed = services.sdk.playerChatLine(args);
+    if ('error' in parsed) return { text: parsed.error, failed: true };
+    let sent = false;
+    const result = services.sdk.sendChat(bot, parsed.line, (line, send) => {
+      send();
+      sent = true;
+      const visible = services.sdk.chatDeliveryMessage(line);
+      if (!visible) return;
+      const delivery = {
+        protocol: 'agent-mc/chat-delivery/v1' as const, id: randomUUID(), sentAt: nowIso(this.timezone), status: 'sent' as const,
+        ...visible, callId, boundary: 'client-transport' as const, recipientRead: 'unknown' as const,
+      };
+      const artifact = this.voice?.publicChat(delivery);
+      void this.host?.pushEvent({ ts: delivery.sentAt, source: this.id, type: 'minecraft.chat.sent', origin: 'internal',
+        text: '[游戏文字发送回执]', meta: { chatDelivery: { ...delivery, ...(artifact ? {publicSpeechArtifactId: artifact} : {}) } } }, { deliver: false })
+        .catch((error) => this.host?.log.warn('游戏文字回执保存失败', {error: String(error)}));
+    });
+    return sent ? { text: result ?? '文字已发送，接收状态未知。' } : { text: result ?? '文字未发送。', failed: true };
   }
 
   /** 一轮一答闸的账(见 round.ts);三个只读原语共用一本,各占一格 */
@@ -5111,6 +5264,7 @@ export class MinecraftWorld implements World {
     name: 'mc_do' | 'mc_scout',
     args: Record<string, unknown>,
     parse: (raw: unknown) => { steps: SkillCall[]; notes?: ParseNote[] } | { error: string },
+    onAdmission?: (id: number) => void,
   ): string {
     const mode = parseQueueMode(args.queue);
     if ('error' in mode) return this.toolLog(name, args, `[${name} 失败] ${mode.error}`);
@@ -5122,7 +5276,7 @@ export class MinecraftWorld implements World {
     // 解析结果与她写的不一致就明说:被静默吃掉的参数是这条链上最贵的一类失败
     const notes = parsed.notes?.map(parseNoteText) ?? [];
     // 原文一并交过去:受理回执只回念解析+冻结之后与她所写不同的那几个字段
-    const accepted = this.executor.submit(parsed.steps, mode.mode, args.steps);
+    const accepted = this.executor.submit(parsed.steps, mode.mode, args.steps, onAdmission);
     // 受理回执附当前队列状态，与结局回执和世界快照共用渲染。
     const queue = renderQueue(this.executor.status());
     return this.toolLog(
@@ -5134,6 +5288,9 @@ export class MinecraftWorld implements World {
   private onSpawn(): void {
     const bot = this.bridge?.bot;
     if (!bot) return;
+    this.worker?.onSpawn();
+    this.voiceBody = bot;
+    this.voice?.sync();
     const connectionGeneration = ++this.connectionGeneration;
     this.resetBodyOwners();
     this.bodyLease.bindGeneration(connectionGeneration, Date.now());
@@ -5194,6 +5351,8 @@ export class MinecraftWorld implements World {
    * 不重走 onSpawn：世界和连接未变，快照基线与暂态仍有效。
    */
   private onRespawn(): void {
+    this.worker?.onSpawn();
+    this.voice?.sync();
     const now = Date.now();
     this.bodyLease.revive(now);
     // 新一期身体不继承旧 owner 实例:死时已清过一次,死到重生之间还可能又攒了几个
@@ -5917,6 +6076,12 @@ export class MinecraftWorld implements World {
   }
 
   private worldTick(): void {
+    if (this.voice) {
+      this.voice.sync();
+      const ready = this.voice.status().udpValidated === true;
+      if (ready && !this.voiceReady) this.host?.log.info('Minecraft SVC UDP 已校验');
+      this.voiceReady = ready;
+    }
     // 1s 心跳里做昼夜检测(转换点不能等节流窗口),节流窗口做世界摘要
     void this.syncManagedServerLifecycle();
     const bot = this.bridge?.bot;
@@ -6510,6 +6675,7 @@ export class MinecraftWorld implements World {
    * 说要agent自己拼,拼错了就会往一个已经在做的队列上再排一条。
    */
   private onTaskReport(r: TaskReport): void {
+    this.worker?.onTaskReport(r);
     // 反射汇报里已经写明了掉血的来由,紧接着的掉血播报就是复述
     if (r.kind === 'reflex' && r.hurt) this.lastReflexHurtAt = Date.now();
     if (r.kind === 'reflex') {

@@ -12,6 +12,8 @@ export const MINECRAFT_DEFAULTS = {
   port: 25565,
   /** 可选的账号绑定文件，空时按原有方式进入服务器。 */
   serverLoginFile: '',
+  connectedServicesProfileFile: '',
+  controlMode: 'direct' as 'direct' | 'worker',
   /** 游戏内用户名(offline 模式直接生效) */
   username: 'corti',
   /**
@@ -186,6 +188,9 @@ export interface MinecraftConfigSection {
   host: string;
   port: number;
   serverLoginFile?: string;
+  connectedServicesProfileFile?: string;
+  controlMode?: 'direct' | 'worker';
+  worker?: {model:string;modelUrl:string;modelSecret?:string;reasoningEffort?:'none'|'minimal'|'low'|'medium'|'high'|'xhigh'};
   username: string;
   version: string;
   viewerPort: number;
@@ -255,6 +260,13 @@ export function minecraftConfigGroup(language: Language): ConfigGroup {
         'worlds.minecraft.port': { type: 'integer', title: t.portTitle, minimum: 1, maximum: 65535, 'x-hot': true },
         'worlds.minecraft.serverLoginFile': {
           type: 'string', title: t.serverLoginFileTitle, description: t.serverLoginFileDescription, 'x-hot': false,
+        },
+        'worlds.minecraft.connectedServicesProfileFile': {
+          type: 'string', title: language === 'zh' ? '观战与语音档案' : 'Viewer and voice profile',
+          description: language === 'zh' ? '已有游戏档案的绝对路径，重载后生效。' : 'Absolute path to the game profile. Reload to apply.', 'x-hot': false,
+        },
+        'worlds.minecraft.controlMode': {
+          type: 'string', enum: ['direct', 'worker'], title: language === 'zh' ? '游戏执行模式' : 'Game control mode', 'x-hot': false,
         },
         'worlds.minecraft.username': {
           type: 'string', title: t.usernameTitle, 'x-hot': true,

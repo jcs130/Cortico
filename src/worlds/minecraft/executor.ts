@@ -632,6 +632,7 @@ async function runSkill(bot: Bot, call: SkillCall, ctx: SkillContext): Promise<s
     case 'stow': return skillStow(bot, call, ctx);
     case 'take': return withBlueprintGain(bot, ctx, () => skillTake(bot, call, ctx));
     case 'chat': {
+      if (ctx.sendPlayerChat) return ctx.sendPlayerChat(call.text);
       bot.chat(call.text);
       return `说了: ${call.text}`;
     }
@@ -1279,6 +1280,7 @@ export interface TaskProgress {
 
 interface ExecutorOptions {
   getBot: () => Bot | null;
+  sendPlayerChat?: SkillContext['sendPlayerChat'];
   report: (r: TaskReport) => void;
   log: Logger;
   /** 任务号发号器 */
@@ -1469,7 +1471,7 @@ export class Executor {
  * 回执说明撤销与中断对象；身体仍被自保持有时继续排队。
  * wrote 仅用于与解析、冻结后的步骤比较，差异按字段回念，无原文则完整回念。
  */
-  submit(steps: SkillCall[], mode: QueueMode = 'replace', wrote?: unknown): string {
+  submit(steps: SkillCall[], mode: QueueMode = 'replace', wrote?: unknown, onAdmission?: (id: number) => void): string {
     if (this.stopped) return '[mc_do 失败] World 未启动';
     const id = this.opts.nextId();
     const at = Date.now();
@@ -1496,6 +1498,7 @@ export class Executor {
     const cut = mode === 'now' ? this.interrupt() : null;
     if (mode === 'now') this.queue.unshift(task);
     else this.queue.push(task);
+    onAdmission?.(id);
     const ahead = this.queue.indexOf(task) + (this.task ? 1 : 0) + (this.frozen ? 1 : 0);
     this.opts.diag?.write({
       lane: 'task', event: 'enqueue', taskId: id,
@@ -2577,6 +2580,7 @@ export class Executor {
       return;
     }
     const ctx: SkillContext = {
+      sendPlayerChat: this.opts.sendPlayerChat,
       aborted: () => flag.aborted || this.stopped || flag.epoch !== this.executionEpoch,
       abortedBy: () => flag.by ?? (this.stopped ? 'World 停止' : null),
       log: this.opts.log,

@@ -156,6 +156,7 @@ export type ResourcePlacementGate = (item: string) => ResourcePlacementPermit;
 export type ResourcePlacementPreview = (item: string) => { ok: boolean; reason?: string };
 
 export interface SkillContext {
+  sendPlayerChat?: (text: string) => string;
   aborted: () => boolean;
   /** 谁把这一步打飞的(战斗/反射/mc_stop/顶替);没被打飞时 null */
   abortedBy?: () => string | null;

@@ -1525,6 +1525,13 @@ export const SKILL_NAMES: ReadonlyArray<SkillCall['skill']> = SKILLS.map((s) => 
 /** mc_scout 收的技能名;与 schema enum、parseScoutSteps 同源 */
 export const SCOUT_SKILL_NAMES: ReadonlyArray<SkillCall['skill']> = SCOUT_SKILLS.map((s) => s.name);
 
+/** One native skill's exact examples for a worker's on-demand tool help. */
+export function minecraftSkillHelp(name: string, scout: boolean): string | undefined {
+  const spec = SKILL_INDEX.get(name);
+  if (!spec || (scout && !specIsScout(spec))) return undefined;
+  return spec.doc;
+}
+
 const SKILL_DOC_TAIL = `坐标写成 [x,y,z];at 是一个坐标,anchors 是一串坐标。
 每个分量是绝对数字,或 "~"/"~-3" 相对写法——原点是**这一步开始执行那一刻**我脚下那一格,
 所以 goto 之后接 "~" 指的是那个 goto 的落点。没有前后左右的写法。
