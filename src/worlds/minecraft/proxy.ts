@@ -29,7 +29,7 @@ import type {
   StorageStat,
   VoiceBlobReply,
 } from './engine-ipc.ts';
-import { MAX_VOICE_BLOB_BYTES } from './engine-ipc.ts';
+import { cancellableTool, MAX_VOICE_BLOB_BYTES } from './engine-ipc.ts';
 import { connectedServicesToolDecls } from './connected-services.ts';
 import { MINECRAFT_WORKER_TOOL } from './connected-worker.ts';
 import { roundTokenOf } from './round.ts';
@@ -145,9 +145,12 @@ export class MinecraftWorldProxy implements World {
               kind: 'tool', name: decl.name, args, role: ctx.role,
               callId: ctx.callId ?? null,
               round: roundTokenOf(ctx),
+              ...(decl.name === 'mc_review_view'
+                ? { acceptsPng: this.host?.modelFacts.accepts('image/png') === true }
+                : {}),
             },
             RPC_TIMEOUT_MS,
-            decl.name === 'mc_svc' ? ctx.signal : undefined,
+            cancellableTool(decl.name) ? ctx.signal : undefined,
           )) as string | IpcToolOutcome);
         } catch (err) {
           return `[${decl.name} 失败] 引擎进程不可用:${err instanceof Error ? err.message : String(err)}`;
@@ -467,22 +470,22 @@ export class MinecraftWorldProxy implements World {
     if (signal?.aborted) return Promise.reject(signal.reason);
     const id = this.nextReqId++;
     return new Promise((resolve, reject) => {
-      const cancelVoice = () => {
-        if (req.kind === 'tool' && req.name === 'mc_svc' && this.child === child && child.connected) {
-          child.send({ t: 'cast', cast: { kind: 'cancel-voice', id } });
+      const cancelTool = () => {
+        if (req.kind === 'tool' && cancellableTool(req.name) && this.child === child && child.connected) {
+          child.send({ t: 'cast', cast: { kind: 'cancel-tool', id } });
         }
       };
       const abort = () => {
         this.pending.delete(id);
         clearTimeout(timer);
-        cancelVoice();
+        cancelTool();
         reject(signal?.reason);
       };
       const detach = () => signal?.removeEventListener('abort', abort);
       const timer = setTimeout(() => {
         this.pending.delete(id);
         detach();
-        cancelVoice();
+        cancelTool();
         reject(new Error(`子进程 ${timeoutMs / 1000}s 未回执(${req.kind})`));
       }, timeoutMs);
       timer.unref?.();

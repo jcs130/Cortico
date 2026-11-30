@@ -28,6 +28,7 @@ export type EngineRequest =
   | {
       kind: 'tool'; name: string; args: Record<string, unknown>; role: string;
       callId: string | null; round: number | null;
+      acceptsPng?: boolean;
     }
   /** 回执与错误按 language 措辞。 */
   | { kind: 'panel'; panel: string; method: string; args: unknown[]; language: Language }
@@ -56,7 +57,11 @@ export type EngineCast =
   /** 主进程可选宿主能力的当前状态；子进程据此提供或移除对应句柄。 */
   | { kind: 'caps'; cognition: boolean }
   | { kind: 'viewer-phase'; phase: ViewerPhase }
-  | { kind: 'cancel-voice'; id: number };
+  | { kind: 'cancel-tool'; id: number };
+
+export function cancellableTool(name: string): boolean {
+  return name === 'mc_svc' || name === 'mc_review_view';
+}
 
 export interface VoiceBlobReply { b64: string; mime: string }
 

@@ -13,6 +13,7 @@ import type {
   StorageStat,
   VoiceBlobReply,
 } from './engine-ipc.ts';
+import { cancellableTool } from './engine-ipc.ts';
 import type {
   EventEnvelope,
   EventStoreReader,
@@ -36,7 +37,7 @@ const HOST_RPC_TIMEOUT_MS = 10_000;
 const COGNITION_RPC_TIMEOUT_MS = 16 * 60_000;
 let nextHostReqId = 1;
 const pendingHost = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
-const voiceCalls = new Map<number, AbortController>();
+const toolCalls = new Map<number, AbortController>();
 
 function hostRpc(req: HostRequest, timeoutMs = HOST_RPC_TIMEOUT_MS): Promise<unknown> {
   const id = nextHostReqId++;
@@ -223,21 +224,21 @@ async function handleRequest(req: EngineRequest, requestId: number): Promise<unk
   if (!mod) throw new Error('Minecraft 引擎还没 init');
   if (req.kind === 'performance-activity') return mod.readPerformanceActivity();
   if (req.kind === 'tool') {
-    const tool = mod.tools().find((t) => t.name === req.name);
+    const tool = mod.tools(req.acceptsPng === true).find((t) => t.name === req.name);
     if (!tool) throw new Error(`未知工具「${req.name}」`);
-    const voice = req.name === 'mc_svc' ? new AbortController() : null;
-    if (voice) voiceCalls.set(requestId, voice);
+    const controller = cancellableTool(req.name) ? new AbortController() : null;
+    if (controller) toolCalls.set(requestId, controller);
     try {
       const out = await withAnchors({ sess: req.role, ...(req.callId ? { call: req.callId } : {}), ...(req.round !== null ? { round: req.round } : {}) }, () => tool.handler(req.args, {
         role: req.role,
         log,
         ...(req.callId ? { callId: req.callId } : {}),
         ...(req.round !== null ? { round: req.round } : {}),
-        ...(voice ? { signal: voice.signal } : {}),
+        ...(controller ? { signal: controller.signal } : {}),
       }));
       return toolOutcomeOverIpc(out);
     } finally {
-      if (voice) voiceCalls.delete(requestId);
+      if (controller) toolCalls.delete(requestId);
     }
   }
   if (req.kind === 'storage-clear') {
@@ -275,8 +276,8 @@ process.on('message', (msg: MainToChild) => {
     mod?.onViewerPhase(cast.phase);
     return;
   }
-  if (cast.kind === 'cancel-voice') {
-    voiceCalls.get(cast.id)?.abort(new Error('Voice request cancelled by the host'));
+  if (cast.kind === 'cancel-tool') {
+    toolCalls.get(cast.id)?.abort(new Error('Tool request cancelled by the host'));
     return;
   }
   if (cast.kind === 'caps') {

@@ -5,6 +5,7 @@ import type { Bot } from 'mineflayer';
 import type { ToolDef } from '../../core/types.ts';
 import type { MinecraftConfigSection } from './config.ts';
 import type { FallRecoverySurface } from './executor.ts';
+import { connectedVisualToolDecls } from './connected-visual.ts';
 
 type Declaration = Omit<ToolDef, 'handler'>;
 export type VoiceBlob = { bytes: Uint8Array; mime: string };
@@ -52,7 +53,19 @@ interface ViewerSdk extends Partial<ViewerCraftHooks> {
   }): Promise<{ url: string; close(): Promise<void> }>;
 }
 
+interface CatalogSummary {
+  id: string;
+  name: string;
+  sizeXYZ: readonly number[];
+  blockCount: number;
+  materialBlocks: readonly { block: string; count: number }[];
+  caveat: string;
+  provenance: { author: string; license: string; sourceUrl: string };
+}
+
 interface ServicesSdk {
+  listBlueprintCatalog?(options?: { query?: string }): CatalogSummary[];
+  selectBlueprintCatalog?(id: string): { summary: CatalogSummary; plan: Record<string, unknown> } | null;
   readonly SIMPLE_VOICE_CHAT_TOOL: Declaration;
   readonly MINECRAFT_CHAT_TOOL: Declaration;
   minecraftLifeTool?(): ToolDef;
@@ -131,5 +144,6 @@ export function connectedServicesToolDecls(cfg: MinecraftConfigSection): readonl
     ...(profile.simpleVoiceChat?.enabled ? [sdk.SIMPLE_VOICE_CHAT_TOOL, sdk.MINECRAFT_CHAT_TOOL] : []),
     ...(knowledge.KNOWLEDGE_TOOL && knowledge.queryMinecraftKnowledge ? [knowledge.KNOWLEDGE_TOOL] : []),
     ...(sdk.minecraftLifeTool ? [sdk.minecraftLifeTool()] : []),
+    ...connectedVisualToolDecls(services),
   ];
 }

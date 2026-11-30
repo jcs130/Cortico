@@ -3124,6 +3124,7 @@ describe('fish:走到水边钓一竿,收获按物品栏差分照实报', () => {
     if (opts.rod !== false) inv.push({ name: 'fishing_rod', count: 1, type: 30 });
     const water = new Set((opts.water ?? []).map(([x, y, z]) => `${x},${y},${z}`));
     const solid = new Set((opts.solid ?? []).map(([x, y, z]) => `${x},${y},${z}`));
+    solid.add('0,63,0');
     let reeled = 0;
     /** 挂着的 fish():收竿后浮标销毁包隔一段网络延迟才到,到了它才以 Fishing cancelled 收场 */
     let pending: { reject: (e: Error) => void } | null = null;
@@ -4061,6 +4062,7 @@ describe('fish:开阔水域优先、视线放宽、包满与遮蔽的回执', ()
     loot?: { name: string; type: number };
     bobberAt?: [number, number, number];
     cover?: Set<string>;
+    allowShoreWalk?: boolean;
   }) {
     const { lake } = opts;
     const inLake = (x: number, y: number, z: number): boolean =>
@@ -4068,9 +4070,10 @@ describe('fish:开阔水域优先、视线放宽、包满与遮蔽的回执', ()
     const inv = opts.bag ?? [{ name: 'fishing_rod', count: 1, type: 30 }];
     const me = new V(...(opts.me ?? [0.5, 64, 0.5]));
     const gotoGoals: string[] = [];
+    const castFrom: V[] = [];
     const bot = {
-      gotoGoals,
-      entity: { id: 9, position: me, onGround: true, eyeHeight: 1.62 },
+      gotoGoals, castFrom,
+      entity: { id: 9, position: me, onGround: !inLake(Math.floor(me.x), Math.floor(me.y), Math.floor(me.z)), eyeHeight: 1.62 },
       entities: opts.bobberAt
         ? { 7: { id: 7, name: 'fishing_bobber', position: new V(...opts.bobberAt) } }
         : {},
@@ -4106,6 +4109,7 @@ describe('fish:开阔水域优先、视线放宽、包满与遮蔽的回执', ()
       look: async () => {},
       activateItem: () => {},
       fish: () => new Promise<void>((resolve) => {
+        castFrom.push(bot.entity.position.clone());
         if (opts.biteAfterMs === undefined) return;
         setTimeout(() => {
           if (opts.loot) inv.push({ name: opts.loot.name, count: 1, type: opts.loot.type });
@@ -4114,7 +4118,13 @@ describe('fish:开阔水域优先、视线放宽、包满与遮蔽的回执', ()
       }),
       pathfinder: {
         stop() {}, setGoal() {},
-        goto: async (goal: { constructor: { name: string } }) => { gotoGoals.push(goal.constructor.name); },
+        goto: async (goal: { x: number; y: number; z: number; constructor: { name: string } }) => {
+          gotoGoals.push(goal.constructor.name);
+          if (opts.allowShoreWalk && goal.constructor.name === 'GoalBlock') {
+            bot.entity.position = new V(goal.x + 0.5, goal.y, goal.z + 0.5);
+            bot.entity.onGround = !inLake(goal.x, goal.y, goal.z);
+          }
+        },
       },
     };
     return bot;
@@ -4175,6 +4185,33 @@ describe('fish:开阔水域优先、视线放宽、包满与遮蔽的回执', ()
     expect(reports[0].text).toContain('钓上来生鳕鱼×1');
     expect(reports[0].text).toContain('这片水没有开阔水域,只能钓岸边(不出宝藏)');
     expect(bot.gotoGoals).toEqual([]);
+  });
+
+  it('水中近距离够到钓点也先上干岸再抛竿', async () => {
+    const bot = lakeBot({
+      lake: DEEP, me: [2.5, 63, 0.5], allowShoreWalk: true,
+      biteAfterMs: 50, loot: { name: 'cod', type: 21 },
+    });
+    const { exec, reports } = makeExecutorOn(bot);
+    exec.submit([{ skill: 'fish', at: [3, 63, 0] }]);
+    await waitUntil(() => reports.length === 1, 8000);
+    expect(reports[0].text).toContain('钓上来生鳕鱼×1');
+    expect(bot.castFrom).toEqual([new V(1.5, 64, 0.5)]);
+    expect(bot.gotoGoals).toEqual(['GoalBlock']);
+  });
+
+  it('附近没有干岸时不向水格寻路也不抛竿', async () => {
+    const bot = lakeBot({
+      lake: { x0: -16, x1: 16, z0: -16, z1: 16, depth: 3 },
+      me: [0.5, 63, 0.5], biteAfterMs: 50, loot: { name: 'cod', type: 21 },
+    });
+    const { exec, reports } = makeExecutorOn(bot);
+    exec.submit([{ skill: 'fish', at: [2, 63, 0] }]);
+    await waitUntil(() => reports.length === 1, 8000);
+    expect(reports[0].kind).toBe('blocked');
+    expect(reports[0].text).toContain('找不到能安全抛竿的站位');
+    expect(bot.gotoGoals).toEqual([]);
+    expect(bot.castFrom).toEqual([]);
   });
 
   it('at 指定了岸沿那一格:照实说它不是开阔水域', async () => {

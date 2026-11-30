@@ -76,7 +76,7 @@ import { dimensionOf } from './cell-facts.ts';
 import { fmtDur } from './receipt.ts';
 import {
   FLEE_DEADLINE_MS, clearEscapeGoalOwner, digBackoffScene, dropGoal, escapeIntent, findEntity,
-  fmtDist, gotoGoal, holdTreadWater, levelTravelGoal, onEscapeGoal, releaseBody, renderRouteMenu,
+  fmtDist, gotoGoal, holdTreadWater, levelTravelGoal, onEscapeGoal, recoverWaterBank, releaseBody, renderRouteMenu,
   routeNote, setOwnedGoal, type DistanceMetric, withRouteScene,
 } from './travel.ts';
 import {
@@ -475,25 +475,9 @@ function fleeTimeoutText(
 }
 
 async function tryWaterBank(bot: Bot, ctx: SkillContext) {
-  if (!ctx.swimToBank) return undefined;
-  const previous = ctx.escape.active;
-  ctx.escape.active = true;
-  ctx.escape.waterRoute = true;
-  try {
-    const result = await ctx.swimToBank(bot, { aborted: ctx.aborted, taskId: ctx.taskId });
-    checkAbort(ctx);
-    if (result.outcome === 'aborted') throw new Aborted(ctx.abortedBy?.() ?? null);
-    if (result.outcome === 'blocked') {
-      ctx.diag?.write({ lane: 'path', event: 'swim-bank-blocked', taskId: ctx.taskId,
-        msg: '沿水路登岸受阻', data: { reason: result.reason, from: result.from,
-          position: result.position, failedSegments: result.failedSegments } });
-      throw new SkillBlocked(`沿水路登岸受阻(${result.reason});${surfaceStateText(bot)}`);
-    }
-    return result;
-  } finally {
-    ctx.escape.waterRoute = false;
-    ctx.escape.active = previous;
-  }
+  const result = await recoverWaterBank(bot, ctx);
+  if (result?.outcome === 'blocked') throw new SkillBlocked(`沿水路登岸受阻(${result.reason});${surfaceStateText(bot)}`);
+  return result;
 }
 
 async function runSkill(bot: Bot, call: SkillCall, ctx: SkillContext): Promise<string> {

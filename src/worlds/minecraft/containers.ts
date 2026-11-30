@@ -4,11 +4,10 @@
  * 只管开窗与读写槽位,存什么取什么由技能族决定。
  */
 import type { Bot } from 'mineflayer';
-import pathfinderPkg from 'mineflayer-pathfinder';
 import { Vec3 } from 'vec3';
 import { type Cell } from './geometry.ts';
-import { SkillBlocked, checkAbort, sleep, type SkillContext } from './skill-context.ts';
-import { gotoGoal, reachCell } from './travel.ts';
+import { Aborted, SkillBlocked, checkAbort, sleep, type SkillContext } from './skill-context.ts';
+import { goals, gotoGoal, reachCell, recoverWaterBank } from './travel.ts';
 import { blockAtCell, cellText, dimensionOf } from './cell-facts.ts';
 import { zhName } from './names.ts';
 import { moveExactSlot, playerInvIn, type InvPred } from './inventory.ts';
@@ -16,10 +15,8 @@ import { readDurability, readEnchants, readPotionName, type EnchantRegistry } fr
 import {
   CONTAINER_FIND, ChestBook, FURNACE_KINDS, chestBlockName, hasItem, hasRoom, type ChestRecord,
 } from './chests.ts';
-import { type ItemStack } from './terrain.ts';
-import { contentsText } from './receipt.ts';
-
-const { goals } = pathfinderPkg;
+import { bodyInWater, type ItemStack } from './terrain.ts';
+import { contentsText, zhErrorText } from './receipt.ts';
 
 /** 三种磨损态的铁砧都认 */
 export const ANVIL_BLOCKS = ['anvil', 'chipped_anvil', 'damaged_anvil'] as const;
@@ -376,10 +373,55 @@ export async function openNearbyContainer(
   spot: { x: number; y: number; z: number; name: string },
   ctx: SkillContext,
 ): Promise<Awaited<ReturnType<Bot['openContainer']>>> {
-  await gotoGoal(bot, new goals.GoalNear(spot.x, spot.y, spot.z, 2), ctx);
+  await reachContainer(bot, spot, ctx);
   const block = bot.blockAt(new Vec3(spot.x, spot.y, spot.z));
   if (!block) throw new SkillBlocked(`${zhName(spot.name)}不见了`);
   return openWindowGuarded(bot, ctx, () => bot.openContainer(block));
+}
+
+export class ContainerWaterApproachBlocked extends SkillBlocked {
+  constructor(cause: SkillBlocked, recovery?: string | null) {
+    super(`从水中接近容器未推进，已停止尝试其他容器。${recovery ? `登岸回执：${recovery}。` : ''}`
+      + `先用 surface 上岸并站稳，或找一口能直接开窗的箱子，再继续存取。原路线回执：${cause.message}`,
+      cause.scene, cause.source);
+  }
+}
+
+function wetContainerPosition(bot: Bot): Vec3 | null {
+  return bot.entity.onGround !== true && !(bot as Bot & { vehicle?: unknown }).vehicle && bodyInWater(bot)
+    ? bot.entity.position.clone() : null;
+}
+
+/** Recover a stalled approach before clicking a container. Retry the same target once after bank recovery. */
+export async function reachContainer(bot: Bot, spot: Cell, ctx: SkillContext): Promise<void> {
+  checkAbort(ctx);
+  const from = wetContainerPosition(bot);
+  const dimension = dimensionOf(bot);
+  const approach = () => gotoGoal(bot, new goals.GoalNear(spot.x, spot.y, spot.z, 2), ctx);
+  try {
+    const block = from ? blockAtCell(bot, spot) : null;
+    if (block && bot.canSeeBlock?.(block)) await reachCell(bot, spot, ctx);
+    else await approach();
+  } catch (error) {
+    if (!from || !(error instanceof SkillBlocked) || error.source !== 'local' || dimensionOf(bot) !== dimension) throw error;
+    const current = wetContainerPosition(bot);
+    if (!current || current.distanceTo(from) >= 1) throw error;
+    let recovery: Awaited<ReturnType<typeof recoverWaterBank>>;
+    try {
+      recovery = await recoverWaterBank(bot, ctx);
+    } catch (recoveryError) {
+      if (recoveryError instanceof Aborted) throw recoveryError;
+      const detail = recoveryError instanceof Error ? zhErrorText(recoveryError.message) : String(recoveryError);
+      throw new ContainerWaterApproachBlocked(error, detail);
+    }
+    checkAbort(ctx);
+    if (dimensionOf(bot) !== dimension) throw new Aborted('上岸期间世界发生变化，原容器坐标已失效');
+    if (recovery?.outcome === 'arrived' && bot.entity.onGround === true && !bodyInWater(bot)) {
+      await approach();
+      return;
+    }
+    throw new ContainerWaterApproachBlocked(error, recovery?.reason);
+  }
 }
 
 export interface GenericWindow {

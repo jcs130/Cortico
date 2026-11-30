@@ -7,7 +7,7 @@ import type { Bot } from 'mineflayer';
 import { Vec3 } from 'vec3';
 import {
   CROP_MAX_AGE, DIRECTIONS, DIRECTION_ZH, bearing, biomeAt, canSeeBlockAt, canSeeEntity, cropAgeAt,
-  isNight, type Direction, villagerNote,
+  headInWater, isNight, type Direction, villagerNote,
 } from './terrain.ts';
 import { Aborted, SkillBlocked, checkAbort, sleep, type SkillContext } from './skill-context.ts';
 import {
@@ -902,6 +902,13 @@ const FISH_STAND_TRIES = 3;
 /** 岸上站位离水面格的水平距离上限:抛竿轨迹 planFishingCasts 在 4 格内都解得出 */
 const FISH_STAND_R = 4;
 
+function hasFishingFooting(bot: Bot): boolean {
+  const vehicle = (bot as Bot & { vehicle?: { name?: string } | null }).vehicle;
+  return vehicle
+    ? /(?:^|_)(?:boat|raft)$/.test(vehicle.name ?? '') && !headInWater(bot)
+    : bot.entity.onGround && standableCell(bot, feetOf(bot));
+}
+
 /** 离那格水面 FISH_STAND_R 格内、能站人又不泡水的格,按离人远近排 */
 function dryFishingStands(bot: Bot, water: Cell): Cell[] {
   const out: Cell[] = [];
@@ -947,40 +954,29 @@ export async function skillFish(bot: Bot, call: Extract<SkillCall, { skill: 'fis
   }
   const rod = bot.inventory.items().find((i) => i.name === 'fishing_rod');
   if (!rod) throw new SkillBlocked('包里没有钓竿');
-  await bot.equip(rod, 'hand');
 
-  // 原地有可行抛竿轨迹时不移动；否则走近后重新求抛物线，避免直接走入水面格。
-  let plans = planFishingCasts(bot, water);
+  let plans = hasFishingFooting(bot) ? planFishingCasts(bot, water) : [];
   if (plans.length === 0) {
-    const me = bot.entity.position;
-    if (Math.hypot(me.x - water.x, me.y - water.y, me.z - water.z) > 3.5) {
-      // 先挑岸上的干格站:GoalNear 只管离水面 3 格,落点常常就是水里,人一停就往下沉
-      for (const stand of dryFishingStands(bot, water).slice(0, FISH_STAND_TRIES)) {
-        checkAbort(ctx);
-        try {
-          await gotoGoal(bot, new goals.GoalBlock(stand.x, stand.y, stand.z), ctx);
-        } catch (err) {
-          if (err instanceof Aborted) throw err;
-          continue;
-        }
-        plans = planFishingCasts(bot, water);
-        if (plans.length > 0) break;
+    for (const stand of dryFishingStands(bot, water).slice(0, FISH_STAND_TRIES)) {
+      checkAbort(ctx);
+      try {
+        await gotoGoal(bot, new goals.GoalBlock(stand.x, stand.y, stand.z), ctx);
+      } catch (err) {
+        if (!(err instanceof SkillBlocked)) throw err;
+        continue;
       }
-      if (plans.length === 0) {
-        try {
-          await gotoGoal(bot, new goals.GoalNear(water.x, water.y, water.z, 3), ctx);
-        } catch (err) {
-          throw withRouteScene(bot, ctx, err, water);
-        }
-        plans = planFishingCasts(bot, water);
-      }
+      if (!hasFishingFooting(bot)) continue;
+      plans = planFishingCasts(bot, water);
+      if (plans.length > 0) break;
     }
   }
   if (plans.length === 0) {
-    throw new SkillBlocked(`站在这抛不进 ${cellText(water)} 的水里(挡着或够不着),换个站位或换一片开阔水面`);
+    throw new SkillBlocked(`在 ${cellText(water)} 附近找不到能安全抛竿的站位，换一处有干岸的水面`);
   }
-  const here = bot.entity.position;
+  const here = bot.entity.position.clone();
   const yaw = Math.atan2(-(water.x + 0.5 - here.x), -(water.z + 0.5 - here.z));
+  checkAbort(ctx);
+  await bot.equip(rod, 'hand');
 
   const before = invSnapshot(bot);
   let outcome = '';
@@ -994,8 +990,12 @@ export async function skillFish(bot: Bot, call: Extract<SkillCall, { skill: 'fis
   let casts = 0;
   for (const plan of plans.slice(0, FISH_CAST_TRIES)) {
     checkAbort(ctx);
-    casts++;
     await bot.look(yaw, plan.elev, true);
+    checkAbort(ctx);
+    if (!hasFishingFooting(bot) || bot.entity.position.distanceTo(here) > 0.5) {
+      throw new SkillBlocked('抛竿前站位已改变，先核对脚下和岸的位置');
+    }
+    casts++;
     const castAt = Date.now();
     let settled = false;
     const cast = bot.fish().then(() => 'caught' as const, (e: Error) => `失败:${e.message}`);

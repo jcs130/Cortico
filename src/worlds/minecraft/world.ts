@@ -25,6 +25,7 @@ import { Bridge } from './bridge.ts';
 import { serverLoginSetup } from './server-login.ts';
 import { randomUUID } from 'node:crypto';
 import { loadConnectedServices, loadConnectedViewerSdk, type IdleReadinessPolicy, type VoiceBlob } from './connected-services.ts';
+import { createConnectedVisual } from './connected-visual.ts';
 import { countsAsGameplayWork } from './skills.ts';
 import { viewerAdmission, viewerBody, viewerPhase, viewerTaskReport, type ViewerPhase } from './viewer-activity.ts';
 import { isTravelStep, type PerformanceActivity } from './performance-activity.ts';
@@ -1765,7 +1766,7 @@ const BLUEPRINT_FORMAT_DOC = [
 
 /** 蓝图工具的用法说明(schema description) */
 const BLUEPRINT_DOC = [
-  '六件事,一次只受理一件:',
+  '一次只受理一件:',
   '· {"design":{"key":"farm-v2","brief":"要什么结构或功能,写清楚"}} —— 交给后台去构思。',
   '  立刻回执"开工了",几分钟后成没成都会浮上来。同键再下一次 = 带新要求重出图。',
   '· {"save":{…}} —— 交一份现成的设计;',
@@ -1793,6 +1794,8 @@ const BLUEPRINT_OVERNIGHT_NOTE = '\n(键和一句描述记进你的笔记;整份
 
 type BlueprintOp =
   | { kind: 'query' }
+  | { kind: 'catalog'; query?: string }
+  | { kind: 'import'; id: string; label: BlueprintLabel }
   | {
       kind: 'save'; submission: Record<string, unknown>; label: BlueprintLabel; append: boolean;
       jobId: string | null; versionId: string | null;
@@ -1804,7 +1807,7 @@ type BlueprintOp =
 
 /** `{}` = 查询；其余顶层字段各是一次写，一次只受理一个。 */
 export function parseBlueprintArgs(args: Record<string, unknown>): BlueprintOp | { error: string } {
-  const given = (['save', 'design', 'accept', 'reserve_override', 'unload'] as const)
+  const given = (['save', 'design', 'accept', 'reserve_override', 'unload', 'catalog', 'import_template'] as const)
     .filter((k) => args[k] !== undefined && args[k] !== null);
   if (given.length === 0) return { kind: 'query' };
   if (given.length > 1) {
@@ -1821,6 +1824,12 @@ export function parseBlueprintArgs(args: Record<string, unknown>): BlueprintOp |
     return { error: `${which} 要一个对象` };
   }
   const body = raw as Record<string, unknown>;
+  if (which === 'catalog') {
+    if (body.query !== undefined && (typeof body.query !== 'string' || body.query.length > 160)) {
+      return { error: 'catalog.query 最长 160 字；留空可列出全部蓝图' };
+    }
+    return { kind: 'catalog', ...(typeof body.query === 'string' ? { query: body.query } : {}) };
+  }
   if (which === 'reserve_override') {
     const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
     const ttlSec = body.ttl_sec;
@@ -1840,6 +1849,11 @@ export function parseBlueprintArgs(args: Record<string, unknown>): BlueprintOp |
   } catch (e) {
     const err = e as { path?: string; reason?: string; message?: string };
     return { error: `${which}.${err.path ?? '?'}: ${err.reason ?? err.message ?? '写法不对'}` };
+  }
+  if (which === 'import_template') {
+    const id = typeof body.id === 'string' ? body.id.trim() : '';
+    if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(id)) return { error: 'import_template.id 要填目录中的蓝图 ID' };
+    return { kind: 'import', id, label };
   }
   if (which === 'design') {
     const brief = typeof body.brief === 'string' ? body.brief.trim() : '';
@@ -2206,12 +2220,23 @@ export const MINECRAFT_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
     description:
       'Design and hold Minecraft project blueprints: buildings, farms, mob systems, pits, redstone, '
       + 'and other functional structures. Hand a brief to background thinking, submit a finished '
-      + 'design, inspect what is loaded, or drop one. A loaded blueprint is what mc_do build works from. '
+      + 'design, select a catalog template, inspect what is loaded, or drop one. A loaded blueprint is what mc_do build works from. '
       + 'Designs survive a world change; how far one is built does not.',
     parameters: {
       type: 'object',
       description: BLUEPRINT_DOC,
       properties: {
+        catalog: {
+          type: 'object',
+          description: '本地参考蓝图库。只返回尺寸、材料和来源。空对象列出全部可选项。',
+          properties: { query: { type: 'string', maxLength: 160 } },
+        },
+        import_template: {
+          type: 'object',
+          description: '按目录 ID 保存为一份新蓝图。不会施工或替换既有蓝图。',
+          properties: { id: { type: 'string' }, key: { type: 'string' }, name: { type: 'string' } },
+          required: ['id', 'key'],
+        },
         design: {
           type: 'object',
           description: '交给后台构思一份新设计(几分钟,成没成都会浮上来)。同键再下一次 = 带新要求重出图。',
@@ -2433,6 +2458,7 @@ export class MinecraftWorld implements World {
   private bridge: Bridge | null = null;
   private readonly voiceBlob: NonNullable<MinecraftWorldOptions['voiceBlob']>;
   private connectedServices?: ReturnType<typeof loadConnectedServices>;
+  private connectedVisual?: ReturnType<typeof createConnectedVisual>;
   private idleInitiativePolicy?: IdleReadinessPolicy;
   private idleInitiativeScope: string | null = null;
   private idleInitiativePending: { at: number; valid: boolean } | null = null;
@@ -3723,6 +3749,13 @@ export class MinecraftWorld implements World {
       })
       : undefined;
     this.connectedServices = services;
+    this.connectedVisual = createConnectedVisual(services, () => this.connectedObservationBot(), () => {
+      const bot = this.connectedObservationBot();
+      const viewerUrl = this.bridge?.viewerUrl;
+      const world = bot && services?.sdk.readWorldIdentity?.(bot);
+      if (!bot || !viewerUrl || !world?.key) return null;
+      return { bot, viewerUrl, scope: JSON.stringify([this.connectionGeneration, world.key, world.revision]) };
+    });
     const svcConfig = services?.profile.simpleVoiceChat;
     if (svcConfig?.enabled && services) {
       this.voice = services.sdk.createBorrowedSimpleVoiceChat({
@@ -3987,6 +4020,7 @@ export class MinecraftWorld implements World {
       // 第一次掉线立即投递:排着的任务已随连接结束。之后每次重连没成用 piggyback,
       // 不单独触发投递,随下一批带上。
       onDisconnect: (reason, willReconnect, attempt) => {
+        this.connectedVisual?.cancel();
         this.worker?.onDisconnect();
         this.resetIdleInitiative();
         this.detachVoice();
@@ -4029,6 +4063,8 @@ export class MinecraftWorld implements World {
 
   async stop(): Promise<void> {
     this.shuttingDown = true;
+    this.connectedVisual?.cancel();
+    this.connectedVisual = undefined;
     this.resetIdleInitiative();
     this.idleInitiativePending = null;
     this.worker?.onDisconnect();
@@ -4115,7 +4151,7 @@ export class MinecraftWorld implements World {
     }));
   }
 
-  tools(): ToolDef[] {
+  tools(acceptsPng = false): ToolDef[] {
     const native = this.nativeTools();
     const services = this.connectedServices;
     const sdk = services?.sdk;
@@ -4146,7 +4182,14 @@ export class MinecraftWorld implements World {
       } });
     }
     if (this.worker) native.push(this.worker.tool);
-    return [...native, ...serviceTools];
+    return [...native, ...serviceTools, ...(this.connectedVisual?.tools(acceptsPng) ?? [])];
+  }
+
+  private connectedObservationBot(): Bot | null {
+    const bot = this.bridge?.link.phase === 'online' ? this.bridge.bot : null;
+    if (this.shuttingDown || !this.servicesTargetMatches() || !bot?.entity
+      || bot._client.state !== 'play' || !Number.isFinite(bot.health) || bot.health <= 0) return null;
+    return bot;
   }
 
   private servicesTargetMatches(): boolean {
@@ -4638,16 +4681,41 @@ export class MinecraftWorld implements World {
   private setBlueprint(args: Record<string, unknown>): string {
     const op = parseBlueprintArgs(args);
     if ('error' in op) return `[mc_blueprint 失败] ${op.error}`;
+    if (op.kind === 'catalog') return this.blueprintCatalog(op.query);
     // 施工绑定是 realm 域的:取之前先对一次命名空间(她可能在连上之前就交了图)
     this.syncRealm();
     switch (op.kind) {
       case 'query': return this.blueprintQuery();
+      case 'import': return this.importBlueprintTemplate(op.id, op.label);
       case 'unload': return this.blueprintUnload(op.key);
       case 'save': return this.blueprintSave(op);
       case 'design': return this.blueprintDesign(op);
       case 'accept': return this.blueprintAccept(op);
       case 'reserveOverride': return this.blueprintReserveOverride(op);
     }
+  }
+
+  private blueprintCatalog(query?: string): string {
+    const rows = this.connectedServices?.sdk.listBlueprintCatalog?.({ query });
+    if (!rows) return '[mc_blueprint] 当前连接配置没有参考蓝图库。';
+    if (!rows.length) return '[mc_blueprint] 没有匹配的蓝图。可以省略 query 看全部。';
+    return rows.map(row => [
+      [row.id, row.name, row.sizeXYZ.join('×'), row.blockCount + ' 格'].join(' · '),
+      '材料（源方块数）' + row.materialBlocks.map(({ block, count }) => block + '×' + count).join('、'),
+      [row.caveat, row.provenance.author, row.provenance.license, row.provenance.sourceUrl].join(' '),
+    ].join('\n')).join('\n\n');
+  }
+
+  private importBlueprintTemplate(id: string, label: BlueprintLabel): string {
+    const selection = this.connectedServices?.sdk.selectBlueprintCatalog?.(id);
+    if (!selection) return '[mc_blueprint 失败] 未找到该参考蓝图。请先查询 catalog。';
+    const keyReserved = this.blueprints.get(label.key) || this.designInFlight?.key === label.key
+      || [...this.blueprintStreams.values(), ...this.blueprintReadyDrafts.values()].some(draft => draft.label.key === label.key);
+    if (keyReserved) return '[mc_blueprint 失败] 该蓝图键已存在。请选择新键，保留已有设计、草稿和施工进度。';
+    const prepared = this.blueprintPrepare({ ...label, name: label.name ?? selection.summary.name }, selection.plan, null);
+    if (!prepared.ok) return prepared.receipt;
+    return this.blueprintPromote(prepared.draft).receipt
+      + '\n来源 ' + id + ' · ' + selection.summary.provenance.license + '。' + selection.summary.caveat + ' 施工前先用 mc_scout 模拟。';
   }
 
   /** 三分账单的两栏库存:随身现读背包,在箱读容器账本(口径都是「上次看见」) */
@@ -5423,6 +5491,7 @@ export class MinecraftWorld implements World {
    * 不重走 onSpawn：世界和连接未变，快照基线与暂态仍有效。
    */
   private onRespawn(): void {
+    this.connectedVisual?.cancel();
     this.resetIdleInitiative();
     this.worker?.onSpawn();
     this.voice?.sync();
@@ -6111,6 +6180,7 @@ export class MinecraftWorld implements World {
     bot.on('bossBarDeleted', (bar: BossBar) => reportBar('deleted', bar));
     bot.on('death', () => {
       // death 是 terminal 边界：先撤掉旧技能、冻结任务、队列与 path goal，再记录/播报。
+      this.connectedVisual?.cancel();
       // CombatSession 自己随后收到同一事件，只负责释放身体，不得恢复这些旧任务。
       this.bodyLease.invalidate('death', Date.now());
       this.resetBodyOwners();

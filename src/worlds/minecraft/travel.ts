@@ -20,6 +20,29 @@ import { PLACE_REACH } from './cell-facts.ts';
 
 export const { goals } = pathfinderPkg;
 
+/** Run the connected swim implementation inside the current skill's body ownership. */
+export async function recoverWaterBank(bot: Bot, ctx: SkillContext) {
+  if (!ctx.swimToBank) return undefined;
+  const previousEscape = ctx.escape.active;
+  const previousWaterRoute = ctx.escape.waterRoute;
+  ctx.escape.active = true;
+  ctx.escape.waterRoute = true;
+  try {
+    const result = await ctx.swimToBank(bot, { aborted: ctx.aborted, taskId: ctx.taskId });
+    checkAbort(ctx);
+    if (result.outcome === 'aborted') throw new Aborted(ctx.abortedBy?.() ?? null);
+    if (result.outcome === 'blocked') {
+      ctx.diag?.write({ lane: 'path', event: 'swim-bank-blocked', taskId: ctx.taskId,
+        msg: '沿水路登岸受阻', data: { reason: result.reason, from: result.from,
+          position: result.position, failedSegments: result.failedSegments } });
+    }
+    return result;
+  } finally {
+    ctx.escape.waterRoute = previousWaterRoute;
+    ctx.escape.active = previousEscape;
+  }
+}
+
 /**
  * 踩水:人泡在水里、脚下没托住(或头已经没进水里)时按住跳,除非寻路器正照着路点走。
  * 原版不按跳就往下沉。寻路器松开所有键的三种时候人都会沉:到站 fullStop、还在算路、
