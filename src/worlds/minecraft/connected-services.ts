@@ -10,9 +10,34 @@ import type { FallRecoverySurface } from './executor.ts';
 import { connectedVisualToolDecls } from './connected-visual.ts';
 
 type Declaration = Omit<ToolDef, 'handler'>;
+export type BlueprintSubmissionDecoder = (args: Record<string, unknown>) =>
+  { submission: Record<string, unknown> } | { error: string };
+type CommandRules = { commands?: { mode?: 'all' | 'allowlist'; allow?: string[]; block?: string[]; minIntervalMs?: number }; privateMessages?: boolean };
+export type ConnectedMenuAction = { skill: 'menu_click'; windowId: number; slot: number } | { skill: 'menu_close'; windowId: number };
+export type ConnectedMenuPort = (bot: Bot, call: ConnectedMenuAction,
+  context: Pick<import('./skill-context.ts').SkillContext, 'aborted' | 'abortedBy'>) => Promise<string>;
 export type VoiceBlob = { bytes: Uint8Array; mime: string };
 type VoiceTranscript = { speaker: { name: string; uuid: string }; text: string; observedAt: string; utteranceId: string };
 type WorldObservation = { key: string | null; dimensionType: string | null };
+type ScaffoldBlock = NonNullable<ReturnType<Bot['blockAt']>>;
+interface BorrowedScaffoldTracker {
+  prepare(before: ScaffoldBlock | null): { confirm(placed: ScaffoldBlock): void; close(): void } | null;
+  hasPrepared(at: { x: number; y: number; z: number }): boolean;
+  arm(at: { x: number; y: number; z: number }, want: string): void;
+  isSupport(block: ScaffoldBlock): boolean;
+  isSupportCell(at: { x: number; y: number; z: number }): boolean;
+}
+const scaffoldTrackers = new WeakMap<Bot, BorrowedScaffoldTracker>();
+
+export function prepareConnectedBot(bot: Bot, sdk: ServicesSdk): void {
+  sdk.installWorldIdentity(bot);
+  const scaffold = sdk.borrowTemporaryScaffoldTracker?.(bot);
+  if (scaffold) scaffoldTrackers.set(bot, scaffold);
+}
+
+export function borrowedScaffoldTracker(bot: Bot): BorrowedScaffoldTracker | undefined {
+  return scaffoldTrackers.get(bot);
+}
 export interface IdleReadinessPolicy {
   sample(input: { nowMs: number; ready: boolean; busy: boolean }): 'initial' | 'retry' | null;
   reset(): void;
@@ -51,6 +76,7 @@ export interface ViewerCraftHooks {
 interface ConnectedProfile {
   host: string; port: number; username: string; version: string;
   server?: string; knowledge?: unknown;
+  serverSafety?: CommandRules;
   viewerAssetsDir?: string; viewerMaxSessions?: number; remoteTextures?: boolean;
   viewerSpeakerName?: string; viewerSpeechSourceId?: string;
   performanceBridge?: { module: string; endpoint: string };
@@ -76,10 +102,16 @@ interface CatalogSummary {
 }
 
 interface ServicesSdk {
+  skillConnectedMenuAction?: ConnectedMenuPort;
+  borrowTemporaryScaffoldTracker?(bot: Bot): BorrowedScaffoldTracker;
+  readonly BLUEPRINT_SUBMIT_TOOL?: Declaration;
+  decodeBlueprintSubmission?: BlueprintSubmissionDecoder;
   listBlueprintCatalog?(options?: { query?: string }): CatalogSummary[];
   selectBlueprintCatalog?(id: string): { summary: CatalogSummary; plan: Record<string, unknown> } | null;
   readonly SIMPLE_VOICE_CHAT_TOOL: Declaration;
   readonly MINECRAFT_CHAT_TOOL: Declaration;
+  readonly PLAYER_COMMAND_TOOL?: Declaration;
+  playerCommandTool?(options: { currentBot(): Bot | null; rules(): CommandRules | undefined; busy(bot: Bot): boolean }): ToolDef;
   minecraftLifeTool?(): ToolDef;
   IdleReadinessWakePolicy?: new (options?: { initialIdleMs?: number; retryAfterCueMs?: number }) => IdleReadinessPolicy;
   installWorldIdentity(bot: Bot): unknown;
@@ -154,10 +186,17 @@ export async function loadConnectedViewerSdk(url: string): Promise<ViewerSdk> {
   return await import(url) as ViewerSdk;
 }
 
+export function connectedBlueprintSubmission(sdk?: ServicesSdk) {
+  const declaration = sdk?.BLUEPRINT_SUBMIT_TOOL;
+  const decode = sdk?.decodeBlueprintSubmission;
+  return declaration && decode ? { declaration, decode } : undefined;
+}
+
 export function connectedServicesToolDecls(cfg: MinecraftConfigSection): readonly Declaration[] {
   const services = loadConnectedServices(cfg);
   if (!services) return [];
   const { sdk, knowledge, profile } = services;
+  const blueprint = connectedBlueprintSubmission(sdk);
   const backgroundAnalysis = backgroundMinecraftAnalysisEnabled(cfg);
   const visuals = connectedVisualToolDecls(services).map(tool => backgroundAnalysis
     && process.env.CORTICO_MINECRAFT_ANALYSIS_MODEL && tool.name === 'mc_review_view'
@@ -167,6 +206,8 @@ export function connectedServicesToolDecls(cfg: MinecraftConfigSection): readonl
     ...(profile.simpleVoiceChat?.enabled ? [sdk.SIMPLE_VOICE_CHAT_TOOL, sdk.MINECRAFT_CHAT_TOOL] : []),
     ...(knowledge.KNOWLEDGE_TOOL && knowledge.queryMinecraftKnowledge ? [knowledge.KNOWLEDGE_TOOL] : []),
     ...(sdk.minecraftLifeTool ? [sdk.minecraftLifeTool()] : []),
+    ...(sdk.PLAYER_COMMAND_TOOL && sdk.playerCommandTool ? [sdk.PLAYER_COMMAND_TOOL] : []),
+    ...(blueprint ? [blueprint.declaration] : []),
     ...visuals,
     ...(backgroundAnalysis ? [MINECRAFT_ANALYSIS_TOOL] : []),
   ];

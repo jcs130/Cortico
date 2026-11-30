@@ -25,6 +25,7 @@ import { forgetPlaced } from './placed-ledger.ts';
 import { contentsText, type PlaceCall, zhErrorText } from './receipt.ts';
 import { FALLBACK_DEFAULTS, isGravityBlock } from './policy.ts';
 import { type PositionXYZ } from './blueprint.ts';
+import { borrowedScaffoldTracker } from './connected-services.ts';
 
 const { goals } = pathfinderPkg;
 
@@ -342,10 +343,14 @@ export class Upkeep {
       return false;
     }
     let placed = false;
+    const proof = borrowedScaffoldTracker(this.bot)?.prepare(blockAtCell(this.bot, feet));
     try {
       await this.bot.equip(stock.item, 'hand');
       placed = await jumpPlaceBelow(this.bot, this.ctx, stock.item.name);
+      const support = placed && proof ? blockAtCell(this.bot, feet) : null;
+      if (support) proof?.confirm(support);
     } finally {
+      proof?.close();
       stock.permit.finish(placed);
     }
     if (!placed) {

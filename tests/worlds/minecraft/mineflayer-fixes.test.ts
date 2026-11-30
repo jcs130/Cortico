@@ -6,6 +6,7 @@ import {
   WALL_GAP, installMineflayerFixes, installOffsetShapes, installPathfinderToolSelection, installWallGap,
 } from '../../../src/worlds/minecraft/mineflayer-fixes.ts';
 import { MinecraftLog } from '../../../src/worlds/minecraft/log.ts';
+import { prepareConnectedBot } from '../../../src/worlds/minecraft/connected-services.ts';
 import { PLACE_REACH } from '../../../src/worlds/minecraft/cell-facts.ts';
 import type { Logger } from '../../../src/core/types.ts';
 
@@ -419,6 +420,39 @@ describe('放方块:短超时 + 就地重发', () => {
   }
 
   const ref = { position: { plus: () => ({ x: 1, y: 2, z: 3 }) } };
+
+  it.each([true, false])('records a confirmed placement through the SDK only for path support (path=%s)', async path => {
+    const bot = placeBot(1, path);
+    const confirm = vi.fn();
+    const arm = vi.fn();
+    const prepare = vi.fn(() => ({ confirm, close: vi.fn() }));
+    Object.assign(bot, { heldItem: { name: 'dirt' }, registry: { blocksByName: { dirt: {} } }, lookAt: async () => {} });
+    const simulatePlacement = bot._genericPlace as () => Promise<void>;
+    bot._genericPlace = async () => {
+      (bot._client as { write(name: string, payload: unknown): void }).write('block_place', {
+        location: { x: 1, y: 1, z: 3 }, direction: 1,
+      });
+      await simulatePlacement();
+    };
+    prepareConnectedBot(bot as never, {
+      installWorldIdentity: vi.fn(),
+      borrowTemporaryScaffoldTracker: () => ({
+        prepare, arm, hasPrepared: () => prepare.mock.calls.length > 0,
+        isSupport: () => false, isSupportCell: () => false,
+      }),
+    } as never);
+    installMineflayerFixes(bot as never, log);
+    const place = (bot as unknown as { placeBlock(a: unknown, b: unknown): Promise<void> }).placeBlock;
+    await place({ position: new Vec3(1, 1, 3) }, new Vec3(0, 1, 0));
+    if (!path) {
+      expect(prepare).not.toHaveBeenCalled();
+      expect(confirm).not.toHaveBeenCalled();
+      return;
+    }
+    expect(prepare).toHaveBeenCalledWith({ type: 0, name: 'air' });
+    expect(arm).toHaveBeenCalledWith({ x: 1, y: 2, z: 3 }, 'dirt');
+    expect(confirm.mock.calls).toEqual([[{ type: 5, name: 'dirt' }]]);
+  });
 
   it('第一次就回读到:不重发', async () => {
     const bot = placeBot(1);

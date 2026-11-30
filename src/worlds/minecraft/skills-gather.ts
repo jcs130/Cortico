@@ -25,7 +25,7 @@ import { type FindKind } from './search-observation.ts';
 import { type Cell } from './geometry.ts';
 import {
   AIR_NAMES, LIQUIDS, PROBE_CELLWISE_MAX, PROBE_CELL_CAP, PROBE_WHERE_CELL_CAP, SHAPE_ZH,
-  blockAtCell, blockNamesOf, blockProp, cellText, cropAgeOfCell, dimensionOf, feetOf, fnv32,
+  blockAtCell, blockNamesOf, blockProp, cellKeyOf, cellText, cropAgeOfCell, dimensionOf, feetOf, fnv32,
   readRegion, resolveAt, shapeCells, skyBlocked,
 } from './cell-facts.ts';
 import {
@@ -35,6 +35,7 @@ import { compositionText, zhErrorText, zhThing } from './receipt.ts';
 import { UNTIL_TRAVEL_RADIUS, type UntilHit, untilBlockIds, untilHit, untilUnknownNote } from './until.ts';
 import { PLAYER_SLOTS } from './precheck.ts';
 import { observedBlockAt } from './player-observation.ts';
+import { borrowedScaffoldTracker } from './connected-services.ts';
 import pathfinderPkg from 'mineflayer-pathfinder';
 
 const { goals } = pathfinderPkg;
@@ -88,6 +89,14 @@ export async function skillCollect(
   const before = countGains();
   let dug = 0;
   let ranOut = false;
+  const scaffold = borrowedScaffoldTracker(bot);
+  const keptSupports = new Set<string>();
+  const isSupport = (candidate: ReturnType<Bot['blockAt']>): boolean => {
+    if (!candidate || !scaffold?.isSupport(candidate)) return false;
+    keptSupports.add(cellKeyOf(candidate.position));
+    return true;
+  };
+  const supportNote = (): string => `已保留 ${keptSupports.size} 处本连接确认放置的临时垫脚`;
   /** mature 提前收手时还剩几格没长成的:收工回执照实带上 */
   let ranOutImmature = 0;
   // 挖掘等级:选定目标那一刻(还没起步)就读得出的一句事实,进这一步的每一份回执。
@@ -100,12 +109,17 @@ export async function skillCollect(
   const keep = new Upkeep(bot, ctx);
   const litTail = (): string => {
     const t = keep.tally();
+    if (keptSupports.size > 0) t.push(supportNote());
     return t.length > 0 ? `;${t.join(';')}` : '';
   };
   for (let i = 0; i < count; i++) {
     checkAbort(ctx);
     // 只挖看得见的;看不见的处数与坐标不进回执(那是穿墙情报)
-    const found = visibleBlocks(bot, ids, 48);
+    const near = !mature && visibleBlocks(bot, ids, 5).find(point => {
+      const block = bot.blockAt(point);
+      return block && bot.canDigBlock(block) && !isSupport(block);
+    });
+    const found = near ? [near] : visibleBlocks(bot, ids, 48).filter(point => !isSupport(bot.blockAt(point)));
     let pos: (typeof found)[number] | undefined = found[0];
     // 只收成熟项时按 age 达上限筛选，未成熟格保留。
     let immature = 0;
@@ -133,6 +147,7 @@ export async function skillCollect(
         }
         const scene: string[] = [];
         if (lastTunnelKey) scene.push(`已经挖到 (${lastTunnelKey}) 跟前,那儿也没有`);
+        if (keptSupports.size > 0) scene.push(supportNote());
         // 「扫得到但一处都看不见」与「压根没有」是两件事,措辞分开;但都不报
         // 看不见那些的坐标与处数——那正是要收掉的穿墙情报。
         const buriedNote = buried
@@ -159,10 +174,13 @@ export async function skillCollect(
     try {
       // GoalLookAtBlock 的射线无法命中空碰撞形状；这类目标按距离走近，
       // 由 digBlock 的 canDigBlock 按服务端 5.1 格可及判据决定能否挖掘。
-      const goal = bot.blockAt(pos)?.boundingBox === 'empty'
-        ? new goals.GoalNear(pos.x, pos.y, pos.z, 2)
-        : new goals.GoalLookAtBlock(pos, bot.world, { reach: 4 });
-      await gotoGoal(bot, goal, ctx);
+      const candidate = bot.blockAt(pos);
+      if (buried || !candidate || !bot.canDigBlock(candidate)) {
+        const goal = candidate?.boundingBox === 'empty'
+          ? new goals.GoalNear(pos.x, pos.y, pos.z, 2)
+          : new goals.GoalLookAtBlock(pos, bot.world, { reach: 4 });
+        await gotoGoal(bot, goal, ctx);
+      }
     } catch (err) {
       if (err instanceof Aborted) throw err;
       // "buried":true = 她读过受阻现场之后的显式决定:看得见但走不过去,就挖条路过去。
@@ -191,10 +209,17 @@ export async function skillCollect(
     dropGoal(bot, 'task', '挖掘期间寻路器歇手', ctx.diag);
     const target = bot.blockAt(pos);
     if (!target || !isTarget(target.name)) continue; // 移动期间目标方块可能被移除或掉落。
+    if (isSupport(target)) { i--; continue; }
     checkAbort(ctx);
     await equipToolFor(bot, target, ctx, miningToolPlan(tool));
-    await digBlock(bot, target, ctx);
+    const live = bot.blockAt(pos);
+    if (!live || !isTarget(live.name)) continue;
+    if (isSupport(live)) { i--; continue; }
+    await digBlock(bot, live, ctx);
     dug++;
+    ctx.diag?.write({ lane: 'skill', event: 'collect-cell', taskId: ctx.taskId,
+      msg: `已采集 ${live.name} ${cellText(pos)}`, data: { block: live.name,
+        at: { x: pos.x, y: pos.y, z: pos.z }, dimension: dimensionOf(bot), ordinal: dug } });
     ctx.progress?.(dug, count);
     // 原版掉落物生成后 10 tick 才可拾取；等待实际入包，并设上限以容纳概率无掉落。
     await gotoGoal(bot, new goals.GoalNear(pos.x, pos.y, pos.z, 1), ctx).catch(() => undefined);

@@ -12,3 +12,11 @@ describe('物品英文 id', () => {
     expect(props.item.description).toMatch(/take\([^)]*英文 id/);
   });
 });
+
+it('requires exact window and slot integers for normal server menu actions', () => {
+  expect(parseSteps([{ skill: 'menu_click', windowId: 7, slot: 13 }, { skill: 'menu_close', windowId: 7 }])).toEqual({
+    steps: [{ skill: 'menu_click', windowId: 7, slot: 13 }, { skill: 'menu_close', windowId: 7 }],
+  });
+  expect(parseSteps([{ skill: 'menu_click', windowId: 7, slot: 13.5 }])).toHaveProperty('error');
+  expect(parseSteps([{ skill: 'menu_close' }])).toHaveProperty('error');
+});

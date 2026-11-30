@@ -23,6 +23,7 @@ import { ShowPacer, type ShowTempo } from './show.ts';
 import { dropOwnedGoal } from './executor.ts';
 import { PLACE_REACH } from './cell-facts.ts';
 import { canReachDig } from './dig-sight.ts';
+import { borrowedScaffoldTracker } from './connected-services.ts';
 
 /** 单次点击等待服务端确认的上限。 */
 const CLICK_ACK_MS = 400;
@@ -48,6 +49,7 @@ const DIG_SLOW_ACK_MS = 200;
 export const WALL_GAP = 1e-5;
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+const PLACEMENT_FACES = [[0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0]] as const;
 
 /** 合成配方在这里只用得到这几项;prismarine-recipe 实例的平面形状 */
 interface CraftRecipe {
@@ -543,6 +545,15 @@ function installPacketTrace(
         cursor: params.cursorItem,
       });
     } else if (name === 'block_place') {
+        const scaffold = borrowedScaffoldTracker(bot);
+        const side = PLACEMENT_FACES[Number(params.direction)];
+        const reference = params.location as { x: number; y: number; z: number } | null;
+        if (scaffold && side && reference) {
+          const [dx, dy, dz] = side;
+          const target = { x: reference.x + dx, y: reference.y + dy, z: reference.z + dz };
+          const want = scaffold.hasPrepared(target) ? placedBlockExpectation(bot) : null;
+          if (want) scaffold.arm(target, want);
+        }
       trace('place-out', `放置包 → ${JSON.stringify(params.location)} 面${params.direction}`, {
         location: params.location, direction: params.direction, sequence: params.sequence,
       });
@@ -757,6 +768,8 @@ function installConfirmedPlace(
     // 期望落地的是哪一样:`_genericPlace` 放的就是手上这件。取得到方块名才校验身份,
     // 取不到(水桶、红石粉、种子这类"物品名 ≠ 方块名"的)一律降级为旧口径并在 diag 标注
     const want = placedBlockExpectation(bot);
+    const scaffold = borrowedScaffoldTracker(bot);
+    const support = pathPlacement && want ? scaffold?.prepare(before) : null;
     const eyeDist = (): number | null => {
       const feet = bot.entity?.position;
       return feet
@@ -791,6 +804,7 @@ function installConfirmedPlace(
           });
           const placed = bot.blockAt(dest);
           if (placed) {
+            support?.confirm(placed);
             const ledger = (bot.placedLedger ??= []);
             ledger.push({ name: placed.name, x: dest.x, y: dest.y, z: dest.z });
             if (ledger.length > 256) ledger.splice(0, ledger.length - 256);
@@ -802,6 +816,7 @@ function installConfirmedPlace(
         }
       }
     } finally {
+      support?.close();
       setTracing(-1);
     }
     const was = before?.name ?? 'air';
@@ -1021,6 +1036,10 @@ function installConfirmedDig(bot: PatchedBot, log: Logger, diag?: MinecraftLog):
     const before = bot.blockAt(pos);
     if (!before || before.stateId !== block.stateId || before.type !== block.type) {
       throw new Error('挖掘目标未加载或已变化，未发送挖掘');
+    }
+    if (bot.pathfinder?.isMining?.() === true && borrowedScaffoldTracker(bot)?.isSupport(before)) {
+      bot.emit('diggingAborted', before);
+      throw new Error(`(${pos.x}, ${pos.y}, ${pos.z}) 是已确认的临时垫脚，寻路保留支撑`);
     }
     if (!canReachDig(bot, before)) {
       const planning = bot.pathfinder?.isMining?.() === true;

@@ -11,6 +11,7 @@ type Review = { status: 'captured'; text: string; png: Uint8Array; readout?: { p
 interface VisualSdk {
   SPATIAL_QUERY_SCHEMA?: { properties: { bounds: object; cursor: object; sites: object } };
   observeSpatial?(bot: Bot, query: SpatialQuery): object;
+  observeCampLayout?(bot: Bot): object;
   createBorrowedVisual?(options: { current(): Scene | null; acceptsImage(): boolean }): {
     capture(args: { forceImage: boolean; signal?: AbortSignal }): Promise<Review>;
     cancel(): void;
@@ -38,14 +39,16 @@ export function connectedVisualToolDecls(services?: Services): Declaration[] {
   if (query && sdk?.observeSpatial) {
     declarations.push({
       name: 'mc_observe',
-      description: '读取当前可见体素。sites 核对具体方块、下面的支撑和净空。默认 voxels 用相对脚下的 bounds 看表面，续读用 next_safe_read。遮挡和未加载为未知。',
+      description: '读取当前可见体素。'
+        + (sdk.observeCampLayout ? '整理营地先用 {mode:"camp"} 看可走地面、坑水危险、疑似杂块与需保留设施。' : '')
+        + 'sites 核对具体方块、下面的支撑和净空。默认 voxels 用相对脚下的 bounds 看表面，续读用 next_safe_read。遮挡和未加载为未知。',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
           bounds: { ...query.bounds, description: '[xmin,ymin,zmin,xmax,ymax,zmax]，含边界，相对脚下格' },
           cursor: { ...query.cursor, description: '上一页的 next_safe_read.cursor，不能与 bounds 同用' },
-          mode: { type: 'string', enum: ['voxels', 'sites'], default: 'voxels' },
+          mode: { type: 'string', enum: sdk.observeCampLayout ? ['voxels', 'sites', 'camp'] : ['voxels', 'sites'], default: 'voxels' },
           format: { type: 'string', enum: ['visible'] },
           sites: { ...query.sites, description: 'mode=sites 的绝对方块坐标 [x,y,z]，用来查支撑与净空' },
         },
@@ -80,6 +83,16 @@ export function createConnectedVisual(
         handler: declaration.name === 'mc_observe'
           ? async (args) => {
             const keys = Object.keys(args);
+            if (args.mode === 'camp' && sdk?.observeCampLayout) {
+              if (keys.length !== 1) return failed('mc_observe 的 camp 模式只需要 mode。');
+              const bot = currentBot();
+              if (!bot) return failed('当前游戏连接尚未就绪，无法读取营地布局。');
+              try {
+                return JSON.stringify(sdk.observeCampLayout(bot));
+              } catch (error) {
+                return failed(error instanceof Error ? error.message : String(error));
+              }
+            }
             let query: SpatialQuery;
             if (args.mode === 'sites') {
               if (args.sites === undefined || keys.some(key => key !== 'mode' && key !== 'sites')) {

@@ -24,6 +24,7 @@ import { trackMaps } from './map-view.ts';
 import { trackDamageSources } from './damage-source.ts';
 import { errorFailure, kickFailure, type LinkState, type LinkTarget } from './link.ts';
 import type { ServerLoginSetup } from './server-login.ts';
+import { borrowedScaffoldTracker } from './connected-services.ts';
 
 interface BridgeOptions extends LinkTarget {
   /** prismarine-viewer 网页端口;0=不开 viewer */
@@ -627,7 +628,9 @@ export class Bridge {
     setNoPlaceCells(movements, (x, y, z) => portalIds.has(bot.blockAt(new Vec3(x, y, z), false)?.type ?? -1)
       || (workCell?.(x, y, z) ?? false));
     // 成果登记格同挖不动的格一样排出寻路的挖掘计划;显式挖掘不经这里
-    setDigBackoff(movements, (x, y, z) => this.digBackedOff(x, y, z) || (workCell?.(x, y, z) ?? false));
+    const scaffold = borrowedScaffoldTracker(bot);
+    setDigBackoff(movements, (x, y, z) => this.digBackedOff(x, y, z) || (workCell?.(x, y, z) ?? false)
+      || (scaffold?.isSupportCell({ x, y, z }) ?? false));
     const costs = this.opts.movementCosts?.();
     if (costs) {
       movements.placeCost = costs.placeCost;

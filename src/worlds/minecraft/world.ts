@@ -24,7 +24,8 @@ import { nowIso, SYSTEM_TIMEZONE, readTextFile } from '../../core/util.ts';
 import { Bridge } from './bridge.ts';
 import { serverLoginSetup } from './server-login.ts';
 import { randomUUID } from 'node:crypto';
-import { loadConnectedServices, loadConnectedViewerSdk, type IdleReadinessPolicy, type VoiceBlob } from './connected-services.ts';
+import { connectedBlueprintSubmission, loadConnectedServices, loadConnectedViewerSdk, prepareConnectedBot,
+  type BlueprintSubmissionDecoder, type IdleReadinessPolicy, type VoiceBlob } from './connected-services.ts';
 import { createConnectedVisual } from './connected-visual.ts';
 import { backgroundMinecraftAnalysisEnabled, MINECRAFT_ANALYSIS_TOOL, MinecraftAnalysisJobs, type MinecraftAnalysisWork } from './analysis-jobs.ts';
 import { loadMinecraftAnalysisModel, type MinecraftAnalysisModel } from './analysis-model.ts';
@@ -1907,10 +1908,12 @@ interface BlueprintReadyDraft extends BlueprintVersionIdentity {
 interface BlueprintDesignJob {
   id: string;
   key: string;
+  name: string | null;
   at: number;
   baseVersionId: string | null;
   baseGeneration: number;
   outputVersionId: string | null;
+  lastSubmissionError: string | null;
 }
 
 /** 一份提交里 size_xyz 的浅读(分批要在受理之前就知道总层数) */
@@ -1989,6 +1992,7 @@ function blueprintDesignBrief(
   brief: string,
   previous = '',
   jobId = '',
+  compactTool?: string,
 ): string {
   return [
     `设计一项 Minecraft 结构或工程,这一份的键是「${key}」${name ? `,名字叫「${name}」` : ''}。`,
@@ -1999,13 +2003,21 @@ function blueprintDesignBrief(
     brief.trim(),
     '"""',
     '',
-    `交稿 = 调 mc_blueprint 的 save 把设计交回来,key 必须是「${key}」。`,
-    jobId ? `这轮构思的不可变 job_id 是「${jobId}」；每次 save 都必须原样带 job_id。` : '',
+    compactTool ? `交稿只需调用 ${compactTool}，key 必须是「${key}」。`
+      : `交稿 = 调 mc_blueprint 的 save 把设计交回来,key 必须是「${key}」。`,
+    jobId ? `这轮构思的不可变 job_id 是「${jobId}」；每次交稿都原样带上。` : '',
     '先根据需求选择 site_mode:new 用于空地新建;retrofit 用于在现有结构上修改。',
-    BLUEPRINT_FORMAT_DOC,
-    'save 会当场校验:不过就把精确到某一格的错误回给你,照着改再交一次;',
-    '一次交不下就分批(带 "append":true,layers 只放接着的几层,层数齐了自动收下)。',
-    '**以「带本轮 job_id 的 save 成功」为准算交稿完成**;最后一段用第一人称写回(“我设计了……”),' +
+    ...(compactTool ? [
+      `尺寸填 [X,Y,Z]，体积不超过 ${MAX_BLUEPRINT_PREVIEW_VOLUME} 格。每个 layers 字符串是一整层，/ 分隔 Z 行，每行 X 个字符。`,
+      'palette 按 0..9、a..z 编号，每格填一个字符。2×1×2 的例子：layers:["01/10"]。',
+      '未纳入设计的方块用 minecraft:structure_void 保留。minecraft:air 表示明确清空，实际施工仍须确认。',
+      '蓝图当场校验；如有具体错误，按回执修正这份设计。大于预演范围的工程拆成可独立预演的模块。',
+    ] : [
+      BLUEPRINT_FORMAT_DOC,
+      'save 会当场校验:不过就把精确到某一格的错误回给你,照着改再交一次;',
+      '一次交不下就分批(带 "append":true,layers 只放接着的几层,层数齐了自动收下)。',
+    ]),
+    '**以本轮 job_id 的交稿成功为准**;最后一段用第一人称写回(“我设计了……”),' +
       '说清我设计了什么、交了什么,它会原样浮到主意识那一侧。',
   ].join('\n');
 }
@@ -3864,6 +3876,13 @@ export class MinecraftWorld implements World {
             finishViewerInteraction: viewerSdk.finishViewerInteraction,
           }
         : undefined,
+      menuAction: (menuBot, call, context) => {
+        const act = this.connectedServices?.sdk.skillConnectedMenuAction;
+        if (!act || menuBot !== this.bridge?.bot || !this.servicesTargetMatches() || menuBot._client.state !== 'play') {
+          throw new SkillBlocked('当前玩家连接未提供可操作的服务端菜单。');
+        }
+        return act(menuBot, call, context);
+      },
       sendPlayerChat: this.voice ? text => {
         const result = this.sendConnectedChat({text});
         if (result.failed) throw new SkillBlocked(result.text);
@@ -4018,7 +4037,7 @@ export class MinecraftWorld implements World {
       ...this.appliedTarget,
       viewerPort: this.cfg.viewerPort,
       serverLogin,
-      prepareBot: services ? bot => { services.sdk.installWorldIdentity(bot); } : undefined,
+      prepareBot: services ? bot => prepareConnectedBot(bot, services.sdk) : undefined,
       attachWaterNavigation: services?.sdk.installBorrowedWaterNavigation ? bot =>
         services.sdk.installBorrowedWaterNavigation!(bot, {
           passiveAscent: () => this.cfg.reflex.antiDrown,
@@ -4216,6 +4235,17 @@ export class MinecraftWorld implements World {
     }));
     const life = sdk?.minecraftLifeTool?.();
     if (life) serviceTools.push(life);
+    const commands = sdk?.playerCommandTool?.({
+      currentBot: () => this.connectedObservationBot(),
+      rules: () => this.connectedServices?.profile.serverSafety,
+      busy: bot => Boolean(this.executor?.status().running || !this.executor || this.directBodyProtection(bot, Date.now())),
+    });
+    if (commands) serviceTools.push(commands);
+    const blueprint = connectedBlueprintSubmission(sdk);
+    if (blueprint) serviceTools.push({ ...blueprint.declaration, handler: async (args) => this.bridge?.awaitingServerLogin
+      ? { text: '服务器登录尚未确认，游戏工具暂不可用。', failed: true }
+      : this.toolLog(blueprint.declaration.name, { key: args.key, job_id: args.job_id, size_xyz: args.size_xyz },
+        this.submitBlueprint(args, blueprint.decode)) });
     const knowledge = services?.knowledge;
     if (services && knowledge?.KNOWLEDGE_TOOL && knowledge.queryMinecraftKnowledge) {
       const query = knowledge.queryMinecraftKnowledge;
@@ -5021,6 +5051,22 @@ export class MinecraftWorld implements World {
     }
   }
 
+  private submitBlueprint(args: Record<string, unknown>, decode: BlueprintSubmissionDecoder): string {
+    const job = this.designInFlight;
+    if (!job || args.job_id !== job.id || args.key !== job.key) {
+      return '[mc_blueprint_submit 失败] key 和 job_id 必须对应当前构思任务。';
+    }
+    if (job.outputVersionId !== null) {
+      return `[mc_blueprint_submit] 本轮已交稿，版本 ${job.outputVersionId}，请结束构思。`;
+    }
+    const decoded = decode(args);
+    const receipt = 'error' in decoded
+      ? `[mc_blueprint_submit 失败] ${decoded.error}`
+      : this.setBlueprint({ save: { ...decoded.submission, key: job.key, name: job.name, job_id: job.id } });
+    job.lastSubmissionError = job.outputVersionId === null ? receipt : null;
+    return receipt;
+  }
+
   private blueprintCatalog(query?: string): string {
     const rows = this.connectedServices?.sdk.listBlueprintCatalog?.({ query });
     if (!rows) return '[mc_blueprint] 当前连接配置没有参考蓝图库。';
@@ -5552,10 +5598,11 @@ export class MinecraftWorld implements World {
         + '这一单没受理——你自己写一份 save 交上来也行。';
     }
     const job: BlueprintDesignJob = {
-      id: createBlueprintJobId(), key: op.key, at: Date.now(),
+      id: createBlueprintJobId(), key: op.key, name: op.name, at: Date.now(),
       baseVersionId: this.blueprints.get(op.key)?.versionId ?? null,
       baseGeneration: this.blueprintMutationOf(op.key),
       outputVersionId: null,
+      lastSubmissionError: null,
     };
     this.designInFlight = job;
     void this.runDesign(op, job).finally(() => {
@@ -5582,11 +5629,12 @@ export class MinecraftWorld implements World {
       return;
     }
     let result: { text: string } | { error: string };
+    const compactTool = connectedBlueprintSubmission(this.connectedServices?.sdk)?.declaration.name;
     try {
       result = await cognition.request({
-        brief: blueprintDesignBrief(op.key, op.name, op.brief, previous, job.id),
-        tools: ['mc_blueprint'],
-        hint: { rounds: 8 },
+        brief: blueprintDesignBrief(op.key, op.name, op.brief, previous, job.id, compactTool),
+        tools: [compactTool ?? 'mc_blueprint'],
+        hint: { rounds: compactTool ? 3 : 8 },
       });
     } catch (e) {
       result = { error: e instanceof Error ? e.message : String(e) };
@@ -5594,10 +5642,9 @@ export class MinecraftWorld implements World {
     if (this.finishDesignOutput(op, job, 'text' in result ? result.text : '')) {
       return;
     }
-    // 认知档不做 World 侧自动重发:fork 内部已经自纠过 8 轮,她可以同键重下一单
-    this.designFailed(op, ['error' in result
+    this.designFailed(op, [job.lastSubmissionError ?? ('error' in result
       ? `后台想那一档:${result.error}`
-      : '后台想那一档收工了,但 mc_blueprint 的 save 一次都没成(没有交稿)']);
+      : '后台想那一档收工了,但交稿一次都没成(没有交稿)')]);
   }
 
   prepareBlueprintPreview(key: string, anchor: PositionXYZ):
@@ -5734,6 +5781,7 @@ export class MinecraftWorld implements World {
   /** 「构思没成」事件。**必须有**:没有它,那一单就成了永远等不到的下文 */
   private designFailed(op: { key: string }, why: readonly string[]): void {
     const reason = why.length > 0 ? why.join(';') : '原因不明';
+    const visibleReason = reason.split(' Tool diagnostics ')[0].split('\n').slice(0, 3).join('\n').slice(0, 300);
     this.diag.write({
       lane: 'tool', event: 'blueprint-design-failed',
       msg: `蓝图「${op.key}」构思没成:${reason}`,
@@ -5741,8 +5789,8 @@ export class MinecraftWorld implements World {
     });
     this.emit(
       'minecraft.event',
-      `[Minecraft] 「${op.key}」的构思没成:${reason}。`
-      + '要再来一次就同一个键换个说法重下 design;自己有现成数据就直接 save。',
+      `[Minecraft] 「${op.key}」的构思没成:${visibleReason}。`
+      + '可先在 mc_blueprint 的 catalog 找相近的现成图，也可以调整设计或拆成小模块后再试。',
       true,
     );
   }

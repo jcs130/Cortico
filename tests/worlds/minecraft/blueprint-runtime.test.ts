@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MinecraftWorld, BlueprintBook, encodeBlueprint, parseBlueprintArgs } from '../../../src/worlds/minecraft/world.ts';
 import { MINECRAFT_DEFAULTS, type MinecraftConfigSection } from '../../../src/worlds/minecraft/config.ts';
+import type { BlueprintSubmissionDecoder } from '../../../src/worlds/minecraft/connected-services.ts';
 import { acceptBlueprint } from '../../../src/worlds/minecraft/blueprint-plan.ts';
 import {
   Executor, describeSkill, parseScoutSteps, parseSteps,
@@ -85,6 +86,7 @@ interface Rig {
   host: FakeHost & { cognition?: { request(req: CognitionRequest): Promise<CognitionResult> } };
   dir: string;
   bp: (args?: Record<string, unknown>) => Promise<string>;
+  submit: (args: Record<string, unknown>) => Promise<string>;
   goal: (args?: Record<string, unknown>) => Promise<string>;
 }
 
@@ -92,6 +94,7 @@ function rig(opts: {
   dir?: string;
   over?: Partial<MinecraftConfigSection>;
   cognition?: (req: CognitionRequest) => Promise<CognitionResult>;
+  decode?: BlueprintSubmissionDecoder;
 } = {}): Rig {
   const dir = opts.dir ?? tempDir();
   const m = new MinecraftWorld({
@@ -101,10 +104,15 @@ function rig(opts: {
   const host = new FakeHost() as Rig['host'];
   if (opts.cognition) host.cognition = { request: opts.cognition };
   Object.assign(m, { host });
+  if (opts.decode) Object.assign(m, { connectedServices: { profile: {}, sdk: {
+    BLUEPRINT_SUBMIT_TOOL: { name: 'mc_blueprint_submit', tags: ['write'], description: 'Fixture', parameters: { type: 'object' } },
+    decodeBlueprintSubmission: opts.decode,
+  } } });
   const tools = Object.fromEntries(m.tools().map((t) => [t.name, t]));
   return {
     m, host, dir,
     bp: (args = {}) => tools.mc_blueprint.handler(args, ctx) as Promise<string>,
+    submit: (args) => tools.mc_blueprint_submit.handler(args, ctx) as Promise<string>,
     goal: (args = {}) => tools.mc_goal.handler(args, ctx) as Promise<string>,
   };
 }
@@ -354,6 +362,7 @@ describe('mc_blueprint{design}:认知档', () => {
         return { text: '我给你画了个 2×2 的地基,先把地面找平。' };
       },
     });
+    expect(r.m.tools().map(tool => tool.name)).not.toContain('mc_blueprint_submit');
     saved = r.bp;
     const receipt = await r.bp({ design: { key: 'home-v2', brief: '要一间小木屋' } });
     expect(receipt).toContain('构思在后台开工了');
@@ -365,6 +374,55 @@ describe('mc_blueprint{design}:认知档', () => {
     expect(said).toContain('接下来三件事');
     expect(said).toContain('记进笔记');
     expect(said).toContain('"blueprint":"home-v2"');
+  });
+
+  it('uses the connected SDK when available and binds a corrected draft to its own design task', async () => {
+    let submit: Rig['submit'];
+    const r = rig({
+      decode: args => (args.layers as string[])[0] === '00/00'
+        ? { submission: floorSubmission() }
+        : { error: 'layers[0] 第 1 行第 1 格字符 "a" 不在 palette' },
+      cognition: async (req) => {
+        expect(req.tools).toEqual(['mc_blueprint_submit']);
+        expect(req.hint?.rounds).toBe(3);
+        expect(req.brief).toContain('layers:["01/10"]');
+        const plan = {
+          key: 'castle', job_id: jobIdFromBrief(req.brief), site_mode: 'new', size_xyz: [2, 1, 2],
+          palette: ['minecraft:cobblestone'], layers: ['00/00'],
+        };
+        expect(await submit({ ...plan, job_id: 'stale-job' })).toContain('对应当前构思任务');
+        expect(await submit({ ...plan, layers: ['a0/00'] }))
+          .toContain('layers[0] 第 1 行第 1 格字符 "a" 不在 palette');
+        expect(await submit(plan)).toContain('后台交稿已绑定本轮 job');
+        expect(await submit(plan)).toContain('本轮已交稿');
+        return { text: '我先画好了城堡地基。' };
+      },
+    });
+    submit = r.submit;
+    await r.bp({ design: { key: 'castle', name: '城堡地基', brief: '圆石地基' } });
+    await waitUntil(() => r.host.events.length > 0);
+    expect(r.host.events[0].text).toContain('2×1×2');
+    expect(r.host.events[0].text).toContain('4 个施工格');
+    expect(await r.bp()).toContain('castle「城堡地基」');
+  });
+
+  it('reports the exact rejected location when no usable submission is accepted', async () => {
+    let submit: Rig['submit'];
+    const r = rig({
+      decode: () => ({ error: 'layers[0] 第 1 行第 2 格' }),
+      cognition: async (req) => {
+        await submit({ key: 'bad', job_id: jobIdFromBrief(req.brief), site_mode: 'new',
+          size_xyz: [2, 1, 1], palette: ['minecraft:cobblestone'], layers: ['01'] });
+        return { text: '我画好了。' };
+      },
+    });
+    submit = r.submit;
+    await r.bp({ design: { key: 'bad', brief: '圆石地基' } });
+    await waitUntil(() => r.host.events.length > 0);
+    expect(r.host.events[0].text).toContain('构思没成');
+    expect(r.host.events[0].text).toContain('layers[0] 第 1 行第 2 格');
+    expect(r.host.events[0].text).toContain('catalog');
+    expect(await r.bp()).toContain('一份蓝图都没装载');
   });
 
   it('fork 在轮内自己 accept 了交稿:收尾照样浮「构思完成」,不误报没交稿', async () => {
