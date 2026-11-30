@@ -2446,8 +2446,8 @@ export class MinecraftWorld implements World {
   private lastReported: WorldSnapshot | null = null;
   private lastTickTime: number | null = null;
   private lastLowHealthAt = 0;
-  /** 身上正在生效的状态效果名。服务端对同一效果每 30 秒重推一次 entity_effect,只有出现与消失才成文。 */
-  private readonly activeEffects = new Set<string>();
+  /** 持续中的效果与是否静默。服务端会重推同一效果,只有出现与消失才可能成文。 */
+  private readonly activeEffects = new Map<string, boolean>();
   private hookedBots = new WeakSet<object>();
   private readonly mcServer: MinecraftServerManager;
   /**
@@ -5935,19 +5935,28 @@ export class MinecraftWorld implements World {
       }
       this.lastLevel = lvl;
     });
-    bot.on('entityEffect', (entity: unknown, effect: { duration?: number }) => {
+    bot.on('entityEffect', (entity: unknown, effect: { id?: number; duration?: number }) => {
       if (entity !== bot.entity) return;
       const name = effectNameOf(bot, effect);
       if (this.activeEffects.has(name)) return;
-      this.activeEffects.add(name);
+      const harmful = HARMFUL_EFFECTS.has(name);
+      const duration = effect?.duration;
+      const effectType = bot.registry?.effects?.[effect?.id ?? -1]?.type;
+      // Some servers repeatedly apply instant benefits (e.g. Saturation).
+      const silent = !harmful && effectType === 'good'
+        && duration !== undefined && duration >= 0 && duration <= 20;
+      this.activeEffects.set(name, silent);
+      if (silent) return;
       const zh = ZH_EFFECTS[name] ?? name;
-      const sec = Math.round((effect?.duration ?? 0) / 20);
-      this.emit('minecraft.event', `[Minecraft] 中了「${zh}」效果(约 ${sec} 秒)。`, HARMFUL_EFFECTS.has(name));
+      const sec = Math.round((duration ?? 0) / 20);
+      this.emit('minecraft.event', `[Minecraft] 中了「${zh}」效果(约 ${sec} 秒)。`, harmful);
     });
     bot.on('entityEffectEnd', (entity: unknown, effect: unknown) => {
       if (entity !== bot.entity) return;
       const name = effectNameOf(bot, effect);
+      const silent = this.activeEffects.get(name);
       this.activeEffects.delete(name);
+      if (silent) return;
       this.emit('minecraft.event', `[Minecraft] 「${ZH_EFFECTS[name] ?? name}」效果结束了。`, false, { trigger: 'piggyback' });
     });
     bot.on('entityTamed', (entity: { name?: string }) => {
