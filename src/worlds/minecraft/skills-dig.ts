@@ -30,6 +30,7 @@ import { WATER_BLOCKS } from './terrain.ts';
 
 const { goals } = pathfinderPkg;
 const TUNNEL_WATER_RECOVERY_MS = 8_000;
+const EXCAVATION_APPROACHES_WITHOUT_DIG = 2;
 
 /** 按形状清空间:自上而下、近的先;液体不按方块挖。 */
 export async function skillExcavate(bot: Bot, call: Extract<SkillCall, { skill: 'excavate' }>, ctx: SkillContext): Promise<string> {
@@ -106,28 +107,32 @@ export async function skillExcavate(bot: Bot, call: Extract<SkillCall, { skill: 
   let nearLava = 0;
   let underfoot = 0;
   let underfootBelow = '';
-  let unreachable: Cell | null = null;
-  let unreachableN = 0;
   // 这一片里的格子火把一律不贴:还没挖的贴上去回头连火把一起挖掉,已经挖空的那些
   // 本来就该空着,贴进去等于自己给自己造障碍
   const inRegion = new Set(targets.map(cellKeyOf));
-  for (const c of targets) {
+  const attemptedApproach = new Set<Cell>();
+  let approachesSinceDig = 0;
+  const canReachDig = (bot as Bot & {
+    cortiCanReachDig?: (block: NonNullable<ReturnType<Bot['blockAt']>>) => boolean;
+  }).cortiCanReachDig;
+  // true leaves an inaccessible cell available for reconsideration after other digs.
+  const visit = async (c: Cell): Promise<boolean> => {
     checkAbort(ctx);
     await settleOnGround(bot, ctx, 1_500);
-    let b = blockAtCell(bot, c);
-    if (!b || AIR_NAMES.has(b.name) || LIQUIDS.has(b.name)) continue; // 挖别处时已经塌了/通了
+    const b = blockAtCell(bot, c);
+    if (!b || AIR_NAMES.has(b.name) || LIQUIDS.has(b.name)) return false;
     if (ledgered.has(`${c.x},${c.y},${c.z}`) && LEDGER_GUARD_BLOCKS.has(b.name)) {
       guarded++;
       guardedSample = `(${c.x}, ${c.y}, ${c.z}) 的${zhName(b.name)}`;
       guardedAt = c;
       if (!FURNACE_KINDS.has(b.name) && !CONTAINER_FIND.includes(b.name)) guardedStation = true;
-      continue;
+      return false;
     }
-    if (b.diggable === false) { undiggable++; undiggableSample = b.name; continue; }
+    if (b.diggable === false) { undiggable++; undiggableSample = b.name; return false; }
     // 邻接危险闸只检查岩浆，不因相邻水格阻断。
     if (nearLavaAt(bot, c)) {
       nearLava++;
-      continue;
+      return false;
     }
     // 挖自身脚下支撑格前，必须确认再下一格实心；与 tunnel 竖井共用落脚规则。
     const feetNow = feetOf(bot);
@@ -136,22 +141,23 @@ export async function skillExcavate(bot: Bot, call: Extract<SkillCall, { skill: 
       if (!below || below.boundingBox !== 'block') {
         underfoot++;
         underfootBelow = below ? zhName(below.name) : '没加载的区块';
-        continue;
+        return false;
       }
     }
     if (!bot.canDigBlock(b)) {
+      if (attemptedApproach.has(c) || approachesSinceDig >= EXCAVATION_APPROACHES_WITHOUT_DIG) return true;
+      attemptedApproach.add(c);
+      approachesSinceDig++;
       try {
         await gotoGoal(bot, new goals.GoalNear(c.x, c.y, c.z, 2), ctx);
       } catch (err) {
         if (err instanceof Aborted) throw err;
-        unreachable = unreachable ?? c;
-        unreachableN++;
-        continue;
+        return true;
       }
-      b = blockAtCell(bot, c);
-      if (!b || AIR_NAMES.has(b.name) || LIQUIDS.has(b.name)) continue;
-      if (!bot.canDigBlock(b)) { unreachable = unreachable ?? c; unreachableN++; continue; }
+      // The approach may change which block supports the bot or what occupies the target.
+      return visit(c);
     }
+    if (canReachDig && !canReachDig(b)) return true;
     await equipToolFor(bot, b, ctx, miningToolPlan(call.tool));
     if (typeof b.canHarvest === 'function' && !b.canHarvest(bot.heldItem?.type ?? null)) {
       noDrop++;
@@ -161,8 +167,20 @@ export async function skillExcavate(bot: Bot, call: Extract<SkillCall, { skill: 
     // 挖掉了就从登记上划掉:留着它下一趟会拿一格空气冒充她的成果
     ctx.works?.forget(dimensionOf(bot), c.x, c.y, c.z);
     dug++;
+    approachesSinceDig = 0;
     ctx.progress?.(dug, targets.length);
     await keep.light((cc) => inRegion.has(cellKeyOf(cc)));
+    return false;
+  };
+  let pending = targets;
+  while (pending.length > 0) {
+    const postponed: Cell[] = [];
+    const before = dug;
+    for (const cell of pending) {
+      if (await visit(cell)) postponed.push(cell);
+    }
+    pending = postponed;
+    if (dug === before) break;
   }
   // 收尾走一趟掉落物:挖是站在坑外挖的,东西落进坑里没人捡。不扫的话 5×5×5 那种体量
   // 只有七成进包 —— 挖掉了不等于到手,而回执报的是到手那个数。
@@ -182,10 +200,20 @@ export async function skillExcavate(bot: Bot, call: Extract<SkillCall, { skill: 
   if (nearLava > 0) notes.push(`${nearLava} 块紧贴着岩浆,没动`);
   if (underfoot > 0) notes.push(`${underfoot} 格是我此刻站着的支撑(它下面是${underfootBelow}),没动`);
   if (undiggable > 0) notes.push(`${undiggable} 块是${zhName(undiggableSample)},根本挖不动`);
-  if (unreachableN > 0 && unreachable) notes.push(`${unreachableN} 块够不着(最近的在 (${unreachable.x}, ${unreachable.y}, ${unreachable.z}))`);
+  if (pending.length > 0) notes.push(
+    `${pending.length} 格受遮挡或够不着(如 ${cellText(pending[0])})，先清可见面或换站位再继续`,
+  );
+  if (pending.length > 0 && approachesSinceDig >= EXCAVATION_APPROACHES_WITHOUT_DIG) {
+    notes.push(`已尝试 ${approachesSinceDig} 个站位仍无新挖掘，停止在同一片区域逐格反复找路`);
+  }
   notes.push(...keep.tally());
   const tail = `${notes.length > 0 ? `${notes.join(';')}。` : ''}挖完人在 ${cellText(feetOf(bot))}`;
   if (dug === 0) throw new SkillBlocked(`一块都没挖成:${notes.join(';') || '全都够不着'}`);
+  const unconfirmed = pending.filter((c) => {
+    const b = blockAtCell(bot, c);
+    return !b || !AIR_NAMES.has(b.name);
+  }).length;
+  if (unconfirmed > 0) ctx.partial?.(`仍有 ${unconfirmed} 个目标格未确认清空`);
   return `挖开了 ${dug}/${targets.length} 块。${tail}`;
 }
 
@@ -332,7 +360,9 @@ export async function skillTunnel(bot: Bot, call: Extract<SkillCall, { skill: 't
   if (vertical && rise === 0) throw new SkillBlocked('终点就是脚下这一格');
   if (call.spiral === true && !vertical) {
     throw new SkillBlocked(
-      `spiral 是垂直升降用的螺旋楼梯,at 要放正上/正下(现在横向差着 ${run} 格);斜着走用不带 spiral 的通道`,
+      `spiral 是垂直升降用的螺旋楼梯,at 要放正上/正下(人在 ${cellText(start)}，横向差 ${run} 格)。`
+      + `要沿指定列施工，先确认站到 (${target.x}, ${start.y}, ${target.z})。`
+      + `如果当前列也合适，改用 at:["~",${target.y},"~"] 保持目标高度。`,
     );
   }
   if (!vertical && Math.abs(rise) > run) {
@@ -480,20 +510,35 @@ export async function skillTunnel(bot: Bot, call: Extract<SkillCall, { skill: 't
   if (spiral) {
     const up = rise > 0;
     const all = spiralCells(start, planned, up, corner);
+    const digSight = (bot as Bot & {
+      cortiCanReachDig?: (block: NonNullable<ReturnType<Bot['blockAt']>>) => boolean;
+    }).cortiCanReachDig;
     while (steps < planned) {
       checkAbort(ctx);
       const i = steps + 1;
       const next = spiralFoot(start, i, up, corner);
       const carve: Cell[] = [next, { x: next.x, y: next.y + 1, z: next.z }, { x: next.x, y: next.y + 2, z: next.z }];
-      for (const cc of carve) {
-        const b = blockAtCell(bot, cc);
-        if (!b) return stop(`(${cc.x}, ${cc.y}, ${cc.z}) 的区块还没加载出来。`);
-        if (LIQUIDS.has(b.name)) return stopAtLiquid(`挖到 (${cc.x}, ${cc.y}, ${cc.z}) 碰上${zhName(b.name)},停在这。`, b.name);
-        const boundary = tunnelStopWord(b.name, cc);
-        if (boundary) return stop(boundary);
-        const guard = ledgerBlockFact(bot, ctx, cc);
-        if (guard) return stop(`挖到${guard}跟前,里头的东西不能跟着挖没,停在这。`);
-      }
+      const validateCarve = async (): Promise<void> => {
+        for (const cc of carve) {
+          const block = blockAtCell(bot, cc);
+          if (!block) return stop(`${cellText(cc)} 的区块还没加载出来。`);
+          if (LIQUIDS.has(block.name)) return stopAtLiquid(`挖到 ${cellText(cc)} 碰上${zhName(block.name)},停在这。`, block.name);
+          const boundary = tunnelStopWord(block.name, cc);
+          if (boundary) return stop(boundary);
+          const guard = ledgerBlockFact(bot, ctx, cc);
+          if (guard) return stop(`挖到${guard}跟前,里头的东西不能跟着挖没,停在这。`);
+        }
+      };
+      await validateCarve();
+      const pending = (up ? carve : [...carve].reverse())
+        .filter(cc => blockAtCell(bot, cc)?.boundingBox === 'block');
+      const visibleIndex = () => pending.findIndex(cc => {
+        const block = blockAtCell(bot, cc);
+        return block !== null && (block.boundingBox !== 'block'
+          || bot.canDigBlock(block) && (digSight?.(block) ?? true));
+      });
+      const noFace = (): never => stop(`够不到下一段的可挖面（如 ${cellText(pending[0])}），未隔块挖掘。`);
+      if (pending.length > 0 && visibleIndex() === -1) return noFace();
       const under = { x: next.x, y: next.y - 1, z: next.z };
       const below = blockAtCell(bot, under);
       if (!below) return stop(`落脚 (${under.x}, ${under.y}, ${under.z}) 的区块还没加载出来。`);
@@ -506,7 +551,13 @@ export async function skillTunnel(bot: Bot, call: Extract<SkillCall, { skill: 't
           + '楼梯断在这一格。同一段路走塔(at 放正上方、不带 spiral)垫的是自己脚下那一格,不吃邻格的参照面',
         );
       }
-      for (const cc of carve) await digCell(cc);
+      // 开上面的可见面后再重看低处。每次仍经过 digBlock 的物理射线检查。
+      while (pending.length > 0) {
+        const index = visibleIndex();
+        if (index === -1) return noFace();
+        await digCell(pending.splice(index, 1)[0]);
+        await validateCarve();
+      }
       try {
         await gotoGoal(bot, new goals.GoalBlock(next.x, next.y, next.z), ctx);
       } catch (err) {

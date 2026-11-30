@@ -308,6 +308,7 @@ export function deriveExpect(bot: Bot, call: SkillCall): Expectation | null {
   if ('dryRun' in call && call.dryRun) return null; // 试算不动世界,没有后置状态
   switch (call.skill) {
     case 'goto': {
+      if (call.exact) return null;
       const [x, y, z] = call.at;
       if (typeof x !== 'number' || typeof z !== 'number') return null;
       // [x,z] 形态的 y 是执行那一刻的地表读数、调用里根本没有;`~` 让它按脚下解析,
@@ -482,12 +483,18 @@ async function runSkill(bot: Bot, call: SkillCall, ctx: SkillContext): Promise<s
         );
       }
       const target = call.groundY ? surfaceFeetAt(bot, call.at) : resolveAt(bot, call.at);
+      const exactGoal = call.exact ? new goals.GoalBlock(target.x, target.y, target.z) : undefined;
+      const routeContext: SkillContext = exactGoal ? {
+        ...ctx,
+        probeRoutes: at => ctx.probeRoutes?.(at, exactGoal) ?? null,
+        probeTarget: undefined,
+      } : ctx;
       if (call.dryRun) {
-        const probes = ctx.probeRoutes?.(target);
+        const probes = routeContext.probeRoutes?.(target);
         if (!probes || probes.length === 0) throw new SkillBlocked('探路器不可用(没连上服务器)');
         const me = bot.entity.position;
         const startDist = Math.hypot(me.x - target.x, me.y - target.y, me.z - target.z);
-        return renderRouteMenu(probes, target, { startDist, diag: ctx.probeTarget?.(target) ?? null });
+        return renderRouteMenu(probes, target, { startDist, diag: routeContext.probeTarget?.(target) ?? null });
       }
       let bankNote: string | null = null;
       const me = bot.entity.position;
@@ -501,7 +508,7 @@ async function runSkill(bot: Bot, call: SkillCall, ctx: SkillContext): Promise<s
           if (recovered?.outcome === 'arrived') bankNote = `先从水中登岸，在 ${cellText(feetOf(bot))} 站稳`;
         }
       }
-      const routeNotes = [bankNote, routeNote(bot, ctx, target)].filter((note): note is string => Boolean(note));
+      const routeNotes = [bankNote, routeNote(bot, routeContext, target)].filter((note): note is string => Boolean(note));
       const recoverFooting = ctx.readWaterlineSupport ? async (): Promise<boolean> => {
         const recovery = await recoverWaterlineFooting(bot, ctx);
         if (!recovery) return false;
@@ -509,13 +516,18 @@ async function runSkill(bot: Bot, call: SkillCall, ctx: SkillContext): Promise<s
         return recovery.confirmed;
       } : undefined;
       const startedAt = Date.now();
+      let actual: Cell;
       try {
-        await gotoGoal(bot, new goals.GoalNear(target.x, target.y, target.z, 1), ctx, recoverFooting);
+        await gotoGoal(bot, exactGoal ?? new goals.GoalNear(target.x, target.y, target.z, 1), ctx, recoverFooting);
+        actual = feetOf(bot);
+        if (exactGoal && !exactGoal.isEnd(actual as never)) {
+          throw new SkillBlocked(`精确落脚未满足：目标 ${cellText(target)}，实测脚格 ${cellText(actual)}`);
+        }
       } catch (err) {
         // 失败回执同时保留出发点的三档试算与当前位置的 withRouteScene 诊断，标明各自位置。
-        throw withRouteScene(bot, ctx, err, target, [...digBackoffScene(ctx, startedAt), ...routeNotes]);
+        throw withRouteScene(bot, routeContext, err, target, [...digBackoffScene(ctx, startedAt), ...routeNotes]);
       }
-      return `到了 ${cellText(feetOf(bot))}${routeNotes.length ? `。\n${routeNotes.join('\n')}` : ''}`;
+      return `到了 ${cellText(actual)}${routeNotes.length ? `。\n${routeNotes.join('\n')}` : ''}`;
     }
     case 'transit': return skillTransit(bot, call, ctx);
     case 'find': return skillFind(bot, call.target, call.direction, call.distance, ctx, call.until);
@@ -3031,11 +3043,12 @@ export class Executor {
         const blocked = err instanceof SkillBlocked ? err : null;
         if (call.skill === 'transit') transitBoundary = i + 1;
         const reason = blocked ? blocked.message : `技能内部错误: ${zhErrorText((err as Error).message)}`;
-        // Position and inventory observations cannot certify that an obstructed tunnel was carved.
+        // Explicit feet arrival and tunnel execution require their own receipt.
         const expect = call.expect ?? deriveExpect(bot, call);
         const verdict = expect ? evaluateExpect(bot, expect, gainBase) : null;
         const readAt = verdict ? this.clock(Date.now()) : undefined;
-        if (call.skill !== 'tunnel' && verdict?.met && (call.expect !== undefined || mayOverturnBlocked(expect!))) {
+        const requiresSkillReceipt = call.skill === 'tunnel' || (call.skill === 'goto' && call.exact);
+        if (!requiresSkillReceipt && verdict?.met && (call.expect !== undefined || mayOverturnBlocked(expect!))) {
           this.opts.diag?.write({
             lane: 'skill', event: 'done', taskId: id, durMs: Date.now() - startedAt,
             msg: `${describeSkill(call)}技能报受阻但期望已达成: ${verdict.actual}`,
