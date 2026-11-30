@@ -28,6 +28,16 @@ const PATCHES: readonly SourcePatch[] = [
     file: 'index.js',
     edits: [
       {
+        find: `        const b = nextPoint.toBreak.shift()
+        const block = bot.blockAt(new Vec3(b.x, b.y, b.z), false)`,
+        replace: `        // Break an exposed face first when this step needs to remove multiple cells.
+        const reachable = bot.cortiCanReachDig
+          ? nextPoint.toBreak.findIndex(b => bot.cortiCanReachDig(bot.blockAt(new Vec3(b.x, b.y, b.z), false)))
+          : 0
+        const [b] = nextPoint.toBreak.splice(Math.max(0, reachable), 1)
+        const block = bot.blockAt(new Vec3(b.x, b.y, b.z), false)`,
+      },
+      {
         find: `    stateGoal = goal
     dynamicGoal = dynamic
     bot.emit('goal_updated', goal, dynamic)`,

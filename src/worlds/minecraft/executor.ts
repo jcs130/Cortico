@@ -4304,23 +4304,20 @@ export class Reflexes {
     try {
       if (faller) {
         // 横向出口:头层四邻里第一个非下落方块的格。挖穿走出去,重力填不回来
+        const reachable = (bot as Bot & { cortiCanReachDig?: (block: NonNullable<ReturnType<Bot['blockAt']>>) => boolean }).cortiCanReachDig;
         for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
           const side = bot.blockAt(headPos.offset(dx, 0, dz));
           if (side === null || isSuffocatingFaller(side.name)) continue;
           if (side.boundingBox === 'block' && side.diggable === false) continue;
+          const feetSide = bot.blockAt(bot.entity.position.offset(dx, 0, dz));
+          const opening = side.boundingBox === 'block' ? side
+            : feetSide?.boundingBox === 'block' && feetSide.diggable !== false ? feetSide : null;
+          if (opening && reachable?.(opening) === false) continue;
           const aim = headPos.offset(dx, 0, dz);
           void bot.lookAt(new Vec3(Math.floor(aim.x) + 0.5, Math.floor(aim.y) + 0.5, Math.floor(aim.z) + 0.5), true)
             .catch(() => undefined);
           bot.setControlState('forward', true);
-          if (side.boundingBox === 'block') {
-            await bot.dig(side, true);
-            return;
-          }
-          // 头层出口已通:脚层那格还实心就把它也挖穿,人才走得出去
-          const feetSide = bot.blockAt(bot.entity.position.offset(dx, 0, dz));
-          if (feetSide && feetSide.boundingBox === 'block' && feetSide.diggable !== false) {
-            await bot.dig(feetSide, true);
-          }
+          if (opening) await bot.dig(opening, true);
           return;
         }
         // 没有可用横向出口时，尝试挖开头部格。

@@ -751,9 +751,9 @@ export function stallBlocked(bot: Bot, s: Stall, unwedged: number | null = null)
 
 /** 挖掘在不可达时立即失败，并以 deadline 限制服务端无响应。 */
 export async function digBlock(bot: Bot, target: NonNullable<ReturnType<Bot['blockAt']>>, ctx: SkillContext): Promise<void> {
-  // canDigBlock 与服务端使用相同的可挖掘性和 5.1 格距离约束。
+  // Mineflayer's reach precheck precedes the physical sight gate in the dig wrapper.
   if (!bot.canDigBlock(target)) {
-    throw new SkillBlocked(`够不到${zhName(target.name)}(离得太远或者隔着方块),没挖成`);
+    throw new SkillBlocked(`够不到${zhName(target.name)}(距离或可挖掘性不满足),没挖成`);
   }
   const budget = Math.max(15_000, bot.digTime(target) * 3);
   let finished = false;
