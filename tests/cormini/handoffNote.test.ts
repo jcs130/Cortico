@@ -272,6 +272,29 @@ describe('renderHandoffNote', () => {
     expect(got.parts[1].text).toContain(sameText);
   });
 
+  it('保留与历史联系人及旧整理合并投递的当前内部事项', () => {
+    const currentAt = '2026-12-01T00:19:15+08:00';
+    const note = oneNote([{
+      role: 'user', ts: currentAt, content: [
+        '[MC] 先保留眼前未完成的建造。',
+        '[memory] [历史通讯录] 常用称呼只作为参考。',
+        '继续处理刚收到的用户要求。',
+        '[memory] 最近在说的事：旧井道在挖。',
+        '这是上一个窗口的短笺。',
+        '[MC] 已取消旧井道目标，恢复营地。',
+      ].join('\n'),
+    }]);
+    const historical = note.parts.find(part => part.text.includes('回忆参考'))?.text;
+    const current = note.parts.find(part => part.text.includes('最近的一段'))?.text;
+    expect(historical).toContain('旧井道在挖');
+    expect(historical).toContain('这是上一个窗口的短笺');
+    expect(historical).not.toContain('恢复营地');
+    expect(current).toContain('眼前未完成的建造');
+    expect(current).toContain('继续处理刚收到的用户要求');
+    expect(current).toContain('恢复营地');
+    expect(current).not.toContain('旧井道在挖');
+  });
+
   it('紧预算时优先保留最新回执，避免连续召回挤掉当前任务', () => {
     const facts = frameMsg('facts', [{ type: 'minecraft.task', text: '任务#17 正在返回营地。' }]);
     const notes: ChatMessage[] = Array.from({ length: 6 }, (_, i) => ({
