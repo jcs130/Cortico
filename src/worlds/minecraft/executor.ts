@@ -3224,6 +3224,8 @@ export class Executor {
 }
 
 /** 反射层的阈值与开关。一律现读,WebUI 热改即生效。 */
+export type FallRecoverySurface = 'dry' | 'water-surface';
+
 interface ReflexOptions {
   getBot: () => Bot | null;
   report: (r: TaskReport) => void;
@@ -3238,6 +3240,8 @@ interface ReflexOptions {
   stopFallTask: (reason: string) => QueueHoldToken | null;
   /** 深坠落后仅在稳定干燥落脚时恢复排队计划。 */
   resumeAfterFall: (token: QueueHoldToken) => boolean;
+  /** Optional shared SDK observation of safe ground or a breathable water surface. */
+  readFallRecoverySurface?: (bot: Bot) => FallRecoverySurface | null;
   /** 执行器的当前任务正在逃(flee/surface/战斗撤退):受击反应整个让路,不添乱 */
   escapeActive?: () => boolean;
   /** The current surface step owns oxygen checks and swimming inputs. */
@@ -3593,7 +3597,7 @@ export class Reflexes {
   }
 
   /**
-   * 冻结看门狗。深坠与环境两条 hold 都只在"稳定干燥落脚"时解冻,超时强制交还队列。
+   * 冻结看门狗。正常恢复由对应稳定条件处理，超时只交还对应冻结槽。
    * 走反射心跳,不另开定时器。环境侧解冻后置 forfeited,否则下一拍 beginEnvironment
    * 立刻再冻一次;深坠侧直接丢掉本轮落体记录,重新起跳会重新计数。
    */
@@ -4399,6 +4403,7 @@ export class Reflexes {
     holdSince: number;
     safeSince: number | null;
     safeAt: { x: number; y: number; z: number } | null;
+    safeSurface: FallRecoverySurface | null;
   } | null = null;
 
   /** 深坠落使原路径失效；反射不尝试空中动作，只停止任务与寻路。 */
@@ -4414,7 +4419,10 @@ export class Reflexes {
       && this.fall.fromY - y >= FALL_TASK_STOP_BLOCKS;
     if (!falling && !landedDeep) {
       if (this.fall?.stopped) {
-        if (this.environmentOwnerKind !== null || !safeFallFooting(bot)) {
+        const surface = this.environmentOwnerKind !== null ? null
+          : this.opts.readFallRecoverySurface ? this.opts.readFallRecoverySurface(bot)
+          : safeFallFooting(bot) ? 'dry' : null;
+        if (surface === null) {
           this.fall.safeSince = null;
           this.fall.safeAt = null;
           return;
@@ -4424,25 +4432,29 @@ export class Reflexes {
         const moved = this.fall.safeAt === null
           ? Infinity
           : Math.hypot(p.x - this.fall.safeAt.x, p.y - this.fall.safeAt.y, p.z - this.fall.safeAt.z);
-        if (this.fall.safeSince === null || moved > FALL_SAFE_MOVE) {
+        // Dry ground must stay steady. Bobbing and drifting at a breathable surface are normal.
+        if (this.fall.safeSince === null || this.fall.safeSurface !== surface
+          || (surface === 'dry' && moved > FALL_SAFE_MOVE)) {
           this.fall.safeSince = now;
           this.fall.safeAt = { x: p.x, y: p.y, z: p.z };
+          this.fall.safeSurface = surface;
           return;
         }
         if (now - this.fall.safeSince < FALL_SAFE_FOOTING_MS) return;
         const resumed = this.fall.hold !== null && this.opts.resumeAfterFall(this.fall.hold);
+        const recovery = surface === 'water-surface' ? '浮在水面且连续换气' : '稳定落脚';
         // 令牌对不上号有两种可能:执行器换了冻结租约,或者 mc_stop/抢占已经把冻结
         // 清掉了。反射这边分不出来,措辞就只说租约失效,不替队列断言还冻着。
         this.opts.diag?.write({
           lane: 'reflex', event: 'falling-safe',
-          msg: `深坠落后已在 ${cellText(feetOf(bot))} 稳定落脚,`
+          msg: `深坠落后已在 ${cellText(feetOf(bot))} ${recovery},`
             + (resumed ? '排队计划恢复' : '旧恢复租约已失效'),
-          data: { position: bot.entity.position, health: bot.health, resumed },
+          data: { position: bot.entity.position, health: bot.health, surface, resumed },
         });
         if (resumed) {
           this.opts.report({
             kind: 'reflex',
-            text: `[反射] 深坠落后已在 ${cellText(feetOf(bot))} 稳定落脚,深坠那一处队列冻结解除。`,
+            text: `[反射] 深坠落后已在 ${cellText(feetOf(bot))} ${recovery},深坠那一处队列冻结解除。`,
           });
         }
       }
@@ -4452,7 +4464,7 @@ export class Reflexes {
     if (this.fall === null) {
       this.fall = {
         fromY: y, logged: false, handled: false, stopped: false,
-        hold: null, holdSince: 0, safeSince: null, safeAt: null,
+        hold: null, holdSince: 0, safeSince: null, safeAt: null, safeSurface: null,
       };
       return;
     }

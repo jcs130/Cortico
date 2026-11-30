@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import type { Bot } from 'mineflayer';
 import type { ToolDef } from '../../core/types.ts';
 import type { MinecraftConfigSection } from './config.ts';
+import type { FallRecoverySurface } from './executor.ts';
 
 type Declaration = Omit<ToolDef, 'handler'>;
 export type VoiceBlob = { bytes: Uint8Array; mime: string };
@@ -56,6 +57,7 @@ interface ServicesSdk {
   IdleReadinessWakePolicy?: new () => IdleReadinessPolicy;
   installWorldIdentity(bot: Bot): unknown;
   readWorldIdentity?(bot: Bot): WorldObservation & { revision: number };
+  readFallRecoverySurface?(bot: Bot): FallRecoverySurface | null;
   installBorrowedWaterNavigation?(bot: Bot, options: {
     passiveAscent(): boolean; isEnvironmentOwner(): boolean;
   }): () => void;

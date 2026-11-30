@@ -3915,6 +3915,7 @@ export class MinecraftWorld implements World {
         ?? { released: false, note: null },
       stopFallTask: (reason) => this.executor?.stopCurrent(reason) ?? null,
       resumeAfterFall: (token) => this.executor?.resumeQueue(token) ?? false,
+      readFallRecoverySurface: services?.sdk.readFallRecoverySurface,
       escapeActive: () => (this.executor?.escaping ?? false) || Date.now() < this.escapeHoldUntil,
       waterRouteActive: () => this.executor?.waterRouteActive ?? false,
       fightBack: () => this.cfg.reflex.fightBack,
