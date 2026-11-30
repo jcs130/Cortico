@@ -4,11 +4,10 @@
  * 只管开窗与读写槽位,存什么取什么由技能族决定。
  */
 import type { Bot } from 'mineflayer';
-import pathfinderPkg from 'mineflayer-pathfinder';
 import { Vec3 } from 'vec3';
 import { type Cell } from './geometry.ts';
 import { SkillBlocked, checkAbort, sleep, type SkillContext } from './skill-context.ts';
-import { gotoGoal, reachCell } from './travel.ts';
+import { approachWithWaterRecovery, goals, gotoGoal, reachCell, wetApproachPosition } from './travel.ts';
 import { blockAtCell, cellText, dimensionOf } from './cell-facts.ts';
 import { zhName } from './names.ts';
 import { moveExactSlot, playerInvIn, type InvPred } from './inventory.ts';
@@ -16,10 +15,8 @@ import { readDurability, readEnchants, readPotionName, type EnchantRegistry } fr
 import {
   CONTAINER_FIND, ChestBook, FURNACE_KINDS, chestBlockName, hasItem, hasRoom, type ChestRecord,
 } from './chests.ts';
-import { type ItemStack } from './terrain.ts';
+import type { ItemStack } from './terrain.ts';
 import { contentsText } from './receipt.ts';
-
-const { goals } = pathfinderPkg;
 
 /** 三种磨损态的铁砧都认 */
 export const ANVIL_BLOCKS = ['anvil', 'chipped_anvil', 'damaged_anvil'] as const;
@@ -376,10 +373,27 @@ export async function openNearbyContainer(
   spot: { x: number; y: number; z: number; name: string },
   ctx: SkillContext,
 ): Promise<Awaited<ReturnType<Bot['openContainer']>>> {
-  await gotoGoal(bot, new goals.GoalNear(spot.x, spot.y, spot.z, 2), ctx);
+  await reachContainer(bot, spot, ctx);
   const block = bot.blockAt(new Vec3(spot.x, spot.y, spot.z));
   if (!block) throw new SkillBlocked(`${zhName(spot.name)}不见了`);
   return openWindowGuarded(bot, ctx, () => bot.openContainer(block));
+}
+
+export class ContainerWaterApproachBlocked extends SkillBlocked {
+  constructor(cause: SkillBlocked, recovery?: string | null) {
+    super(`从水中接近容器未推进，已停止尝试其他容器。${recovery ? `登岸回执：${recovery}。` : ''}`
+      + `先用 surface 上岸并站稳，或找一口能直接开窗的箱子，再继续存取。原路线回执：${cause.message}`,
+      cause.scene, cause.source);
+  }
+}
+
+/** Recover a stalled approach before clicking a container. Retry the same target once after bank recovery. */
+export async function reachContainer(bot: Bot, spot: Cell, ctx: SkillContext): Promise<void> {
+  await approachWithWaterRecovery(bot, ctx, async () => {
+    const block = wetApproachPosition(bot, ctx) ? blockAtCell(bot, spot) : null;
+    if (block && bot.canSeeBlock?.(block)) await reachCell(bot, spot, ctx);
+    else await gotoGoal(bot, new goals.GoalNear(spot.x, spot.y, spot.z, 2), ctx);
+  }, (cause, recovery) => new ContainerWaterApproachBlocked(cause, recovery));
 }
 
 export interface GenericWindow {

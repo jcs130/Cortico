@@ -160,59 +160,79 @@ export async function skillCraft(
   const targetBefore = targetId === null ? 0 : invCountById(bot, targetId);
   /** 当场没读到入包的是第几次:槽位回灌会迟到,这是现场事实,不是判据(见下) */
   const lateRounds: number[] = [];
-  for (let n = 0; n < times; n++) {
-    checkAbort(ctx);
-    const beforeOne = targetId === null ? null : invCountById(bot, targetId);
-    try {
-      await bot.craft(recipe as never, 1, recipe.requiresTable ? table ?? undefined : undefined);
-    } catch (err) {
-      const msg = zhErrorText((err as Error).message);
+  // 徒手合成没有工作窗口。Viewer 展示实际选中的配方，产物仍按背包净增确认。
+  const viewer = recipe.requiresTable ? undefined : ctx.viewerCraft;
+  const view = viewer?.beginViewerInteraction(bot, {
+    kind: 'craft', gridSize: 2, title: targetId === null ? '自定义配方' : `配方 · ${label}`,
+    shaped: !!recipe.inShape,
+    grid: [0, 1, 2, 3].map(index => {
+      const cell = recipe.inShape
+        ? recipe.inShape[Math.floor(index / 2)]?.[index % 2]
+        : recipe.ingredients?.[index];
+      return cell && cell.id >= 0 ? nameOf(cell.id) : null;
+    }),
+  });
+  let viewerResult: string | undefined;
+  try {
+    for (let n = 0; n < times; n++) {
+      checkAbort(ctx);
+      const beforeOne = targetId === null ? null : invCountById(bot, targetId);
+      try {
+        await bot.craft(recipe as never, 1, recipe.requiresTable ? table ?? undefined : undefined);
+      } catch (err) {
+        const msg = zhErrorText((err as Error).message);
+        throw new SkillBlocked(
+          n === 0 ? `合成 ${label}: ${msg}` : `合成 ${label} 做到第 ${n + 1} 次时: ${msg}。${doneSoFar()}`,
+          [], 'server',
+        );
+      }
+      if (targetId !== null && beforeOne !== null) {
+        const got = await awaitCraftGain(bot, targetId, beforeOne, ctx);
+        if (got === 0) lateRounds.push(n + 1);
+        ctx.diag?.write({
+          lane: 'craft', event: got === 0 ? 'no-gain' : 'gain', taskId: ctx.taskId,
+          msg: `合成 ${label} 第 ${n + 1}/${times} 次,入包 ${got} 个`,
+          data: { item: label, before: beforeOne, got, requiresTable: recipe.requiresTable },
+        });
+      } else {
+        await sleep(CRAFT_SETTLE_MS);
+      }
+    }
+
+    // 名字没净增时看同名换新(放大地图的产物还是地图);有名字净增就不另报
+    const named = invGains(before, bot);
+    const gains = named.length > 0 || targetId !== null ? named : invVariantGains(variantsBefore, bot);
+    const targetGain = targetId === null ? 0 : invCountById(bot, targetId) - targetBefore;
+    ctx.diag?.write({
+      lane: 'craft', event: 'verify', taskId: ctx.taskId,
+      msg: gains.length > 0 ? `净增 ${gains.join('、')}` : '一样都没多出来',
+      data: { label, times, gains, targetGain, lateRounds },
+    });
+    /**
+     * 单次 no-gain 只记现场，槽位回灌可能落入下一次等待窗口。
+     * 合成以目标物品总净增裁决，不因某一次尚未入包立即停止。
+     */
+    const late = lateRounds.length > 0
+      ? `(第 ${lateRounds.join('、')} 次当场没读到入包,服务端槽位回灌迟到)`
+      : '';
+    if (gains.length === 0 || (targetId !== null && targetGain <= 0)) {
       throw new SkillBlocked(
-        n === 0 ? `合成 ${label}: ${msg}` : `合成 ${label} 做到第 ${n + 1} 次时: ${msg}。${doneSoFar()}`,
-        [], 'server',
+        `摆了 ${times} 次${label},包里${targetId !== null && gains.length > 0
+          ? `${label}一个都没多` : '一样都没多出来'}${late}。${doneSoFar()}`,
+        gains.length > 0 ? [`这一步包里多出来的是:${gains.join('、')}`] : [], 'server',
       );
     }
-    if (targetId !== null && beforeOne !== null) {
-      const got = await awaitCraftGain(bot, targetId, beforeOne, ctx);
-      if (got === 0) lateRounds.push(n + 1);
-      ctx.diag?.write({
-        lane: 'craft', event: got === 0 ? 'no-gain' : 'gain', taskId: ctx.taskId,
-        msg: `合成 ${label} 第 ${n + 1}/${times} 次,入包 ${got} 个`,
-        data: { item: label, before: beforeOne, got, requiresTable: recipe.requiresTable },
-      });
-    } else {
-      await sleep(CRAFT_SETTLE_MS);
+    viewerResult = targetId === null ? `库存净增 ${gains.join('、')}` : `${label}×${targetGain}`;
+    // 合成出来的手持工具和武器立即拿上;运输用的方块不动。
+    const held = targetId !== null ? await equipIfHandheld(bot, nameOfId(bot, targetId)) : false;
+    return `${made.length > 0 ? `${made.join('、')};` : ''}合成出来:${gains.join('、')}` +
+      (targetId !== null && targetGain < call.count ? `(要 ${call.count} 个,只多出 ${targetGain} 个)${late}` : '') +
+      (held ? ',已经拿在手上' : '');
+  } finally {
+    if (view !== undefined) {
+      viewer?.finishViewerInteraction(bot, view, viewerResult === undefined ? 'unconfirmed' : 'confirmed', viewerResult);
     }
   }
-
-  // 名字没净增时看同名换新(放大地图的产物还是地图);有名字净增就不另报
-  const named = invGains(before, bot);
-  const gains = named.length > 0 || targetId !== null ? named : invVariantGains(variantsBefore, bot);
-  const targetGain = targetId === null ? 0 : invCountById(bot, targetId) - targetBefore;
-  ctx.diag?.write({
-    lane: 'craft', event: 'verify', taskId: ctx.taskId,
-    msg: gains.length > 0 ? `净增 ${gains.join('、')}` : '一样都没多出来',
-    data: { label, times, gains, targetGain, lateRounds },
-  });
-  /**
-   * 单次 no-gain 只记现场，槽位回灌可能落入下一次等待窗口。
-   * 合成以目标物品总净增裁决，不因某一次尚未入包立即停止。
-   */
-  const late = lateRounds.length > 0
-    ? `(第 ${lateRounds.join('、')} 次当场没读到入包,服务端槽位回灌迟到)`
-    : '';
-  if (gains.length === 0 || (targetId !== null && targetGain <= 0)) {
-    throw new SkillBlocked(
-      `摆了 ${times} 次${label},包里${targetId !== null && gains.length > 0
-        ? `${label}一个都没多` : '一样都没多出来'}${late}。${doneSoFar()}`,
-      gains.length > 0 ? [`这一步包里多出来的是:${gains.join('、')}`] : [], 'server',
-    );
-  }
-  // 合成出来的手持工具和武器立即拿上;运输用的方块不动。
-  const held = targetId !== null ? await equipIfHandheld(bot, nameOfId(bot, targetId)) : false;
-  return `${made.length > 0 ? `${made.join('、')};` : ''}合成出来:${gains.join('、')}` +
-    (targetId !== null && targetGain < call.count ? `(要 ${call.count} 个,只多出 ${targetGain} 个)${late}` : '') +
-    (held ? ',已经拿在手上' : '');
 }
 
 /** 原版锻造台的升级配方只有下界合金这一族:钻石件 + 下界合金锭 + 下界合金升级模板 */

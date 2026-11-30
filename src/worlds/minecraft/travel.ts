@@ -20,6 +20,84 @@ import { PLACE_REACH } from './cell-facts.ts';
 
 export const { goals } = pathfinderPkg;
 
+/** Run the connected swim implementation inside the current skill's body ownership. */
+export async function recoverWaterBank(bot: Bot, ctx: SkillContext, maxDurationMs?: number) {
+  if (!ctx.swimToBank) return undefined;
+  const scope = ctx.navigationScope?.();
+  const previousEscape = ctx.escape.active;
+  const previousWaterRoute = ctx.escape.waterRoute;
+  ctx.escape.active = true;
+  ctx.escape.waterRoute = true;
+  try {
+    const result = await ctx.swimToBank(bot, {
+      aborted: () => ctx.aborted() || ctx.navigationScope?.() !== scope, taskId: ctx.taskId, maxDurationMs,
+    });
+    checkAbort(ctx);
+    if (ctx.navigationScope?.() !== scope || result.outcome === 'aborted') {
+      throw new Aborted(ctx.abortedBy?.() ?? null);
+    }
+    if (result.outcome === 'blocked') {
+      ctx.diag?.write({ lane: 'path', event: 'swim-bank-blocked', taskId: ctx.taskId,
+        msg: '沿水路登岸受阻', data: { reason: result.reason, from: result.from,
+          position: result.position, failedSegments: result.failedSegments } });
+    }
+    return result;
+  } finally {
+    ctx.escape.waterRoute = previousWaterRoute;
+    ctx.escape.active = previousEscape;
+  }
+}
+
+export function wetApproachPosition(bot: Bot, ctx: SkillContext): Vec3 | null {
+  if (ctx.wetApproachPosition) return ctx.wetApproachPosition(bot);
+  const entity = bot.entity as Bot['entity'] & { isInWater?: boolean };
+  return entity?.position && entity.onGround !== true && !(bot as Bot & { vehicle?: unknown }).vehicle
+    && (entity.isInWater === true || bodyInWater(bot)) ? entity.position.clone() : null;
+}
+
+/** Continue one failed interaction approach from a verified bank, without opening or using the target. */
+export async function approachWithWaterRecovery(
+  bot: Bot,
+  ctx: SkillContext,
+  approach: () => Promise<void>,
+  blocked: (cause: SkillBlocked, recovery?: string | null) => SkillBlocked,
+): Promise<void> {
+  checkAbort(ctx);
+  const body = bot.entity;
+  const dimension = dimensionOf(bot);
+  const scope = ctx.navigationScope?.();
+  const checkCurrent = () => {
+    checkAbort(ctx);
+    if (bot.entity !== body || dimensionOf(bot) !== dimension || ctx.navigationScope?.() !== scope) {
+      throw new Aborted('接近交互点期间世界发生变化，原坐标已失效');
+    }
+  };
+  try {
+    await approach();
+  } catch (error) {
+    if (!(error instanceof SkillBlocked) || error.source !== 'local') throw error;
+    checkCurrent();
+    if (!wetApproachPosition(bot, ctx)) throw error;
+
+    let recovery: Awaited<ReturnType<typeof recoverWaterBank>>;
+    try {
+      recovery = await recoverWaterBank(bot, ctx);
+    } catch (recoveryError) {
+      if (recoveryError instanceof Aborted) throw recoveryError;
+      const detail = recoveryError instanceof Error ? zhErrorText(recoveryError.message) : String(recoveryError);
+      throw blocked(error, detail);
+    }
+    checkCurrent();
+    if (recovery?.outcome !== 'arrived') throw blocked(error, recovery?.reason);
+    const water = ctx.readWaterStatus?.(bot);
+    const dry = water ? water.dryFooting : bot.entity.onGround === true && !bodyInWater(bot)
+      && (bot.entity as Bot['entity'] & { isInWater?: boolean }).isInWater !== true;
+    if (!dry) throw blocked(error, '未确认干燥落脚');
+    await approach();
+  }
+  checkCurrent();
+}
+
 /**
  * 踩水:人泡在水里、脚下没托住(或头已经没进水里)时按住跳,除非寻路器正照着路点走。
  * 原版不按跳就往下沉。寻路器松开所有键的三种时候人都会沉:到站 fullStop、还在算路、
@@ -497,7 +575,10 @@ export const UNWEDGE_MOVED = 0.2;
  * 只重试这一种:绕远路、走满 deadline、支撑没确认都各有各的招,重发同一个目标只是白等。
  * 逃生路上尤其不许白等 —— 那 10 秒静止档是 flee 三十秒时限里的三分之一。
  */
-export async function gotoGoal(bot: Bot, goal: InstanceType<typeof goals.Goal>, ctx: SkillContext): Promise<void> {
+export async function gotoGoal(
+  bot: Bot, goal: InstanceType<typeof goals.Goal>, ctx: SkillContext,
+  recoverFooting?: () => Promise<boolean>,
+): Promise<void> {
   let unwedged: number | null = null;
   for (let attempt = 0; ; attempt++) {
     try {
@@ -506,8 +587,14 @@ export async function gotoGoal(bot: Bot, goal: InstanceType<typeof goals.Goal>, 
     } catch (err) {
       if (!(err instanceof Wedged)) throw err;
       if (attempt > 0) throw stallBlocked(bot, err.stall, unwedged);
-      unwedged = await unwedgeBody(bot, ctx);
-      if (unwedged < UNWEDGE_MOVED) throw stallBlocked(bot, err.stall, unwedged);
+      unwedged = ctx.safeUnwedge
+        ? await ctx.safeUnwedge(bot, { aborted: ctx.aborted, taskId: ctx.taskId })
+        : await unwedgeBody(bot, ctx);
+      checkAbort(ctx);
+      if (unwedged < UNWEDGE_MOVED) {
+        if (!recoverFooting || !(await recoverFooting())) throw stallBlocked(bot, err.stall, unwedged);
+        checkAbort(ctx);
+      }
     }
   }
 }
@@ -751,9 +838,9 @@ export function stallBlocked(bot: Bot, s: Stall, unwedged: number | null = null)
 
 /** 挖掘在不可达时立即失败，并以 deadline 限制服务端无响应。 */
 export async function digBlock(bot: Bot, target: NonNullable<ReturnType<Bot['blockAt']>>, ctx: SkillContext): Promise<void> {
-  // canDigBlock 与服务端使用相同的可挖掘性和 5.1 格距离约束。
+  // Mineflayer's reach precheck precedes the physical sight gate in the dig wrapper.
   if (!bot.canDigBlock(target)) {
-    throw new SkillBlocked(`够不到${zhName(target.name)}(离得太远或者隔着方块),没挖成`);
+    throw new SkillBlocked(`够不到${zhName(target.name)}(距离或可挖掘性不满足),没挖成`);
   }
   const budget = Math.max(15_000, bot.digTime(target) * 3);
   let finished = false;

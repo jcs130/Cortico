@@ -79,6 +79,21 @@ export const MINECRAFT: WorldDefinition<MinecraftConfigSection> = {
         },
       },
       {
+        type: 'minecraft.chat.intent',
+        description: {
+          zh: '需要结合游戏现场处理的对话或快速回复未发出时的原频道交接。',
+          en: 'Conversation requiring the current game scene, or a same-channel handoff after quick reply failure.',
+        },
+      },
+      {
+        type: 'minecraft.chat.reply',
+        description: {
+          zh: '异步回复的发送或语音受理回执。已受理的语音仍待播放结果。',
+          en: 'Receipt for dispatched text or a queued speech request. Queued speech still awaits playback outcome.',
+        },
+        trigger: 'piggyback',
+      },
+      {
         type: 'minecraft.event',
         description: {
           zh: '游戏里发生的事:受伤、战斗、死亡、睡觉、升级、效果结束、附近出现的生物,以及游戏引擎崩溃重启。',
@@ -91,6 +106,22 @@ export const MINECRAFT: WorldDefinition<MinecraftConfigSection> = {
           zh: '自上次汇报以来位置、生命值、背包等读数的变化。',
           en: 'Changes in position, health, inventory and other readings since the last report.',
         },
+      },
+      {
+        type: 'minecraft.idle',
+        description: {
+          zh: '已连接的直控身体持续空闲时的读数，供角色选择自己的下一件事。',
+          en: 'An idle opportunity from an authenticated direct-control body, for the character to choose their next activity.',
+        },
+        trigger: 'debounce',
+      },
+      {
+        type: 'minecraft.analysis',
+        description: {
+          zh: '只读后台任务的终态，带任务号和现场范围。用于蓝图预演、实景和战况分析。',
+          en: 'Terminal receipt for a read-only blueprint, visual, or battle analysis job with job ID and scene scope.',
+        },
+        trigger: 'debounce',
       },
       {
         type: 'minecraft.world.snapshot',

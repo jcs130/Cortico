@@ -276,7 +276,7 @@ describe('runEscape', () => {
     expect(formatEscapeReceipt('arrived', bed, null)).not.toContain('第');
   });
 
-  it('noteRepeat 接进 runEscape:三条路径的回执都带得上这句事实', async () => {
+  it('已经在目标附近时不增加到达次数', async () => {
     const bed = spawnAt({ x: 8, y: 64, z: 8 }, 'overworld', 'bed');
     const seen: Array<{ x: number; y: number; z: number }> = [];
     const out = await runEscape({
@@ -298,8 +298,29 @@ describe('runEscape', () => {
         return '这是 3 分钟内第 2 次回到同一张床。';
       },
     });
-    expect(seen).toEqual([{ x: 8, y: 64, z: 8 }]);
-    expect(out).toContain('这是 3 分钟内第 2 次回到同一张床。');
+    expect(seen).toEqual([]);
+    expect(out).toContain('已经在床重生点附近');
+    expect(out).not.toContain('第 2 次');
+  });
+
+  it('只在核验落点后登记到达次数', async () => {
+    const pos = { x: 100, y: 12, z: -30 };
+    const arrivals: number[] = [];
+    const travel = (move: boolean) => runEscape({
+      getBot: () => ({ entity: { position: pos }, game: { dimension: 'overworld' }, spawnPoint: { x: 8, y: 64, z: 8 } }),
+      playerName: 'corti', personalSpawn: null, clearQueue: () => null,
+      sendConsole: () => true, chat: () => {}, hold: () => {},
+      waitMove: async () => {
+        if (move) Object.assign(pos, { x: 8, y: 64, z: 8 });
+        return move;
+      },
+      timeoutMs: 20,
+      noteRepeat: (target) => { arrivals.push(target.x); return '这是第 2 次回到出生点。'; },
+    });
+    expect(await travel(false)).toContain('时限内没到目标');
+    expect(arrivals).toEqual([]);
+    expect(await travel(true)).toContain('这是第 2 次回到出生点。');
+    expect(arrivals).toEqual([8]);
   });
 
   /** 反射的寻路目标按传送前的位置下的,不在发传送指令前撤掉,落地后会把人拽回原处。 */

@@ -11,7 +11,7 @@ import {
   AIR_NAMES, EXCAVATE_CELL_CAP, LIQUIDS, SHAPE_ZH, blockAtCell, cellKeyOf, cellText, dimensionOf,
   feetOf, nearLavaAt, readRegion, resolveAt, shapeCells, type RegionReading,
 } from './cell-facts.ts';
-import { compositionText, noDropMaterials } from './receipt.ts';
+import { compositionText, noDropMaterials, zhErrorText } from './receipt.ts';
 import {
   Upkeep, hitboxBlocks, permittedStockFor, placeReferenceFace, scaffoldNames, stationNotes,
   sweepDrops,
@@ -20,19 +20,22 @@ import { worksNote } from './works.ts';
 import { zhName } from './names.ts';
 import { invCount, invSnapshot, lootNote } from './inventory.ts';
 import { rasterize, type Cell } from './geometry.ts';
-import { digBlock, gotoGoal, settleOnGround } from './travel.ts';
+import { digBlock, gotoGoal, recoverWaterBank, settleOnGround } from './travel.ts';
 import { LEDGER_GUARD_BLOCKS, ledgerBlockFact } from './placed-ledger.ts';
 import { CONTAINER_FIND, FURNACE_KINDS } from './chests.ts';
 import { chooseTool, equipToolFor, miningToolPlan, nearBreak } from './tools.ts';
 import { UNTIL_DIG_RADIUS, type UntilHit, untilBlockIds, untilHit, untilUnknownNote } from './until.ts';
+import { observedBlockAt } from './player-observation.ts';
+import { WATER_BLOCKS } from './terrain.ts';
 
 const { goals } = pathfinderPkg;
+const TUNNEL_WATER_RECOVERY_MS = 8_000;
 
 /** 按形状清空间:自上而下、近的先;液体不按方块挖。 */
 export async function skillExcavate(bot: Bot, call: Extract<SkillCall, { skill: 'excavate' }>, ctx: SkillContext): Promise<string> {
   const cells = shapeCells(bot, call.shape, call.anchors, call.fill, EXCAVATE_CELL_CAP);
   if (call.dryRun) {
-    const reading = readRegion(bot, cells);
+    const reading = readRegion(bot, cells, ctx.playerVisionOnly ? observedBlockAt : blockAtCell);
     const lines = [`试算${SHAPE_ZH[call.shape]}(共 ${cells.length} 格): ${compositionText(reading)}。`];
     const noDrop = noDropMaterials(bot, reading);
     if (noDrop.length > 0) lines.push(`现在的家伙挖 ${noDrop.join('、')} 不掉东西,挖碎就没了。`);
@@ -43,7 +46,9 @@ export async function skillExcavate(bot: Bot, call: Extract<SkillCall, { skill: 
       (ms) => ctx.clock?.(ms) ?? new Date(ms).toISOString().slice(11, 19),
     );
     if (hit) lines.push(`${hit}。`);
-    if (reading.unloaded > 0) lines.push(`${reading.unloaded} 格区块没加载。`);
+    if (reading.unloaded > 0) lines.push(ctx.playerVisionOnly
+      ? `${reading.unloaded} 格受遮挡、超出视距或区块未加载，内容未知。`
+      : `${reading.unloaded} 格区块没加载。`);
     return lines.join('') + '没动工';
   }
   const me = bot.entity.position;
@@ -418,7 +423,7 @@ export async function skillTunnel(bot: Bot, call: Extract<SkillCall, { skill: 't
   const through = (): string => `${facts().join(';')}。${arrive}了`;
   /**
    * 早停名单:每挖完一格看一眼周身。命中是**正常收束**不是受阻 —— 她要的就是
-   * 「往下挖到碰见铁矿为止」,碰见了这一单就做完了(终点判据随之作废,见 deriveExpect)。
+   * 「往下挖到碰见铁矿为止」,碰见了这一单就做完了。
    */
   const stop2 = call.until && call.until.length > 0 ? untilBlockIds(bot, call.until) : null;
   const stopNote = stop2 ? untilUnknownNote(stop2.unknown) : '';
@@ -426,10 +431,31 @@ export async function skillTunnel(bot: Bot, call: Extract<SkillCall, { skill: 't
     `${facts().join(';')}。在 (${h.x}, ${h.y}, ${h.z}) 碰到了${h.what},停在这` +
     `(没${arrive},until 说到这儿为止)${stopNote}`;
   const early = (): UntilHit | null =>
-    (stop2 ? untilHit(bot, stop2.ids, UNTIL_DIG_RADIUS, false) : null);
+    (stop2 ? untilHit(bot, stop2.ids, UNTIL_DIG_RADIUS, ctx.playerVisionOnly === true) : null);
   /** 未到终点即受阻，分别报告实际挖掘位置、垫脚量和停止原因。 */
-  const stop = (why: string): never => {
-    throw new SkillBlocked(`${kind}没${arrive}:${why}`, facts());
+  const stop = (why: string, scene = facts()): never => {
+    throw new SkillBlocked(`${kind}没${arrive}:${why}`, scene);
+  };
+  const stopAtLiquid = async (why: string, liquid: string): Promise<never> => {
+    if (!ctx.swimToBank || !WATER_BLOCKS.has(liquid) || ctx.readWaterStatus?.(bot).bodyWet !== true) {
+      return stop(why);
+    }
+    const scene = facts();
+    try {
+      const recovery = await recoverWaterBank(bot, ctx, TUNNEL_WATER_RECOVERY_MS);
+      const water = ctx.readWaterStatus?.(bot);
+      if (recovery?.outcome === 'arrived' && water?.dryFooting && water.bodyWet === false) {
+        scene.push(`已经登岸并在 ${cellText(feetOf(bot))} 干燥落脚，原挖掘仍受阻`);
+      } else {
+        scene.push(`停止挖掘，未确认登岸${recovery?.reason ? `（${recovery.reason}）` : ''}`);
+      }
+    } catch (error) {
+      if (error instanceof Aborted) throw error;
+      checkAbort(ctx);
+      const reason = error instanceof Error ? zhErrorText(error.message) : String(error);
+      scene.push(`停止挖掘，登岸失败（${reason}）`);
+    }
+    return stop(why, scene);
   };
   /**
    * 前方无支撑时，先尝试在有正交实心参照的缺口垫脚。
@@ -462,7 +488,7 @@ export async function skillTunnel(bot: Bot, call: Extract<SkillCall, { skill: 't
       for (const cc of carve) {
         const b = blockAtCell(bot, cc);
         if (!b) return stop(`(${cc.x}, ${cc.y}, ${cc.z}) 的区块还没加载出来。`);
-        if (LIQUIDS.has(b.name)) return stop(`挖到 (${cc.x}, ${cc.y}, ${cc.z}) 碰上${zhName(b.name)},停在这。`);
+        if (LIQUIDS.has(b.name)) return stopAtLiquid(`挖到 (${cc.x}, ${cc.y}, ${cc.z}) 碰上${zhName(b.name)},停在这。`, b.name);
         const boundary = tunnelStopWord(b.name, cc);
         if (boundary) return stop(boundary);
         const guard = ledgerBlockFact(bot, ctx, cc);
@@ -471,7 +497,7 @@ export async function skillTunnel(bot: Bot, call: Extract<SkillCall, { skill: 't
       const under = { x: next.x, y: next.y - 1, z: next.z };
       const below = blockAtCell(bot, under);
       if (!below) return stop(`落脚 (${under.x}, ${under.y}, ${under.z}) 的区块还没加载出来。`);
-      if (LIQUIDS.has(below.name)) return stop(`下一级台阶底下就是${zhName(below.name)},停在这。`);
+      if (LIQUIDS.has(below.name)) return stopAtLiquid(`下一级台阶底下就是${zhName(below.name)},停在这。`, below.name);
       if (below.boundingBox !== 'block' && !(await keep.footing(under))) {
         // 螺旋垫的是井筒里侧邻格,要一个贴得住的参照面;塔垫的是自己脚下那一格
         // (跳起来放,参照是脚底那一块),悬空里上行只有塔走得通
@@ -518,7 +544,7 @@ export async function skillTunnel(bot: Bot, call: Extract<SkillCall, { skill: 't
       for (const cc of carve) {
         const b = blockAtCell(bot, cc);
         if (!b) return stop(`(${cc.x}, ${cc.y}, ${cc.z}) 的区块还没加载出来。`);
-        if (LIQUIDS.has(b.name)) return stop(`挖到 (${cc.x}, ${cc.y}, ${cc.z}) 碰上${zhName(b.name)},停在这。`);
+        if (LIQUIDS.has(b.name)) return stopAtLiquid(`挖到 (${cc.x}, ${cc.y}, ${cc.z}) 碰上${zhName(b.name)},停在这。`, b.name);
         const boundary = tunnelStopWord(b.name, cc);
         if (boundary) return stop(boundary);
         const guard = ledgerBlockFact(bot, ctx, cc);
@@ -528,7 +554,7 @@ export async function skillTunnel(bot: Bot, call: Extract<SkillCall, { skill: 't
         const under = { x: next.x, y: next.y - 1, z: next.z };
         const below = blockAtCell(bot, under);
         if (!below) return stop(`再往下 (${under.x}, ${under.y}, ${under.z}) 的区块还没加载出来。`);
-        if (LIQUIDS.has(below.name)) return stop(`再往下就是${zhName(below.name)},停在这。`);
+        if (LIQUIDS.has(below.name)) return stopAtLiquid(`再往下就是${zhName(below.name)},停在这。`, below.name);
         if (below.boundingBox !== 'block' && !(await keep.footing(under))) {
           return stop(`挖开 (${next.x}, ${next.y}, ${next.z}) 下面就是空的,垫也没垫上(${keep.why('footing')}),再挖就是往下掉。`);
         }
@@ -573,7 +599,7 @@ export async function skillTunnel(bot: Bot, call: Extract<SkillCall, { skill: 't
     let next = plan[i];
     const support = blockAtCell(bot, { x: next.x, y: next.y - 1, z: next.z });
     if (!support) return stop('前面的区块还没加载出来。');
-    if (LIQUIDS.has(support.name)) return stop(`再往前脚下就是${zhName(support.name)},停在这。`);
+    if (LIQUIDS.has(support.name)) return stopAtLiquid(`再往前脚下就是${zhName(support.name)},停在这。`, support.name);
     let replanned = false;
     if (support.boundingBox !== 'block') {
       const fixed = await footing(next, cur);
@@ -585,7 +611,7 @@ export async function skillTunnel(bot: Bot, call: Extract<SkillCall, { skill: 't
     if (next.y > cur.y) carve.push({ x: cur.x, y: cur.y + 2, z: cur.z }); // 上台阶要跳,头顶留一格
     for (const cc of carve) {
       const b = blockAtCell(bot, cc);
-      if (b && LIQUIDS.has(b.name)) return stop(`挖到 (${cc.x}, ${cc.y}, ${cc.z}) 碰上${zhName(b.name)},停在这。`);
+      if (b && LIQUIDS.has(b.name)) return stopAtLiquid(`挖到 (${cc.x}, ${cc.y}, ${cc.z}) 碰上${zhName(b.name)},停在这。`, b.name);
       const boundary = b ? tunnelStopWord(b.name, cc) : null;
       if (boundary) return stop(boundary);
       const guard = ledgerBlockFact(bot, ctx, cc);

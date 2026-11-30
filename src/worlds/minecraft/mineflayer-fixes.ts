@@ -22,6 +22,7 @@ import { PLACE_MISS_TTL_MS } from './pathfinder-perf.ts';
 import { ShowPacer, type ShowTempo } from './show.ts';
 import { dropOwnedGoal } from './executor.ts';
 import { PLACE_REACH } from './cell-facts.ts';
+import { canReachDig } from './dig-sight.ts';
 
 /** 单次点击等待服务端确认的上限。 */
 const CLICK_ACK_MS = 400;
@@ -106,6 +107,7 @@ interface PatchedBot extends Bot {
    * 所有权已经改成按 flight 记,不再有"当前那一次"这种全局单槽。
    */
   pathPlacementActive?: number;
+  cortiCanReachDig?: (target: DigBlock | null) => boolean;
 }
 
 /**
@@ -973,6 +975,7 @@ function installConfirmedDig(bot: PatchedBot, log: Logger, diag?: MinecraftLog):
   }
   const origDig = bot.dig.bind(bot) as (b: DigBlock, f?: boolean | 'ignore', d?: unknown) => Promise<void>;
   const origUpdate = bot._updateBlockState.bind(bot);
+  bot.cortiCanReachDig = block => block != null && canReachDig(bot, block);
 
   /** 手上这一次挖掘;不在挖时为 null。mineflayer 本身也只允许同时挖一格。 */
   let digging: { key: string; before: { type: number; name: string } | null; confirmed: boolean } | null = null;
@@ -995,6 +998,7 @@ function installConfirmedDig(bot: PatchedBot, log: Logger, diag?: MinecraftLog):
   });
 
   bot.dig = (async (block: DigBlock, forceLook?: boolean | 'ignore', digFace?: unknown): Promise<void> => {
+    if (!block) throw new Error('挖掘目标未加载，未发送挖掘');
     const pos = block.position;
     // 非水中悬空时，开挖前最多等 DIG_GROUND_WAIT_MS 毫秒落地，再按当刻姿态计算挖掘时长。
     // 超时仍照常开挖；水下不等待落地，保留水下速度惩罚。
@@ -1015,7 +1019,19 @@ function installConfirmedDig(bot: PatchedBot, log: Logger, diag?: MinecraftLog):
       }
     }
     const before = bot.blockAt(pos);
-    const digMs = bot.digTime(block);
+    if (!before || before.stateId !== block.stateId || before.type !== block.type) {
+      throw new Error('挖掘目标未加载或已变化，未发送挖掘');
+    }
+    if (!canReachDig(bot, before)) {
+      const planning = bot.pathfinder?.isMining?.() === true;
+      if (planning) bot.emit('diggingAborted', before);
+      diag?.write({
+        lane: 'skill', event: 'dig-occluded', msg: '目标面被遮挡或不可达，未发送挖掘',
+        data: { at: { x: pos.x, y: pos.y, z: pos.z }, pathfinder: planning },
+      });
+      throw new Error('目标面被遮挡或不可达，未发送挖掘；先挖开眼前的方块或换位置');
+    }
+    const digMs = bot.digTime(before);
     const budget = Number.isFinite(digMs)
       ? Math.max(DIG_CONFIRM_MIN_MS, digMs * DIG_CONFIRM_FACTOR)
       : DIG_CONFIRM_MIN_MS;
@@ -1025,7 +1041,7 @@ function installConfirmedDig(bot: PatchedBot, log: Logger, diag?: MinecraftLog):
     const startedAt = Date.now();
     digging = mine;
     try {
-      await origDig(block, forceLook, digFace);
+      await origDig(before, forceLook, digFace);
       // mineflayer 认为挖完了的时刻;它与服务端认账的时刻差多少,正是这条链要盯的数
       const localDone = Date.now();
       const deadline = localDone + budget;

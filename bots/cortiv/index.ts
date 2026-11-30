@@ -11,6 +11,7 @@ import { CORTIV_TOOL_DECLS, CortiV } from './persona/persona.ts';
 import { CORMINI_TOOL_SUMMARIES, type ContextStagePolicy } from '../cormini/persona/persona.ts';
 import { contextStageConfigGroup } from '../cormini/persona/config.ts';
 import { readTextFile } from 'cortico/core/util.ts';
+import { performanceFeed } from './performance-feed.ts';
 
 const HERE = resolve(import.meta.dirname);
 
@@ -79,6 +80,7 @@ export interface CortiVConfig extends CoreConfig {
 
 function build(loaded: LoadedConfig<CortiVConfig>, worlds: World[]): BotParts<CortiVConfig> {
   const cfg = loaded.config;
+  const gamePerformance = performanceFeed(worlds, () => cfg.worlds.minecraft?.performanceActivity?.enabled === true);
 
   // CortiV(可缇Corti):直播 memory 系统(观众档案首见唤起/软边界速记/交接后并行梦)
   // 是类自身的行为,不走构造开关。
@@ -104,8 +106,10 @@ function build(loaded: LoadedConfig<CortiVConfig>, worlds: World[]): BotParts<Co
     persona,
     onStart: () => {
       persona.startRhythm();
+      gamePerformance.start();
     },
     onStop: () => {
+      gamePerformance.stop();
       persona.stopRhythm();
     },
     webUi: {

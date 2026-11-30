@@ -108,6 +108,40 @@ export async function skillSurfaceLand(bot: Bot, ctx: SkillContext): Promise<str
     + `;${surfaceStateText(bot)}`;
 }
 
+/** Fill only a waterline footing cell identified by the connected world's physical probe. */
+export async function recoverWaterlineFooting(bot: Bot, ctx: SkillContext): Promise<{
+  confirmed: boolean; note: string;
+} | null> {
+  checkAbort(ctx);
+  const cell = ctx.readWaterlineSupport?.(bot);
+  if (!cell) return null;
+
+  const scope = ctx.navigationScope?.();
+  const body = bot.entity;
+  const dimension = dimensionOf(bot);
+  const stillHere = () => ctx.navigationScope?.() === scope && bot.entity === body && dimensionOf(bot) === dimension;
+  const keep = new Upkeep(bot, { ...ctx, aborted: () => ctx.aborted() || !stillHere() });
+  const placed = await keep.footing(cell);
+  checkAbort(ctx);
+  if (!stillHere()) throw new Aborted('垫脚时连接或世界发生变化');
+  const support = blockAtCell(bot, cell);
+  const standing = ctx.readWaterStatus?.(bot).dryFooting ?? hasDryFooting(bot);
+  const feet = feetOf(bot);
+  const confirmed = placed && support?.boundingBox === 'block' && support.isWaterlogged !== true
+    && standing && feet.x === cell.x && feet.y === cell.y + 1 && feet.z === cell.z;
+  const where = cellText(cell);
+  const note = confirmed
+    ? `已补好水边缺失的脚下支撑 ${where}，可以站稳了`
+    : placed
+      ? `补过水边脚下 ${where}，仍未确认在支撑上站稳`
+      : `水边脚下 ${where} 没有补上（${keep.why('footing')}）`;
+  ctx.diag?.write({
+    lane: 'path', event: 'waterline-footing', taskId: ctx.taskId, msg: note,
+    data: { cell, placed, standing, confirmed },
+  });
+  return { confirmed, note };
+}
+
 /** 水中 surface 的完成条件：身体已离水，脚下有可站立支撑，并且短时复读不回水。 */
 export function hasDryFooting(bot: Bot): boolean {
   const entity = bot.entity as Bot['entity'] & { isInWater?: boolean; isInLava?: boolean };
@@ -119,10 +153,10 @@ export function hasDryFooting(bot: Bot): boolean {
 }
 
 /** surface 的可观测后置条件；水中分支的成功不蕴含看得到天空。 */
-export function surfaceStateText(bot: Bot): string {
+export function surfaceStateText(bot: Bot, verifiedFooting?: boolean): string {
   const feet = feetOf(bot);
   const outOfLiquid = !headInWater(bot) && !bodyInWater(bot);
-  const standing = hasDryFooting(bot);
+  const standing = verifiedFooting ?? hasDryFooting(bot);
   const skyVisible = !skyBlocked(bot, feet.x, feet.y + 2, feet.z);
   const finalY = Number(bot.entity.position.y.toFixed(2));
   return `out_of_liquid=${outOfLiquid},standing=${standing},sky_visible=${skyVisible},final_y=${finalY}`;

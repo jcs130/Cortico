@@ -200,6 +200,10 @@ WebUI 隔着代理看到的表面必须与直连时一模一样。
 - **连接方式**：`worlds.minecraft.serverMode` 取 `local`、`external` 或 `auto`（默认，填写了 `local.serverDir` 按 `local`，否则按 `external`；受管进程运行中按它锁定的目录推定）。面板顶部的「连接方式」写入这个键。连接方式一变，bot 断开当前连接、旧连接上的任务结束、托管着的服务器停止，`wanted` 置假，等操作员重新启动或连接。
 - **游戏服务器（本地托管）**：`worlds.minecraft.local.serverDir` 指定含 `server.jar` 的目录，`local.javaPath` 指定 Java。启动与停止同时决定 bot 是否连接这台服务器：启动后起服并连接，停止后断开 bot、取消重连并关服。`local.startWithWorld=true` 时 World 启动即起服；默认关。停止时通过 stdin 发送 `stop` 保存存档，15 秒后仍未退出则强制终止。本地托管时 bot 同样连接 `host:port`；`host` 不是本机地址时，「启动」在本机启动服务器，bot 却连接那个远程地址，需要把 `host` 修改为 `127.0.0.1`。
 - **外部服务器**：`start`/`stop`/`reconnect` 只开关 bot 的连接，不启停对方的服务器，也不读本地服务器目录。断开后不再自动重连，直到再次连接。最近一次点的连接或断开记在 `data/minecraft-link.json`，World 启动时照它连接或保持断开；没有记录时启动即连接。`reconnect` 结束当前连接上的任务后按配置里的目标重新连接。
+- **私服登录**：`worlds.minecraft.serverLoginFile` 可填写私有账号绑定文件的绝对路径。使用此功能时，部署进程的 `CORTICO_MINECRAFT_SDK_ROOT` 指向已安装的 `agent-mc-world` 包目录。引擎按服务器地址与游戏账号匹配绑定，收到登录确认并出生后开放游戏工具。修改路径后重新挂载 World。
+- **本机观战网页**：部署环境中设置 `CORTICO_MINECRAFT_VIEWER_LOOPBACK=1` 时，内置 viewer 仅监听 `127.0.0.1`。
+- **增强观战与游戏语音**：`worlds.minecraft.connectedServicesProfileFile` 指向已安装 SDK 的游戏档案。服务器、账号与版本须与当前连接一致。增强 viewer 和 SVC 都附着在认证完成的连接上，随连接释放。
+- **执行模式**：`worlds.minecraft.controlMode` 默认 `direct`，主人格直接交给原版队列。选择 `worker` 时，`worlds.minecraft.worker` 配置决策模型；目标执行者使用同一个原版队列并等待原生终态。语音、观战和连接档案由两种模式共用。更改模式在重载后生效。
 - **连接目标**：host、port、username、version 在连接开启时锁定，自动重连沿用同一目标；配置改动在下一次连接（断开后连接、`reconnect`，或本地托管停止后重新启动）时采用，之前 `server.state` 的 `pending` 给出待采用的目标。观察者与玩家客户端连同一个目标。
 - **状态**：`server.state` 里 `reachable` 只表示端口能建立 TCP 连接；bot 是否进入世界看 `link.phase`（`stopped`/`connecting`/`online`/`retrying`），`online` 只在 spawn 之后出现。`link.failure` 转述最近一次失败：服务器的断开理由原文（JSON 文本或 NBT 组件取出的文字、翻译键），能从翻译键或原版英文措辞认出时标出白名单、认证、版本、封禁、同名在线类别；或网络错误原文。
 - **观察者客户端**：窗口出现表示客户端进程已就绪，进服和附身另按玩家列表确认。`client.enabled=false` 时仍可手动启停；World 启动及一键挂载不自动启动它。
@@ -383,8 +387,7 @@ agent 可以在同一轮发出多次调用以提交已确定的后续任务。
 
 **视线闸是感知纪律，不是能力上限。** 封在结构里的东西（堡垒房间里的刷怪笼、埋着的
 箱子、石头里的矿脉）从外面永远看不见，`find` 对它们结构性地无解。这一格由 `probe`
-的 `where` 名单补（见下面 probe 那一条）：`probe` 本来就是"读你圈的这片"而不是"看见"。
-两条路的分工写在措辞里——`find` 说"看见"，`where` 档说"读区块，不受遮挡与视线限制"。
+的 `where` 名单可以限定要看的对象。共享服启用 `playerVisionOnly` 时，按玩家视线观测，遮挡和未加载的格均为未知。
 
 **命中回执区分目标方块与可站立落点。** `blockAt` 是目标占用格；可找到相邻落脚格时另行报告，目标上方有支撑的格也可作为落点。无可用落点时不编造。
 
@@ -489,7 +492,7 @@ collect **只挖看得见的**：`collectVisible` 经 `canSeeBlockAt` 检查视�
 - **tunnel**：从脚下挖 1 宽 2 高通道，斜向形成楼梯，非竖直形态保证可走回。坡度超过 45° 时拒绝并指向 excavate/build；液体、区块未加载或无法补齐支撑时停止。空处由垫桥补路；到达终点才完成，否则受阻并报告已挖格、已走步数和停止原因。
 - **tunnel 横向位移为零**：向下逐格挖竖井，待挖格下方无支撑时停止；向上逐格垫塔。竖井是单程的，返回可搭塔；两者到达终点才完成，回执分别报告到底或到顶。
 - **probe**：只读指定形状内的材质构成、矿石最近坐标、液体与空气连通性；`pocketScan` 报封闭空气容积。27 格以内逐格报告坐标和方块，作物附 age。必须给出形状和锚点，不提供以自身为圆心的 target/radius 搜索。
-  `where` 可在明确圈定区域中列出指定方块的位置，最多 8192 格；它直接读取已加载区块，不受遮挡与视线限制，回执明确标注此口径。
+  `where` 可在明确圈定的区域内匹配对象，最多 8192 格。共享服启用 `playerVisionOnly` 时只列可见对象，`mc_check`、挖掘试算和通道早停也遵循视线限制。
 - **dryRun**：build/excavate/tunnel 共用规划路径，运行至栅格化和读取世界为止，报告格数、材料缺口和无掉落工具条件。goto 仅探路不移动，报告三种走法的步数、垫块数和挖块数。
 
 collect 认名字分三层：整名、类别名（`log` → 各树种原木）、**掉落物反查**。第三

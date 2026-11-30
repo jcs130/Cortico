@@ -65,6 +65,14 @@ export const BILIBILI: WorldDefinition<BilibiliConfigSection> = {
         trigger: 'debounce',
       },
       {
+        type: 'bilibili.fastreply',
+        description: {
+          zh: '异步弹幕回复的提交回执，引用原发言；提交尚未证明观众已听到。',
+          en: 'An async audience reply submission receipt with source references; submission does not confirm playback.',
+        },
+        trigger: 'piggyback',
+      },
+      {
         type: 'bilibili.superchat',
         description: { zh: '醒目留言(付费留言),带金额。', en: 'A Super Chat (paid message) with its amount.' },
         trigger: 'flush',

@@ -259,7 +259,7 @@ interface EscapeDeps {
   hold: (ms: number) => void;
   waitMove: (ms: number) => Promise<boolean>;
   timeoutMs?: number;
-  /** 在传送核验前记录本次选择的逃生目标并生成重复说明；无说明时可返回空串或 null。 */
+  /** 只记录核验过的落点。 */
   noteRepeat?: (target: SpawnTarget) => string | null;
 }
 
@@ -286,7 +286,6 @@ export async function runEscape(deps: EscapeDeps): Promise<string> {
 
   const timeoutMs = deps.timeoutMs ?? ESCAPE_TP_MS;
   deps.hold(timeoutMs + 500);
-  const repeat = deps.noteRepeat?.(target) ?? null;
   const queueCleared = deps.clearQueue();
   // 反射的寻路目标按传送前的位置下的,落地后还挂着就会把人拽回原处
   const reflexDropped = deps.dropReflexGoal?.(timeoutMs + 500) ?? null;
@@ -296,7 +295,7 @@ export async function runEscape(deps: EscapeDeps): Promise<string> {
   const inLanding = (p: Vec3like): boolean => Math.floor(p.x) === Math.floor(target.x)
     && Math.floor(p.y) === Math.floor(target.y) && Math.floor(p.z) === Math.floor(target.z);
   if (alreadyNear(from, dim, target) && (!chosen?.landing || inLanding(from))) {
-    return formatEscapeReceipt('already', target, cleared, undefined, undefined, repeat, list);
+    return formatEscapeReceipt('already', target, cleared, undefined, undefined, null, list);
   }
 
   const line = tpLine(deps.playerName, target);
@@ -316,9 +315,10 @@ export async function runEscape(deps: EscapeDeps): Promise<string> {
     here = readHere();
   }
   if (arrived(here)) {
+    const repeat = deps.noteRepeat?.(target) ?? null;
     return formatEscapeReceipt('arrived', target, cleared, undefined, from, repeat, list);
   }
-  return formatEscapeReceipt('rejected', target, cleared, here, from, repeat, list);
+  return formatEscapeReceipt('rejected', target, cleared, here, from, null, list);
 }
 
 function asNumber(v: unknown): number | null {

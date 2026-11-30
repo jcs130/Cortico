@@ -79,6 +79,14 @@ describe('mc_check · 单格断言 {at, is}', () => {
   });
 });
 
+it('keeps an unseen ore count unknown, including a zero or positive claim', () => {
+  const world = { ...fakeWorld({ unloaded: ['1,64,0'] }), playerVisionOnly: true };
+  const box = [[0, 64, 0], [1, 64, 0]];
+  expect(evalOne({ box, count: { iron_ore: 0 } }, world).verdict).toBe('unknown');
+  expect(evalOne({ box, count: { iron_ore: '>=1' } }, world).verdict).toBe('unknown');
+  expect(evalOne({ box, count: { iron_ore: '>=2' } }, world).verdict).toBe('bad');
+});
+
 describe('mc_check · 区域计数 {box, count}', () => {
   const world = fakeWorld({
     cells: {

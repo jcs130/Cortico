@@ -139,13 +139,13 @@ export interface RegionReading {
   unloaded: number;
 }
 
-export function readRegion(bot: Bot, cells: Cell[]): RegionReading {
+export function readRegion(bot: Bot, cells: Cell[], readBlock = blockAtCell): RegionReading {
   const me = bot.entity.position;
   const counts: RegionReading['counts'] = new Map();
   const air: Cell[] = [];
   let unloaded = 0;
   for (const c of cells) {
-    const b = blockAtCell(bot, c);
+    const b = readBlock(bot, c);
     if (!b) { unloaded++; continue; }
     if (AIR_NAMES.has(b.name)) { air.push(c); continue; }
     const d = Math.hypot(c.x - me.x, c.y - me.y, c.z - me.z);

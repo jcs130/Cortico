@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
   World,
+  RunPhase,
   WorldHost,
   WorldWebUiDecl,
   StoragePart,
@@ -15,7 +16,7 @@ import type {
   ToolOutcome,
 } from '../../core/types.ts';
 import { COGNITION_ABSENT, minecraftPanelDecls, minecraftStorageDecls, MINECRAFT_TOOL_DECLS, type MinecraftWorldOptions } from './world.ts';
-import { minecraftClientConfigGroup, minecraftConfigGroup, minecraftPlayerConfigGroup, minecraftRhythmConfigGroup, serverModeOf } from './config.ts';
+import { minecraftClientConfigGroup, minecraftConfigGroup, minecraftPlayerConfigGroup, minecraftRhythmConfigGroup, PLAYER_VISION_NOTICE, serverModeOf } from './config.ts';
 import { pick, type Language } from '../../core/language.ts';
 import { text } from './strings.ts';
 import type {
@@ -26,11 +27,16 @@ import type {
   HostRequest,
   IpcToolOutcome,
   StorageStat,
+  VoiceBlobReply,
 } from './engine-ipc.ts';
+import { cancellableTool, MAX_VOICE_BLOB_BYTES } from './engine-ipc.ts';
+import { connectedServicesToolDecls } from './connected-services.ts';
+import { MINECRAFT_WORKER_TOOL } from './connected-worker.ts';
 import { roundTokenOf } from './round.ts';
 import { loadExplored, renderExploredLedger } from './explored.ts';
 import { loadPolicy, renderPolicyEnv } from './policy.ts';
 import { worldEnvLine, worldIdentityOf } from './server-config.ts';
+import type { PerformanceActivity } from './performance-activity.ts';
 
 const ENV_PROMPT_FILE = fileURLToPath(new URL('./ENV_PROMPT.md', import.meta.url));
 const CAMERA_NOTE_FILE = fileURLToPath(new URL('./ENV_PROMPT_CAMERA.md', import.meta.url));
@@ -85,8 +91,28 @@ export class MinecraftWorldProxy implements World {
   private configTimer: ReturnType<typeof setInterval> | null = null;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly retiring = new WeakMap<ChildProcess, Promise<void>>();
+  private readonly serviceTools: readonly Omit<ToolDef, 'handler'>[];
 
-  constructor(private readonly opts: MinecraftWorldOptions) {}
+  constructor(private readonly opts: MinecraftWorldOptions) {
+    this.serviceTools = connectedServicesToolDecls(opts.cfg);
+  }
+
+  onRunPhase({ state, round, enteredAt }: RunPhase): void {
+    if (this.opts.cfg.connectedServicesProfileFile) {
+      this.cast({ kind: 'viewer-phase', phase: { state, round, enteredAt } });
+    }
+  }
+
+  async readPerformanceActivity(): Promise<PerformanceActivity | null> {
+    if (!this.opts.cfg.performanceActivity?.enabled || !this.ready || this.stopping) return null;
+    try {
+      this.pushConfigIfChanged();
+      return await this.rpc({ kind: 'performance-activity' }, 800) as PerformanceActivity | null;
+    } catch {
+      // A missing sample is not authorization to start a performance.
+      return null;
+    }
+  }
 
   /**
    * 前缀从子进程持有的落盘文件读取探索摘要与常驻规则。世界身份取子进程按当前连接目标算的
@@ -96,7 +122,8 @@ export class MinecraftWorldProxy implements World {
     const { cfg } = this.opts;
     const local = serverModeOf(cfg.serverMode, cfg.local.serverDir) === 'local';
     return {
-      'minecraft.world': this.worldLineCache ?? worldEnvLine(worldIdentityOf(local ? cfg.local.serverDir : '', `${cfg.host}:${cfg.port}`)),
+      'minecraft.world': (this.worldLineCache ?? worldEnvLine(worldIdentityOf(local ? cfg.local.serverDir : '', `${cfg.host}:${cfg.port}`)))
+        + (cfg.playerVisionOnly ? PLAYER_VISION_NOTICE : ''),
       'minecraft.explored': renderExploredLedger(loadExplored(this.storageFileOf('minecraft-explored'))),
       'minecraft.policy': renderPolicyEnv(loadPolicy(this.storageFileOf('minecraft-policy'))),
       'minecraft.camera': this.opts.cfg.client.enabled
@@ -106,7 +133,10 @@ export class MinecraftWorldProxy implements World {
   }
 
   tools(): ToolDef[] {
-    return MINECRAFT_TOOL_DECLS.map((decl) => ({
+    const native = this.opts.cfg.controlMode === 'worker'
+      ? [...MINECRAFT_TOOL_DECLS, MINECRAFT_WORKER_TOOL]
+      : MINECRAFT_TOOL_DECLS;
+    return [...native, ...this.serviceTools].map((decl) => ({
       ...decl,
       handler: async (args, ctx) => {
         try {
@@ -115,8 +145,12 @@ export class MinecraftWorldProxy implements World {
               kind: 'tool', name: decl.name, args, role: ctx.role,
               callId: ctx.callId ?? null,
               round: roundTokenOf(ctx),
+              ...(decl.name === 'mc_review_view'
+                ? { acceptsPng: this.host?.modelFacts.accepts('image/png') === true }
+                : {}),
             },
             RPC_TIMEOUT_MS,
+            cancellableTool(decl.name) ? ctx.signal : undefined,
           )) as string | IpcToolOutcome);
         } catch (err) {
           return `[${decl.name} 失败] 引擎进程不可用:${err instanceof Error ? err.message : String(err)}`;
@@ -367,6 +401,13 @@ export class MinecraftWorldProxy implements World {
         value = await host.pushEvent(req.evt, req.opts);
       } else if (req.kind === 'drain') {
         value = await host.drainPendingEvents((e) => e.source === this.id);
+      } else if (req.kind === 'voice-blob') {
+        const handle = req.handle;
+        const blob = this.serviceTools.some(tool => tool.name === 'mc_svc') && typeof handle === 'string'
+          && handle.length > 0 && handle.length <= 300 ? host.blob(handle) : null;
+        value = blob && /^audio\/(wav|x-wav|wave)$/.test(blob.mime) && blob.bytes.length <= MAX_VOICE_BLOB_BYTES
+          ? { b64: Buffer.from(blob.bytes).toString('base64'), mime: blob.mime } satisfies VoiceBlobReply
+          : null;
       } else if (req.kind === 'cognition') {
         /** 能力按当前 getter 读取，跨进程只发送白名单字段。 */
         const port = host.cognition;
@@ -396,6 +437,7 @@ export class MinecraftWorldProxy implements World {
         host.pushDeferred(
           {
             type,
+            ...(note.origin !== undefined ? { origin: note.origin } : {}),
             ...(note.senderKey !== undefined ? { senderKey: note.senderKey } : {}),
             ...(note.meta !== undefined ? { meta: note.meta } : {}),
             ...(note.tags !== undefined ? { tags: note.tags } : {}),
@@ -422,17 +464,37 @@ export class MinecraftWorldProxy implements World {
     }
   }
 
-  private rpc(req: EngineRequest, timeoutMs: number): Promise<unknown> {
+  private rpc(req: EngineRequest, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
     const child = this.child;
     if (!child || !child.connected) return Promise.reject(new Error('Minecraft 引擎子进程未运行'));
+    if (signal?.aborted) return Promise.reject(signal.reason);
     const id = this.nextReqId++;
     return new Promise((resolve, reject) => {
+      const cancelTool = () => {
+        if (req.kind === 'tool' && cancellableTool(req.name) && this.child === child && child.connected) {
+          child.send({ t: 'cast', cast: { kind: 'cancel-tool', id } });
+        }
+      };
+      const abort = () => {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        cancelTool();
+        reject(signal?.reason);
+      };
+      const detach = () => signal?.removeEventListener('abort', abort);
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        detach();
+        cancelTool();
         reject(new Error(`子进程 ${timeoutMs / 1000}s 未回执(${req.kind})`));
       }, timeoutMs);
       timer.unref?.();
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, {
+        resolve: (value) => { detach(); resolve(value); },
+        reject: (error) => { detach(); reject(error); },
+        timer,
+      });
+      signal?.addEventListener('abort', abort, { once: true });
       child.send({ t: 'req', id, req });
     });
   }

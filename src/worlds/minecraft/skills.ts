@@ -1204,8 +1204,8 @@ const SKILLS: readonly SkillSpec[] = [
                                                  逐格报「(x,y,z):方块」,作物带 age。圈哪片由你定
 {"skill":"probe","shape":"box","anchors":[[-40,40,-120],[-8,60,-88]],"where":["spawner","#chests"]}
                                                  加 "where" = 只报这几样在这片里的坐标(按远近,每样最多 ${PROBE_WHERE_SHOWN} 处)。
-                                                 这一档直接读区块,不看视线也不管挡没挡着 —— 封在结构里的刷怪笼、
-                                                 埋着的箱子、矿脉走这条;find 只看得见明面上的东西。名单认 ${UNTIL_CATEGORY_DOC}`,
+                                                 玩家视线模式只报当前能看到的对象。遮挡或未加载的格未知。
+                                                 名单认 ${UNTIL_CATEGORY_DOC}`,
     parse: parseShaped('probe'),
     fields: [
       {
@@ -1219,8 +1219,8 @@ const SKILLS: readonly SkillSpec[] = [
       },
       { key: 'fill', kind: 'enum', values: ['solid', 'outline', 'edges'], error: 'fill 只认 solid/outline/edges', doc: '只对 box 有意义' },
       {
-        key: 'where', kind: 'names', hint: `方块英文 id 或类别 ${UNTIL_CATEGORY_DOC};实体 id 按收到的实体表报`,
-        doc: '只报这几样在这片里的坐标(不看视线)',
+        key: 'where', kind: 'names', hint: `方块或实体英文 id，或类别 ${UNTIL_CATEGORY_DOC}`,
+        doc: '只报这几样在这片里的坐标；玩家视线模式会过滤遮挡',
       },
     ],
   },
@@ -1463,7 +1463,7 @@ const SKILLS: readonly SkillSpec[] = [
   {
     name: 'toss',
     doc: `{"skill":"toss","item":"cobblestone","count":64} 扔掉。不写 at = 自己挑一个开阔方向抛出去,
-                                                 免得东西落回脚边又被自己捡回来
+                                                 窄处可能落在脚边。腾格时到空地再丢,丢完走开,核对剩余量。
 {"skill":"toss","item":"gold_ingot","at":[12,32,10]}
                                                  **朝那一格扔**:以物易物把金锭扔到猪灵脚边、
                                                  把东西放到指定的地方。最远约 8 格,远了先走近。
@@ -1519,11 +1519,25 @@ function specIsScout(s: SkillSpec): boolean {
 
 const SCOUT_SKILLS = SKILLS.filter(specIsScout);
 
+/** Sight-only reads and speech do not restart the idle initiative clock. */
+export function countsAsGameplayWork(step: SkillCall): boolean {
+  return step.skill !== 'chat' && step.skill !== 'probe'
+    && (step.skill !== 'find' || step.direction !== undefined)
+    && !('dryRun' in step && step.dryRun === true);
+}
+
 /** 技能名清单:mc_do 参数 schema 的 enum;顺序即注册表出场顺序 */
 export const SKILL_NAMES: ReadonlyArray<SkillCall['skill']> = SKILLS.map((s) => s.name);
 
 /** mc_scout 收的技能名;与 schema enum、parseScoutSteps 同源 */
 export const SCOUT_SKILL_NAMES: ReadonlyArray<SkillCall['skill']> = SCOUT_SKILLS.map((s) => s.name);
+
+/** One native skill's exact examples for a worker's on-demand tool help. */
+export function minecraftSkillHelp(name: string, scout: boolean): string | undefined {
+  const spec = SKILL_INDEX.get(name);
+  if (!spec || (scout && !specIsScout(spec))) return undefined;
+  return spec.doc;
+}
 
 const SKILL_DOC_TAIL = `坐标写成 [x,y,z];at 是一个坐标,anchors 是一串坐标。
 每个分量是绝对数字,或 "~"/"~-3" 相对写法——原点是**这一步开始执行那一刻**我脚下那一格,

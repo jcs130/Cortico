@@ -522,19 +522,35 @@ describe('equip:盔甲穿身上,不是全塞主手', () => {
 });
 
 describe('合成:回执报实际入包,不报配方的预期产物', () => {
+  function observedCraft(bot: unknown) {
+    const reports: TaskReport[] = [];
+    const viewerCraft = { beginViewerInteraction: vi.fn(() => 9), finishViewerInteraction: vi.fn() };
+    const exec = new Executor({
+      getBot: () => bot as never, report: (r) => reports.push(r), log, nextId: nextTaskId(), viewerCraft,
+    });
+    return { exec, reports, viewerCraft };
+  }
+
   it('合成成功时报实际多出来的数量', async () => {
     const bot = craftBot({ logs: 4, gain: 'real' });
-    const { exec, reports } = makeExecutorOn(bot);
+    const craft = vi.spyOn(bot, 'craft');
+    const { exec, reports, viewerCraft } = observedCraft(bot);
     exec.submit([{ skill: 'craft', item: 'acacia_planks', count: 4 }]);
     await waitUntil(() => reports.length === 1, 5000);
     expect(reports[0].kind).toBe('done');
     expect(reports[0].text).toContain('合成出来:金合欢木板×4');
+    expect(viewerCraft.beginViewerInteraction).toHaveBeenCalledWith(bot, {
+      kind: 'craft', gridSize: 2, title: '配方 · 金合欢木板', shaped: false,
+      grid: ['金合欢原木', null, null, null],
+    });
+    expect(viewerCraft.beginViewerInteraction.mock.invocationCallOrder[0]).toBeLessThan(craft.mock.invocationCallOrder[0]);
+    expect(viewerCraft.finishViewerInteraction.mock.calls).toEqual([[bot, 9, 'confirmed', '金合欢木板×4']]);
   });
 
   // grid 形态:她自己摆格子,产物由服务端裁决,执行器只负责把 inShape 摆进去
   it('craft grid:名字二维数组照原样摆进合成格,2×2 以内不占工作台', async () => {
     const bot = gridCraftBot();
-    const { exec, reports } = makeExecutorOn(bot);
+    const { exec, reports, viewerCraft } = observedCraft(bot);
     exec.submit([{ skill: 'craft', grid: [['charcoal'], ['stick']], count: 1 }]);
     await waitUntil(() => reports.length === 1, 5000);
     expect(reports[0].kind).toBe('done');
@@ -544,11 +560,16 @@ describe('合成:回执报实际入包,不报配方的预期产物', () => {
     expect(bot.seen[0].table).toBeUndefined();
     // 产量按物品栏净增报,不照配方复述
     expect(reports[0].text).toContain('合成出来:火把×4');
+    expect(viewerCraft.beginViewerInteraction).toHaveBeenCalledWith(bot, {
+      kind: 'craft', gridSize: 2, title: '自定义配方', shaped: true,
+      grid: ['木炭', null, '木棍', null],
+    });
+    expect(viewerCraft.finishViewerInteraction.mock.calls).toEqual([[bot, 9, 'confirmed', '库存净增 火把×4']]);
   });
 
   it('craft grid:超过 2×2 就要工作台,现成的那个进 bot.craft', async () => {
     const bot = gridCraftBot({ tableNearby: true });
-    const { exec, reports } = makeExecutorOn(bot);
+    const { exec, reports, viewerCraft } = observedCraft(bot);
     exec.submit([{
       skill: 'craft',
       grid: [['oak_planks', 'oak_planks', 'oak_planks'], [null as never, 'stick', null as never]],
@@ -563,6 +584,7 @@ describe('合成:回执报实际入包,不报配方的预期产物', () => {
       [{ id: 14 }, { id: 14 }, { id: 14 }],
       [null, { id: 12 }, null],
     ]);
+    expect(viewerCraft.beginViewerInteraction).not.toHaveBeenCalled();
   });
 
   it('放大地图:产物同名只是换了编号,判完成并报新编号', async () => {
@@ -616,12 +638,13 @@ describe('合成:回执报实际入包,不报配方的预期产物', () => {
 
   it('craft 没报错但东西没进包:按物品栏净增判,报的是一样都没多出来', async () => {
     const bot = craftBot({ logs: 4, gain: 'none' });
-    const { exec, reports } = makeExecutorOn(bot);
+    const { exec, reports, viewerCraft } = observedCraft(bot);
     exec.submit([{ skill: 'craft', item: 'acacia_planks', count: 4 }]);
     await waitUntil(() => reports.length === 1, 15_000);
     expect(reports[0].kind).toBe('blocked');
     expect(reports[0].text).toContain('一样都没多出来');
     expect(bot.crafts).toEqual([1]);
+    expect(viewerCraft.finishViewerInteraction.mock.calls).toEqual([[bot, 9, 'unconfirmed', undefined]]);
   }, 20_000);
 
   /**
@@ -3030,8 +3053,8 @@ describe('deriveExpect:验收判据按 (skill,参数) 推导', () => {
     expect(derive({ skill: 'tunnel', at: [1, 2, 3], dryRun: true })).toBeNull();
   });
 
-  it('tunnel:绝对终点推「走得到那儿」,相对的不推', () => {
-    expect(derive({ skill: 'tunnel', at: [8, 64, 0] })).toEqual({ near: [8, 64, 0] });
+  it('tunnel relies on its own verification for absolute and relative targets', () => {
+    expect(derive({ skill: 'tunnel', at: [8, 64, 0] })).toBeNull();
     expect(derive({ skill: 'tunnel', at: ['~', '~-10', '~'] })).toBeNull();
   });
 
@@ -3131,14 +3154,13 @@ describe('deriveExpect:验收判据按 (skill,参数) 推导', () => {
     expect(deriveExpect(bot, { skill: 'equip', item: 'diamond_sword' })).toBeNull();
   });
 
-  // tunnel 冻结后的锚点为绝对坐标；终点等于脚下时，到达判据恒真，不能据此判断挖通。
-  it('tunnel:终点就是脚下那一格时不推(恒真判据不裁决)', () => {
+  it('tunnel uses the action outcome as proof of excavation at any target distance', () => {
     const bot = {
       ...(reg() as object),
       entity: { position: { x: 3.5, y: 64, z: 5.5 } },
     } as Parameters<typeof deriveExpect>[0];
     expect(deriveExpect(bot, { skill: 'tunnel', at: [3, 64, 5] })).toBeNull();
-    expect(deriveExpect(bot, { skill: 'tunnel', at: [8, 64, 5] })).toEqual({ near: [8, 64, 5] });
+    expect(deriveExpect(bot, { skill: 'tunnel', at: [8, 64, 5] })).toBeNull();
   });
 
   /**
@@ -4598,7 +4620,6 @@ describe('until 早停(行军型 find 与 tunnel)', () => {
 
   it('until 在场时 tunnel 不再拿终点做判据(早停不算落空)', () => {
     const bot = untilBot();
-    expect(deriveExpect(bot as never, { skill: 'tunnel', at: [30, 64, 0] })).toEqual({ near: [30, 64, 0] });
     expect(deriveExpect(bot as never, { skill: 'tunnel', at: [30, 64, 0], until: ['#ores'] })).toBeNull();
   });
 

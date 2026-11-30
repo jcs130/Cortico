@@ -17,7 +17,7 @@ afterEach(() => {
 
 const PLAYER_HALF_WIDTH = 0.3;
 const PLAYER_HEIGHT = 1.8;
-const NON_SOLID = new Set(['air', 'water', 'lava', 'torch']);
+const NON_SOLID = new Set(['air', 'water', 'lava', 'torch', 'vine']);
 
 /**
  * 会拒绝擦身放置的假世界。
@@ -199,6 +199,91 @@ describe('build:竖直单列', () => {
     }]);
     await waitUntil(() => reports.length === 1, 15_000);
     expect(reports[0].text).not.toContain('人不在它上面');
+  });
+});
+
+describe('dry body above missing waterline support', () => {
+  const support = { x: -686, y: 62, z: 435 };
+  const surface = { x: -685.82, y: 63, z: 435.147 };
+  const key = '-686,62,435';
+  function waterline(options: { admit?: boolean; connected?: boolean } = {}) {
+    const bot = placeBot({ [key]: 'water', '-687,62,435': 'stone', '-687,63,435': 'vine', '-686,65,435': 'stone' }, surface);
+    bot.game.dimension = 'minecraft:overworld';
+    const reports: TaskReport[] = [];
+    const readSupport = vi.fn(() => support);
+    const dig = vi.spyOn(bot, 'dig');
+    const nativePlace = bot.placeBlock;
+    const place = vi.spyOn(bot, 'placeBlock');
+    const exec = new Executor({
+      getBot: () => bot as never,
+      report: row => reports.push(row),
+      log,
+      nextId: nextTaskId(),
+      ...(options.connected === false ? {} : {
+        readWaterlineSupport: readSupport,
+        readWaterStatus: () => ({
+          headWet: false, bodyWet: false, dryFooting: true, oxygen: 20, oxygenFresh: true, progressingSwim: false,
+        }),
+      }),
+      ...(options.admit === false ? {
+        permitResourcePlacement: () => ({ ok: false as const, reason: '这块材料已预留' }),
+      } : {}),
+    });
+    return { bot, reports, readSupport, exec, dig, place, nativePlace };
+  }
+
+  it('fills the single confirmed support instead of excavating the ceiling', async () => {
+    const r = waterline();
+    r.exec.submit([{ skill: 'surface' }]);
+    await waitUntil(() => r.reports.length === 1);
+    expect(r.reports[0].kind, r.reports[0].text).toBe('done');
+    expect(r.reports[0].text).toContain('已补好水边缺失的脚下支撑 (-686, 62, 435)');
+    expect(r.reports[0].text).toContain('standing=true,sky_visible=false');
+    expect(r.bot.world.get(key)).toBe('cobblestone');
+    expect(r.place).toHaveBeenCalledTimes(1);
+    expect(r.dig).not.toHaveBeenCalled();
+  });
+
+  it('reports unconfirmed footing without climbing when scaffolding is unavailable', async () => {
+    const r = waterline({ admit: false });
+    r.exec.submit([{ skill: 'surface' }]);
+    await waitUntil(() => r.reports.length === 1);
+    expect(r.reports[0].kind).toBe('blocked');
+    expect(r.reports[0].text).toContain('水边脚下 (-686, 62, 435) 没有补上');
+    expect(r.reports[0].text).toContain('out_of_liquid=true,standing=false,sky_visible=false');
+    expect(r.bot.world.get(key)).toBe('water');
+    expect(r.place).not.toHaveBeenCalled();
+    expect(r.dig).not.toHaveBeenCalled();
+  });
+
+  it('preserves native surface behavior when the connected support probe is absent', async () => {
+    const r = waterline({ connected: false });
+    r.exec.submit([{ skill: 'surface' }]);
+    await waitUntil(() => r.reports.length === 1, 6_000);
+    expect(r.reports[0].kind).toBe('blocked');
+    expect(r.reports[0].text).toContain('下面 (-686, 62, 435) 是水');
+    expect(r.readSupport).not.toHaveBeenCalled();
+    expect(r.bot.world.get(key)).toBe('water');
+  });
+
+  it('retries the same goto once after measured zero motion and confirmed support placement', async () => {
+    const r = waterline();
+    r.place.mockImplementation(async (...args) => {
+      await r.nativePlace(...args);
+      if (r.bot.world.get(key) === 'cobblestone') r.bot.pathfinder.stall = false;
+    });
+    r.bot.pathfinder.stall = true;
+    const goto = vi.spyOn(r.bot.pathfinder, 'goto');
+    r.exec.submit([{ skill: 'goto', at: [-680, 63, 431] }]);
+
+    await waitUntil(() => r.reports.length === 1, 30_000);
+
+    expect(r.reports[0].kind, r.reports[0].text).toBe('done');
+    expect(r.reports[0].text).toContain('已补好水边缺失的脚下支撑 (-686, 62, 435)');
+    expect(r.readSupport).toHaveBeenCalledTimes(1);
+    expect(r.place).toHaveBeenCalledTimes(1);
+    expect(goto).toHaveBeenCalledTimes(2);
+    expect(goto.mock.calls[0]?.[0]).toBe(goto.mock.calls[1]?.[0]);
   });
 });
 

@@ -1956,6 +1956,32 @@ describe('采集搭车', () => {
 // 入参解析
 // ---------------------------------------------------------------------------
 
+describe('connected blueprint catalog', () => {
+  it('lists summaries, stores through the normal blueprint pipeline, and preserves occupied keys', async () => {
+    const { m, bp } = rig();
+    const summary = {
+      id: 'small-shelter', name: '小庇护所', sizeXYZ: [2, 1, 2], blockCount: 4, caveat: '需要屋顶',
+      materialBlocks: [{ block: 'minecraft:cobblestone', count: 4 }],
+      provenance: { author: 'Test', license: 'CC0-1.0', sourceUrl: 'https://example.com/source' },
+    };
+    Object.assign(m, { connectedServices: { sdk: {
+      listBlueprintCatalog: () => [summary],
+      selectBlueprintCatalog: (id: string) => id === summary.id ? { summary, plan: floorSubmission() } : null,
+    } } });
+    const list = await bp({ catalog: {} });
+    expect(list).toContain('small-shelter');
+    expect(list).toContain('minecraft:cobblestone×4');
+    expect(list).not.toContain('layers');
+
+    const request = { import_template: { id: 'small-shelter', key: 'new-place' } };
+    const result = await bp(request);
+    expect(result).toContain('「new-place」');
+    expect(result).toContain('CC0-1.0');
+    expect((await bp({}))).toContain('小庇护所');
+    expect(await bp(request)).toContain('已存在');
+  });
+});
+
 describe('parseBlueprintArgs', () => {
   it('空 = 查询;三件事互斥;unload 要字符串', () => {
     expect(parseBlueprintArgs({})).toEqual({ kind: 'query' });

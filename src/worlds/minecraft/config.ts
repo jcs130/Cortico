@@ -2,6 +2,8 @@ import type { ConfigGroup } from '../../core/types.ts';
 import type { Language } from '../../core/language.ts';
 import { text } from './strings.ts';
 
+export const PLAYER_VISION_NOTICE = '\n用玩家视线核实资源与生物。旧版区块探查得到的隐蔽矿位仅保留为历史，现场看见矿面后再选目标。隔挡的敌人可按受击来源或粗略方位换位观察。';
+
 export const MINECRAFT_DEFAULTS = {
   // enabled 由Persona的装配层显式开启。
   enabled: false,
@@ -10,6 +12,15 @@ export const MINECRAFT_DEFAULTS = {
   /** 服务器地址(私服 dry-run 默认本机) */
   host: '127.0.0.1',
   port: 25565,
+  /** 可选的账号绑定文件，空时按原有方式进入服务器。 */
+  serverLoginFile: '',
+  connectedServicesProfileFile: '',
+  allowEscapeTeleport: true,
+  viewerSpeechSourceId: '',
+  playerVisionOnly: false,
+  controlMode: 'direct' as 'direct' | 'worker',
+  idleInitiative: { enabled: false },
+  performanceActivity: { enabled: false },
   /** 游戏内用户名(offline 模式直接生效) */
   username: 'corti',
   /**
@@ -183,6 +194,15 @@ export interface MinecraftConfigSection {
   serverMode: MinecraftServerModeSetting;
   host: string;
   port: number;
+  serverLoginFile?: string;
+  connectedServicesProfileFile?: string;
+  allowEscapeTeleport?: boolean;
+  viewerSpeechSourceId?: string;
+  playerVisionOnly?: boolean;
+  controlMode?: 'direct' | 'worker';
+  idleInitiative?: { enabled: boolean };
+  performanceActivity?: { enabled: boolean };
+  worker?: {model:string;modelUrl:string;modelSecret?:string;reasoningEffort?:'none'|'minimal'|'low'|'medium'|'high'|'xhigh'};
   username: string;
   version: string;
   viewerPort: number;
@@ -250,6 +270,29 @@ export function minecraftConfigGroup(language: Language): ConfigGroup {
         },
         'worlds.minecraft.host': { type: 'string', title: t.hostTitle, 'x-hot': true },
         'worlds.minecraft.port': { type: 'integer', title: t.portTitle, minimum: 1, maximum: 65535, 'x-hot': true },
+        'worlds.minecraft.serverLoginFile': {
+          type: 'string', title: t.serverLoginFileTitle, description: t.serverLoginFileDescription, 'x-hot': false,
+        },
+        'worlds.minecraft.connectedServicesProfileFile': {
+          type: 'string', title: language === 'zh' ? '观战与语音档案' : 'Viewer and voice profile',
+          description: language === 'zh' ? '已有游戏档案的绝对路径，重载后生效。' : 'Absolute path to the game profile. Reload to apply.', 'x-hot': false,
+        },
+        'worlds.minecraft.viewerSpeechSourceId': {
+          type: 'string', 'x-hot': false,
+          title: language === 'zh' ? '观战字幕来源' : 'Viewer caption source',
+          description: language === 'zh' ? '演出来源标识；留空使用游戏连接的默认标识。' : 'Performance source identity. Leave empty to use the game connection default.',
+        },
+        'worlds.minecraft.playerVisionOnly': {
+          type: 'boolean', 'x-hot': false,
+          title: language === 'zh' ? '玩家视线限制' : 'Player line of sight',
+          description: language === 'zh' ? '探查、核验与挖掘早停只报告视线能确认的对象。' : 'Restrict scouting, checks and early mining stops to visible observations.',
+        },
+        'worlds.minecraft.controlMode': {
+          type: 'string', enum: ['direct', 'worker'], title: language === 'zh' ? '游戏执行模式' : 'Game control mode', 'x-hot': false,
+        },
+        'worlds.minecraft.allowEscapeTeleport': {
+          type: 'boolean', title: language === 'zh' ? '允许 mc_escape 使用原版管理传送' : 'Allow operator teleport through mc_escape',
+        },
         'worlds.minecraft.username': {
           type: 'string', title: t.usernameTitle, 'x-hot': true,
           description: t.usernameDescription,
@@ -299,6 +342,22 @@ export function minecraftRhythmConfigGroup(language: Language): ConfigGroup {
       title: t.title,
       description: t.description,
       properties: {
+        'worlds.minecraft.idleInitiative.enabled': {
+          type: 'boolean',
+          title: language === 'zh' ? '身体空闲时提示自主选择' : 'Offer a decision when the body is idle',
+          description: language === 'zh'
+            ? '用于直控。连接与身体状态允许时，将一次空闲读数交给主循环；选择由角色决定。需要已接通共享 Minecraft SDK。'
+            : 'For direct control. Reports a body idle opportunity to the main loop when the connection and body are ready. Requires the connected Minecraft SDK.',
+          'x-hot': true,
+        },
+        'worlds.minecraft.performanceActivity.enabled': {
+          type: 'boolean',
+          title: language === 'zh' ? '提供当前行动状态给演出' : 'Share current body activity with performance',
+          description: language === 'zh'
+            ? '供演出读取空闲、赶路或忙碌状态。只读，不加入模型上下文。'
+            : 'Allows performance to read idle, travel, or busy state without adding to model context.',
+          'x-hot': true,
+        },
         'worlds.minecraft.world.tickSec': {
           type: 'integer', title: t.tickSecTitle, minimum: 5, maximum: 300, 'x-suffix': 's', 'x-hot': true,
         },

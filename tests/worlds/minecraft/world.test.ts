@@ -423,15 +423,15 @@ describe('MinecraftWorld World 面(未连接状态)', () => {
     expect((await m.playerWebUi().teleport()).detail).toContain('传送不了');
   });
 
-  it('mc_do 收 steps 与 queue 两个字段;mc_scout 同一条队列同一套三态', async () => {
+  it('mc_do 可选择三种排队方式，mc_scout 只能追加', async () => {
     const m = new MinecraftWorld({ cfg: cfg() });
     const tools = Object.fromEntries(m.tools().map((t) => [t.name, t]));
     const ctx = { role: 'test', log: console as never };
     for (const name of ['mc_do', 'mc_scout']) {
       const props = tools[name].parameters.properties as Record<string, Record<string, unknown>>;
       expect(Object.keys(props).sort()).toEqual(['queue', 'steps']);
-      expect(props.queue.enum).toEqual(['replace', 'append', 'now']);
-      expect(tools[name].parameters.required).toEqual(['steps']); // queue 不写 = replace
+      expect(props.queue.enum).toEqual(name === 'mc_scout' ? ['append'] : ['replace', 'append', 'now']);
+      expect(tools[name].parameters.required).toEqual(['steps']);
     }
     // schema 外的字段照旧忽略,随后因 World 未启动而停止
     expect(await tools.mc_do.handler({ steps: [{ skill: 'eat', item: 'bread' }], mode: 'append' }, ctx as never))
@@ -1155,7 +1155,15 @@ describe('状态效果与爆炸的事件成文', () => {
     const host = new FakeHost();
     stub(m, { host });
     const bot = Object.assign(new EventEmitter(), idleBot() as Record<string, unknown>, {
-      registry: { biomes: {}, blocksByName: {}, effects: { 31: { name: 'BadOmen' } } },
+      registry: {
+        biomes: {}, blocksByName: {},
+        effects: {
+          9: { name: 'Regeneration', type: 'good' },
+          18: { name: 'Poison', type: 'bad' },
+          22: { name: 'Saturation', type: 'good' },
+          31: { name: 'BadOmen', type: 'bad' },
+        },
+      },
     }) as unknown as EventEmitter & { entity: unknown; _client: EventEmitter };
     (m as unknown as { hookBotEvents(bot: unknown): void }).hookBotEvents(bot);
     const texts = () => host.events.map((e) => e.text).filter((t) => t.includes('不祥之兆'));
@@ -1187,6 +1195,28 @@ describe('状态效果与爆炸的事件成文', () => {
     expect(texts()).toHaveLength(2);
   });
 
+  it('反复出现的短饱和效果不向 Host 投递开始或结束事件', () => {
+    const { bot, host } = effectRig();
+    for (const duration of [0, 10, 20]) {
+      bot.emit('entityEffect', bot.entity, { id: 22, duration });
+      bot.emit('entityEffectEnd', bot.entity, { id: 22 });
+    }
+    expect(host.events).toEqual([]);
+  });
+
+  it('短暂中毒仍立即投递，持续增益仍有始有终', () => {
+    const { bot, host } = effectRig();
+    bot.emit('entityEffect', bot.entity, { id: 18, duration: 10 });
+    expect(host.events.map((e) => e.text)).toEqual([expect.stringContaining('中了「中毒」')]);
+    expect(host.pushOpts[0]).toMatchObject({ trigger: 'flush' });
+
+    bot.emit('entityEffect', bot.entity, { id: 9, duration: 100 });
+    bot.emit('entityEffectEnd', bot.entity, { id: 9 });
+    expect(host.events.slice(1).map((e) => e.text)).toEqual([
+      expect.stringContaining('中了「生命恢复」'),
+      expect.stringContaining('「生命恢复」效果结束'),
+    ]);
+  });
 
   it('explosion 包记进 world 泳道:坐标、半径、炸掉几格、离我多远;不投递给她', () => {
     const { m, host, bot } = effectRig();
@@ -1473,7 +1503,10 @@ describe('队列的全部入口:排进去、试算、清空', () => {
   it('mc_scout 与 mc_do 走同一条队列、同一段任务号', async () => {
     const { m, call } = await started();
     try {
-      const scout = await call('mc_scout', { steps: [{ skill: 'goto', at: [10, 64, 10] }] });
+      const steps = [{ skill: 'goto', at: [10, 64, 10] }];
+      const refused = await call('mc_scout', { steps, queue: 'now' });
+      expect(refused).toContain('queue=append');
+      const scout = await call('mc_scout', { steps });
       expect(scout).toContain('任务#1');
       const next = await call('mc_do', { steps: [{ skill: 'eat', item: 'bread' }] });
       expect(next).toContain('任务#2');

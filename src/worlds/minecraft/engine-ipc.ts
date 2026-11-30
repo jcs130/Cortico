@@ -4,11 +4,12 @@
  */
 import type { LogNote } from '../../core/ipc-logger.ts';
 import type {
-  CognitionRequest, CognitionResult, EventEnvelope, EventTag, LLMUsage, WorldWebUiDecl,
+  CognitionRequest, CognitionResult, EventEnvelope, EventOrigin, EventTag, LLMUsage, WorldWebUiDecl,
   PushOptions, TriggerMode,
 } from '../../core/types.ts';
 import type { Language } from '../../core/language.ts';
 import type { MinecraftConfigSection } from './config.ts';
+import type { ViewerPhase } from './viewer-activity.ts';
 
 /** 构造引擎子进程 World 的一次性参数。 */
 export interface EngineInit {
@@ -22,10 +23,12 @@ export interface EngineInit {
 /** 主 → 子:要回执的请求 */
 export type EngineRequest =
   | { kind: 'init'; init: EngineInit }
+  | { kind: 'performance-activity' }
   /** 主进程传入的轮序号；未知时为 null。 */
   | {
       kind: 'tool'; name: string; args: Record<string, unknown>; role: string;
       callId: string | null; round: number | null;
+      acceptsPng?: boolean;
     }
   /** 回执与错误按 language 措辞。 */
   | { kind: 'panel'; panel: string; method: string; args: unknown[]; language: Language }
@@ -52,7 +55,18 @@ export type EngineCast =
   /** x-hot 配置快照(整段替换值,不换对象身份) */
   | { kind: 'config'; cfg: MinecraftConfigSection }
   /** 主进程可选宿主能力的当前状态；子进程据此提供或移除对应句柄。 */
-  | { kind: 'caps'; cognition: boolean };
+  | { kind: 'caps'; cognition: boolean }
+  | { kind: 'viewer-phase'; phase: ViewerPhase }
+  | { kind: 'cancel-tool'; id: number };
+
+export function cancellableTool(name: string): boolean {
+  return name === 'mc_svc' || name === 'mc_review_view';
+}
+
+export interface VoiceBlobReply { b64: string; mime: string }
+
+/** Maximum PCM16 upload supported by the native voice SDK. */
+export const MAX_VOICE_BLOB_BYTES = 4 * 1024 * 1024;
 
 /** StoragePart 的可序列化描述(stat 现值随状态推送,clear 走请求) */
 export interface StorageStat {
@@ -74,6 +88,7 @@ export type EngineNote =
   | {
       kind: 'arm-deferred';
       type: string;
+      origin?: EventOrigin;
       senderKey?: string;
       meta?: Record<string, unknown>;
       tags?: readonly EventTag[];
@@ -96,6 +111,7 @@ export type HostRequest =
       opts?: PushOptions;
     }
   | { kind: 'drain' }
+  | { kind: 'voice-blob'; handle: string }
   /**
    * 主进程按 World 声明的工具名校验 req.tools。
    * 宿主能力不可用时，error 以 COGNITION_ABSENT 开头。

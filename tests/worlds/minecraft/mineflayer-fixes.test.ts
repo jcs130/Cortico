@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
+import { Vec3 } from 'vec3';
 import {
   WALL_GAP, installMineflayerFixes, installOffsetShapes, installPathfinderToolSelection, installWallGap,
 } from '../../../src/worlds/minecraft/mineflayer-fixes.ts';
@@ -1262,7 +1263,18 @@ describe('挖掘计时:组件附魔规范成数组', () => {
  * 这一组盯的就是那一笔:它不许落到世界上,`bot.dig()` 也不许在服务端改掉之前返回。
  */
 describe('挖掘:以服务端改掉那一格为准', () => {
-  /** 一格石头,外加两条写入通道:本地那条会被补丁拦下,服务端那条(blocks.js 的内部闭包)不会 */
+  const req = createRequire(createRequire(import.meta.url).resolve('mineflayer/package.json'));
+  const registry = req('prismarine-registry')('1.21.11');
+  const World = req('prismarine-world')(registry);
+  const Chunk = req('prismarine-chunk')(registry);
+  const states: Record<number, number> = {
+    0: registry.blocksByName.air.defaultState,
+    1: registry.blocksByName.stone.defaultState,
+    8: registry.blocksByName.water.defaultState,
+    20: registry.blocksByName.glass.defaultState,
+  };
+
+  /** 用真实区块和射线，分别走本地定时器与服务端的改格入口。 */
   function digBot(opts: { digMs: number }) {
     const bot = new EventEmitter() as unknown as EventEmitter & Record<string, unknown>;
     const client = new EventEmitter() as unknown as EventEmitter & Record<string, unknown>;
@@ -1272,26 +1284,22 @@ describe('挖掘:以服务端改掉那一格为准', () => {
     bot.craft = async (): Promise<void> => {};
     bot.placeBlock = async (): Promise<void> => {};
 
-    const world = new EventEmitter() as unknown as EventEmitter & Record<string, unknown>;
+    const world = new World(null).sync;
+    world.setColumn(0, 0, new Chunk({ minY: -64, worldHeight: 384 }));
     bot.world = world;
+    const entity = { position: new Vec3(7.5, 63, 5.5), eyeHeight: 1.5, onGround: true, isInWater: false };
+    bot.entity = entity;
     // blocks.js 把世界的事件转发到 bot 上
     world.on('blockUpdate', (o: unknown, n: unknown) => bot.emit('blockUpdate', o, n));
 
-    const pos = { x: 10, y: 64, z: 5, toString() { return `(${this.x}, ${this.y}, ${this.z})`; } };
-    const names: Record<number, string> = { 0: 'air', 1: 'stone', 8: 'water' };
-    let type = 1;
-    const blockAt = (): { type: number; name: string; position: typeof pos } =>
-      ({ type, name: names[type], position: pos });
-    bot.blockAt = blockAt;
+    const pos = new Vec3(10, 64, 5);
+    const barrier = new Vec3(9, 64, 5);
+    world.setBlockStateId(pos, states[1]);
+    bot.blockAt = (point: Vec3) => world.getBlock(point);
+    const blockAt = () => world.getBlock(pos);
 
     /** 写本地世界并广播;真机上 digging.js 与 blocks.js 都落在这个函数上 */
-    const write = (point: unknown, stateId: number): void => {
-      const old = blockAt();
-      type = stateId;
-      const now = blockAt();
-      world.emit('blockUpdate', old, now);
-      world.emit(`blockUpdate:${point}`, old, now);
-    };
+    const write = (point: Vec3, stateId: number): void => world.setBlockStateId(point, states[stateId]);
     bot._updateBlockState = write;
 
     let digCalls = 0;
@@ -1323,16 +1331,55 @@ describe('挖掘:以服务端改掉那一格为准', () => {
 
     return {
       bot,
-      block: { position: pos },
+      block: blockAt(),
       blockAt,
+      entity,
       /** 服务端那条通道:绕开 bot._updateBlockState,和真机一样 */
       serverSet: (stateId: number): void => write(pos, stateId),
+      setBarrier: (stateId: number): void => write(barrier, stateId),
       get digCalls() { return digCalls; },
     };
   }
 
   const digOf = (bot: unknown) =>
-    (bot as { dig(b: unknown): Promise<void> }).dig.bind(bot as object);
+    (bot as { dig(b: unknown, look?: 'ignore'): Promise<void> }).dig.bind(bot as object);
+
+  it.each([1, 20])('挡住石头时不发挖掘，移除挡块后原目标仍可挖 (%s)', async (barrier) => {
+    vi.useFakeTimers();
+    try {
+      const h = digBot({ digMs: 50 });
+      h.setBarrier(barrier);
+      installMineflayerFixes(h.bot as never, log);
+      await expect(digOf(h.bot)(h.block, 'ignore')).rejects.toThrow('目标面被遮挡');
+      expect(h.digCalls).toBe(0);
+      expect(h.blockAt().name).toBe('stone');
+
+      h.setBarrier(0);
+      const done = digOf(h.bot)(h.block);
+      expect(h.digCalls).toBe(1);
+      h.serverSet(0);
+      await done;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('落地等待期间进入视线的挡块会在开挖前挡住请求', async () => {
+    vi.useFakeTimers();
+    try {
+      const h = digBot({ digMs: 50 });
+      h.entity.onGround = false;
+      installMineflayerFixes(h.bot as never, log);
+      const blocked = expect(digOf(h.bot)(h.block)).rejects.toThrow('目标面被遮挡');
+      h.setBarrier(1);
+      h.entity.onGround = true;
+      await vi.advanceTimersByTimeAsync(20);
+      await blocked;
+      expect(h.digCalls).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it('本地定时器到点不算数:服务端改掉那一格之前不返回,世界里也不许出现假空气', async () => {
     vi.useFakeTimers();
@@ -1413,8 +1460,8 @@ describe('挖掘:以服务端改掉那一格为准', () => {
     vi.useFakeTimers();
     try {
       const h = digBot({ digMs: 50 });
-      const entity = { onGround: false, isInWater: false };
-      (h.bot as unknown as Record<string, unknown>).entity = entity;
+      const entity = h.entity;
+      entity.onGround = false;
       installMineflayerFixes(h.bot as never, log);
       const p = digOf(h.bot)(h.block).then(() => null, (e: Error) => e);
       await vi.advanceTimersByTimeAsync(100);
@@ -1434,7 +1481,8 @@ describe('挖掘:以服务端改掉那一格为准', () => {
     vi.useFakeTimers();
     try {
       const h = digBot({ digMs: 50 });
-      (h.bot as unknown as Record<string, unknown>).entity = { onGround: false, isInWater: true };
+      h.entity.onGround = false;
+      h.entity.isInWater = true;
       installMineflayerFixes(h.bot as never, log);
       const p = digOf(h.bot)(h.block).then(() => null, (e: Error) => e);
       await vi.advanceTimersByTimeAsync(30);
@@ -1451,7 +1499,7 @@ describe('挖掘:以服务端改掉那一格为准', () => {
     vi.useFakeTimers();
     try {
       const h = digBot({ digMs: 50 });
-      (h.bot as unknown as Record<string, unknown>).entity = { onGround: false, isInWater: false };
+      h.entity.onGround = false;
       installMineflayerFixes(h.bot as never, log);
       const p = digOf(h.bot)(h.block).then(() => null, (e: Error) => e);
       await vi.advanceTimersByTimeAsync(700);

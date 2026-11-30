@@ -28,6 +28,16 @@ const PATCHES: readonly SourcePatch[] = [
     file: 'index.js',
     edits: [
       {
+        find: `        const b = nextPoint.toBreak.shift()
+        const block = bot.blockAt(new Vec3(b.x, b.y, b.z), false)`,
+        replace: `        // Break an exposed face first when this step needs to remove multiple cells.
+        const reachable = bot.cortiCanReachDig
+          ? nextPoint.toBreak.findIndex(b => bot.cortiCanReachDig(bot.blockAt(new Vec3(b.x, b.y, b.z), false)))
+          : 0
+        const [b] = nextPoint.toBreak.splice(Math.max(0, reachable), 1)
+        const block = bot.blockAt(new Vec3(b.x, b.y, b.z), false)`,
+      },
+      {
         find: `    stateGoal = goal
     dynamicGoal = dynamic
     bot.emit('goal_updated', goal, dynamic)`,
@@ -140,6 +150,14 @@ function applySourcePatch(patch: SourcePatch, source: string): string {
 
 function patchFor(filename: string): SourcePatch | undefined {
   const path = filename.replaceAll('\\', '/');
+  if (process.env.CORTICO_MINECRAFT_VIEWER_LOOPBACK === '1' && path.endsWith('/node_modules/prismarine-viewer/lib/mineflayer.js')) {
+    return {
+      pkg: 'prismarine-viewer', file: 'lib/mineflayer.js', edits: [
+        { find: 'http.listen(port, () => {', replace: "http.listen(port, '127.0.0.1', () => {" },
+        { find: 'web server running on *:', replace: 'web server running on 127.0.0.1:' },
+      ],
+    };
+  }
   return PATCHES.find((p) => path.endsWith(`/node_modules/${p.pkg}/${p.file}`));
 }
 

@@ -883,7 +883,7 @@ const SEE_THROUGH_BLOCKS = new Set([
 ]);
 
 /** 这块方块挡不挡视线;`SEE_THROUGH_BLOCKS` 之外按碰撞形状判。 */
-function blocksSight(name: string | null | undefined): boolean {
+export function blocksSight(name: string | null | undefined): boolean {
   return name != null && !SEE_THROUGH_BLOCKS.has(name);
 }
 
@@ -897,7 +897,7 @@ function blocksSight(name: string | null | undefined): boolean {
  * 也不必替换那条久经考验的判据。
  */
 export function canSeeBlockAt(bot: any, p: { x: number; y: number; z: number }): boolean {
-  const block = bot.blockAt(p as never);
+  const block = bot.blockAt(p instanceof Vec3 ? p : new Vec3(p.x, p.y, p.z));
   if (block == null) return false;
   if (bot.canSeeBlock(block) === true) return true;
   const me = bot.entity;
