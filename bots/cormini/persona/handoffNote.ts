@@ -33,6 +33,8 @@ const DELIVERY_NOTICE_RE = /^\[system\] \d+ 条新事件(?:,.*)?。$/;
 
 const HANDOFF_NOTICE_PREFIX = '[system] 交接完了。之前的上下文已经全部清空,工作区的文件都还在。';
 const MEMORY_NOTE_RE = /^\[memory\](?:\s|$)/m;
+const LEGACY_DREAM_NOTE_RE = /^\[memory\] (?:最近在说的事|后台整理浮现)[:：]/u;
+const INTERNAL_LINE_RE = /^\[[^\[\]\r\n]{1,80}\]/u;
 const REFERENCE_BUDGET_TOKENS = 512;
 
 export interface HandoffNoteOptions {
@@ -82,10 +84,33 @@ interface Entry {
 }
 
 /** 内部行的写入时间仅表明何时送达。记忆正文保留自己的时间。 */
-function internalEntry(text: string, ts?: string): Entry | null {
-  const body = text.split('\n').filter(line => !DELIVERY_NOTICE_RE.test(line) && !line.startsWith(HANDOFF_NOTICE_PREFIX)).join('\n');
-  if (!body.trim()) return null;
-  return MEMORY_NOTE_RE.test(body) ? { body, reference: true } : { body, ts };
+function internalEntries(text: string, ts?: string): Entry[] {
+  const entries: Entry[] = [];
+  let current: string[] = [];
+  let legacyDream: string[] = [];
+  const flush = () => {
+    const body = current.join('\n');
+    if (body.trim()) entries.push({ body, ts });
+    current = [];
+    if (legacyDream.length) entries.push({ body: legacyDream.join('\n'), reference: true });
+    legacyDream = [];
+  };
+  for (const line of text.split('\n')) {
+    if (DELIVERY_NOTICE_RE.test(line) || line.startsWith(HANDOFF_NOTICE_PREFIX)) {
+      if (legacyDream.length) flush();
+    } else if (MEMORY_NOTE_RE.test(line)) {
+      flush();
+      if (LEGACY_DREAM_NOTE_RE.test(line)) legacyDream = [line];
+      else entries.push({ body: line, reference: true });
+    } else if (legacyDream.length && !INTERNAL_LINE_RE.test(line)) {
+      legacyDream.push(line);
+    } else {
+      if (legacyDream.length) flush();
+      current.push(line);
+    }
+  }
+  flush();
+  return entries;
 }
 
 /** 文件名用的 UTC 时间戳:冒号在 Windows 上不能进文件名,换成横线。 */
@@ -141,16 +166,14 @@ function deliveryEntries(m: ContextRecord, skipHeader: boolean, internalOnly: bo
       return body.trim() ? [{ body, ts: m.context.ts }] : [];
     }
     if (internalOnly || MEMORY_NOTE_RE.test(text) || text.startsWith(HANDOFF_NOTICE_PREFIX)) {
-      const entry = internalEntry(text, m.context.ts);
-      return entry ? [entry] : [];
+      return internalEntries(text, m.context.ts);
     }
     return text.trim() ? [{ body: text, ts: m.context.ts }] : [];
   }
   const out: Entry[] = [];
   const first = refs[0].start;
   if (!skipHeader && first > 0) {
-    const head = internalEntry(text.slice(0, first - 1), m.context.ts);
-    if (head) out.push(head);
+    out.push(...internalEntries(text.slice(0, first - 1), m.context.ts));
   }
   for (const r of refs) {
     if (r.type === HANDOFF_NOTE_TYPE) continue;
