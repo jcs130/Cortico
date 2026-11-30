@@ -93,6 +93,14 @@ export const MINECRAFT: WorldDefinition<MinecraftConfigSection> = {
         },
       },
       {
+        type: 'minecraft.idle',
+        description: {
+          zh: '已连接的直控身体持续空闲时的读数，供角色选择自己的下一件事。',
+          en: 'An idle opportunity from an authenticated direct-control body, for the character to choose their next activity.',
+        },
+        trigger: 'debounce',
+      },
+      {
         type: 'minecraft.world.snapshot',
         description: {
           zh: '定期的世界快照:周围环境、背包、队列、目标与地点,随下一批事件送达。',

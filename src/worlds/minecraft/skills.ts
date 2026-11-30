@@ -1519,6 +1519,13 @@ function specIsScout(s: SkillSpec): boolean {
 
 const SCOUT_SKILLS = SKILLS.filter(specIsScout);
 
+/** Sight-only reads and speech do not restart the idle initiative clock. */
+export function countsAsGameplayWork(step: SkillCall): boolean {
+  return step.skill !== 'chat' && step.skill !== 'probe'
+    && (step.skill !== 'find' || step.direction !== undefined)
+    && !('dryRun' in step && step.dryRun === true);
+}
+
 /** 技能名清单:mc_do 参数 schema 的 enum;顺序即注册表出场顺序 */
 export const SKILL_NAMES: ReadonlyArray<SkillCall['skill']> = SKILLS.map((s) => s.name);
 

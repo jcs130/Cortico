@@ -23,7 +23,8 @@ import { nowIso, SYSTEM_TIMEZONE, readTextFile } from '../../core/util.ts';
 import { Bridge } from './bridge.ts';
 import { serverLoginSetup } from './server-login.ts';
 import { randomUUID } from 'node:crypto';
-import { loadConnectedServices, loadConnectedViewerSdk, type VoiceBlob } from './connected-services.ts';
+import { loadConnectedServices, loadConnectedViewerSdk, type IdleReadinessPolicy, type VoiceBlob } from './connected-services.ts';
+import { countsAsGameplayWork } from './skills.ts';
 import { viewerAdmission, viewerBody, viewerPhase, viewerTaskReport, type ViewerPhase } from './viewer-activity.ts';
 import { observedBlockAt } from './player-observation.ts';
 import { createConnectedWorker } from './connected-worker.ts';
@@ -2430,6 +2431,10 @@ export class MinecraftWorld implements World {
   private bridge: Bridge | null = null;
   private readonly voiceBlob: NonNullable<MinecraftWorldOptions['voiceBlob']>;
   private connectedServices?: ReturnType<typeof loadConnectedServices>;
+  private idleInitiativePolicy?: IdleReadinessPolicy;
+  private idleInitiativeScope: string | null = null;
+  private idleInitiativePending: { at: number; valid: boolean } | null = null;
+  private lastIdleInitiativeDeliveredAt = -Infinity;
   private voice?: ReturnType<NonNullable<ReturnType<typeof loadConnectedServices>>['sdk']['createBorrowedSimpleVoiceChat']>;
   private voiceBody: Bridge['bot'] = null;
   private voiceReady = false;
@@ -3979,6 +3984,7 @@ export class MinecraftWorld implements World {
       // 不单独触发投递,随下一批带上。
       onDisconnect: (reason, willReconnect, attempt) => {
         this.worker?.onDisconnect();
+        this.resetIdleInitiative();
         this.detachVoice();
         this.bodyLease.invalidate('disconnect', Date.now());
         this.resetBodyOwners();
@@ -4019,6 +4025,8 @@ export class MinecraftWorld implements World {
 
   async stop(): Promise<void> {
     this.shuttingDown = true;
+    this.resetIdleInitiative();
+    this.idleInitiativePending = null;
     this.worker?.onDisconnect();
     this.bodyLease.invalidate('stop', Date.now());
     this.flushBodyRejectFold();
@@ -5309,6 +5317,7 @@ export class MinecraftWorld implements World {
     const notes = parsed.notes?.map(parseNoteText) ?? [];
     // 原文一并交过去:受理回执只回念解析+冻结之后与她所写不同的那几个字段
     const accepted = this.executor.submit(parsed.steps, mode.mode, args.steps, id => {
+      if (parsed.steps.some(countsAsGameplayWork)) this.resetIdleInitiative();
       onAdmission?.(id);
       if (this.connectedServices?.profile.viewerAssetsDir) {
         this.publishViewerActivity(viewerAdmission(id, parsed.steps, new Date().toISOString()));
@@ -5329,6 +5338,7 @@ export class MinecraftWorld implements World {
     this.voiceBody = bot;
     this.voice?.sync();
     const connectionGeneration = ++this.connectionGeneration;
+    this.resetIdleInitiative();
     this.resetBodyOwners();
     this.bodyLease.bindGeneration(connectionGeneration, Date.now());
     // bindGeneration 内部先作废再换代,折叠账要就地结掉:换代之后不再是作废期
@@ -5388,6 +5398,7 @@ export class MinecraftWorld implements World {
    * 不重走 onSpawn：世界和连接未变，快照基线与暂态仍有效。
    */
   private onRespawn(): void {
+    this.resetIdleInitiative();
     this.worker?.onSpawn();
     this.voice?.sync();
     const now = Date.now();
@@ -6155,6 +6166,7 @@ export class MinecraftWorld implements World {
     }
     // 1s 心跳里做昼夜检测(转换点不能等节流窗口),节流窗口做世界摘要
     void this.syncManagedServerLifecycle();
+    this.offerIdleInitiative(Date.now());
     const bot = this.bridge?.bot;
     if (!bot?.entity || !this.host) return;
     this.publishViewerBody();
@@ -6196,6 +6208,67 @@ export class MinecraftWorld implements World {
     if (this.lastWorldEmitAt === 0) this.lastWorldEmitAt = now;
     if (now - this.lastWorldEmitAt < this.cfg.world.tickSec * 1000) return;
     this.reportWorldDelta();
+  }
+
+  private resetIdleInitiative(): void {
+    this.idleInitiativePolicy?.reset();
+    this.lastIdleInitiativeDeliveredAt = -Infinity;
+    if (this.idleInitiativePending) this.idleInitiativePending.valid = false;
+  }
+
+  private idleInitiativeBody(now: number) {
+    const bot = this.bridge?.bot;
+    if (!this.cfg.idleInitiative?.enabled || this.cfg.controlMode === 'worker' || this.shuttingDown
+      || !this.host || !this.servicesTargetMatches() || !this.connectionGeneration || !this.bridge?.connected
+      || !bot?.entity || !Number.isFinite(bot.health) || bot.health <= 0 || !this.executor) return null;
+    const world = this.connectedServices?.sdk.readWorldIdentity?.(bot);
+    const scope = JSON.stringify([this.connectionGeneration, world?.key ?? null, world?.revision ?? 0]);
+    const queue = this.executor.status();
+    const entity = bot.entity as typeof bot.entity & { isInWater?: boolean; isInLava?: boolean };
+    const velocity = entity.velocity;
+    const busy = Boolean(queue.hold || this.executor.hasGameplayWork || this.combat?.active
+      || this.reflexes?.envActive || now < this.escapeHoldUntil || this.blueprintPlacementHolds > 0
+      || bot.currentWindow || bot.isSleeping || bot.usingHeldItem || entity.isInWater || entity.isInLava
+      || bot.pathfinder?.isMoving() || (velocity && Math.hypot(velocity.x, velocity.z) > 0.08));
+    return { bot, scope, busy, queueEmpty: queue.running === null && queue.waiting.length === 0 };
+  }
+
+  private offerIdleInitiative(now: number): void {
+    const Policy = this.connectedServices?.sdk.IdleReadinessWakePolicy;
+    const state = Policy ? this.idleInitiativeBody(now) : null;
+    if (!Policy || !state) {
+      this.resetIdleInitiative();
+      this.idleInitiativeScope = null;
+      return;
+    }
+    const policy = this.idleInitiativePolicy ??= new Policy();
+    if (state.scope !== this.idleInitiativeScope || state.busy) {
+      this.resetIdleInitiative();
+      this.idleInitiativeScope = state.scope;
+    }
+    if (state.busy || !state.queueEmpty) return;
+    // A deferred event can be dropped when the World is hidden. Release its slot after five minutes.
+    if (this.idleInitiativePending && now - this.idleInitiativePending.at < 300_000) return;
+    if (now - this.lastIdleInitiativeDeliveredAt < 180_000) return;
+    const kind = policy.sample({ nowMs: now, ready: true, busy: false });
+    if (!kind) return;
+    const pending = { at: now, valid: true };
+    this.idleInitiativePending = pending;
+    this.host?.pushDeferred({
+      type: 'minecraft.idle', origin: 'internal', senderKey: 'minecraft',
+      render: () => {
+        if (this.idleInitiativePending !== pending) return null;
+        this.idleInitiativePending = null;
+        const at = Date.now();
+        const current = this.idleInitiativeBody(at);
+        if (!pending.valid || current?.scope !== state.scope || current.busy || !current.queueEmpty) return null;
+        this.lastIdleInitiativeDeliveredAt = at;
+        const { x, y, z } = current.bot.entity.position;
+        this.host?.log.info('Minecraft 身体空闲，交给主循环选择下一件事', { kind, scope: current.scope });
+        return `[Minecraft] 当前游戏身体和动作队列空闲。我在 (${Math.floor(x)}, ${Math.floor(y)}, ${Math.floor(z)})，`
+          + `生命 ${current.bot.health}。可以选择现在就能推进的一件事；若确实要休息或等待，保留具体恢复条件。`;
+      },
+    }, { trigger: 'debounce' });
   }
   /**
    * expectedDoneAt 到期后推送估计完成事件，不单独唤醒。

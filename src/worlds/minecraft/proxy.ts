@@ -422,6 +422,7 @@ export class MinecraftWorldProxy implements World {
         host.pushDeferred(
           {
             type,
+            ...(note.origin !== undefined ? { origin: note.origin } : {}),
             ...(note.senderKey !== undefined ? { senderKey: note.senderKey } : {}),
             ...(note.meta !== undefined ? { meta: note.meta } : {}),
             ...(note.tags !== undefined ? { tags: note.tags } : {}),

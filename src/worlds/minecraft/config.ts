@@ -19,6 +19,7 @@ export const MINECRAFT_DEFAULTS = {
   viewerSpeechSourceId: '',
   playerVisionOnly: false,
   controlMode: 'direct' as 'direct' | 'worker',
+  idleInitiative: { enabled: false },
   /** 游戏内用户名(offline 模式直接生效) */
   username: 'corti',
   /**
@@ -198,6 +199,7 @@ export interface MinecraftConfigSection {
   viewerSpeechSourceId?: string;
   playerVisionOnly?: boolean;
   controlMode?: 'direct' | 'worker';
+  idleInitiative?: { enabled: boolean };
   worker?: {model:string;modelUrl:string;modelSecret?:string;reasoningEffort?:'none'|'minimal'|'low'|'medium'|'high'|'xhigh'};
   username: string;
   version: string;
@@ -338,6 +340,14 @@ export function minecraftRhythmConfigGroup(language: Language): ConfigGroup {
       title: t.title,
       description: t.description,
       properties: {
+        'worlds.minecraft.idleInitiative.enabled': {
+          type: 'boolean',
+          title: language === 'zh' ? '身体空闲时提示自主选择' : 'Offer a decision when the body is idle',
+          description: language === 'zh'
+            ? '用于直控。连接与身体状态允许时，将一次空闲读数交给主循环；选择由角色决定。需要已接通共享 Minecraft SDK。'
+            : 'For direct control. Reports a body idle opportunity to the main loop when the connection and body are ready. Requires the connected Minecraft SDK.',
+          'x-hot': true,
+        },
         'worlds.minecraft.world.tickSec': {
           type: 'integer', title: t.tickSecTitle, minimum: 5, maximum: 300, 'x-suffix': 's', 'x-hot': true,
         },

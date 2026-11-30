@@ -9,6 +9,10 @@ type Declaration = Omit<ToolDef, 'handler'>;
 export type VoiceBlob = { bytes: Uint8Array; mime: string };
 type VoiceTranscript = { speaker: { name: string; uuid: string }; text: string; observedAt: string; utteranceId: string };
 type WorldObservation = { key: string | null; dimensionType: string | null };
+export interface IdleReadinessPolicy {
+  sample(input: { nowMs: number; ready: boolean; busy: boolean }): 'initial' | 'retry' | null;
+  reset(): void;
+}
 type VoiceDelivery = {
   protocol: 'agent-mc/chat-delivery/v1'; id: string; status: 'sent'; sentAt: string;
   channel: 'public' | 'private'; to?: string; text: string; callId?: string;
@@ -49,7 +53,9 @@ interface ViewerSdk extends Partial<ViewerCraftHooks> {
 interface ServicesSdk {
   readonly SIMPLE_VOICE_CHAT_TOOL: Declaration;
   readonly MINECRAFT_CHAT_TOOL: Declaration;
+  IdleReadinessWakePolicy?: new () => IdleReadinessPolicy;
   installWorldIdentity(bot: Bot): unknown;
+  readWorldIdentity?(bot: Bot): WorldObservation & { revision: number };
   installBorrowedWaterNavigation?(bot: Bot, options: {
     passiveAscent(): boolean; isEnvironmentOwner(): boolean;
   }): () => void;

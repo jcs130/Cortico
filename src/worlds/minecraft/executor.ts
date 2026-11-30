@@ -25,7 +25,7 @@ import {
   DIRECTIONS, DIRECTION_ZH, ESCAPE_SAFE_GAP, bodyInWater, findEscapeCell, hazardTouch,
   hazardsWithin, headInWater, nearestHazard, WATER_BLOCKS, wetNote, type Direction, type HazardCell,
 } from './terrain.ts';
-import { NEAR_DEFAULT, type Expectation, type QueueMode, type SkillCall } from './skills.ts';
+import { countsAsGameplayWork, NEAR_DEFAULT, type Expectation, type QueueMode, type SkillCall } from './skills.ts';
 import { isGravityBlock, isSpawnAnchorBlock } from './policy.ts';
 import { PLAYER_SLOTS, precheckSteps, renderPrecheckNotes, type PrecheckDeps } from './precheck.ts';
 import { normalizeDimension } from './escape.ts';
@@ -1475,6 +1475,12 @@ export class Executor {
   get currentTask(): { id: number; label: string; elapsedMs: number } | null {
     const t = this.task;
     return t ? { id: t.id, label: labelOf(t), elapsedMs: Date.now() - t.startedAt } : null;
+  }
+
+  get hasGameplayWork(): boolean {
+    return this.task?.steps.some(countsAsGameplayWork) === true
+      || this.frozen?.steps.some(countsAsGameplayWork) === true
+      || this.queue.some(task => task.steps.some(countsAsGameplayWork));
   }
 
   status(): QueueStatus {

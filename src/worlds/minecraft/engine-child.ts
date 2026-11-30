@@ -111,6 +111,7 @@ const host: WorldHost = {
       note: {
         kind: 'arm-deferred',
         type: e.type,
+        ...(e.origin !== undefined ? { origin: e.origin } : {}),
         ...(e.senderKey !== undefined ? { senderKey: e.senderKey } : {}),
         ...(e.meta !== undefined ? { meta: e.meta } : {}),
         ...(e.tags !== undefined ? { tags: e.tags } : {}),

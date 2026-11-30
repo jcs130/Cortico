@@ -4,7 +4,7 @@
  */
 import type { LogNote } from '../../core/ipc-logger.ts';
 import type {
-  CognitionRequest, CognitionResult, EventEnvelope, EventTag, LLMUsage, WorldWebUiDecl,
+  CognitionRequest, CognitionResult, EventEnvelope, EventOrigin, EventTag, LLMUsage, WorldWebUiDecl,
   PushOptions, TriggerMode,
 } from '../../core/types.ts';
 import type { Language } from '../../core/language.ts';
@@ -82,6 +82,7 @@ export type EngineNote =
   | {
       kind: 'arm-deferred';
       type: string;
+      origin?: EventOrigin;
       senderKey?: string;
       meta?: Record<string, unknown>;
       tags?: readonly EventTag[];
