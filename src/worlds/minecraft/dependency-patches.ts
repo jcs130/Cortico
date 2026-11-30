@@ -140,6 +140,14 @@ function applySourcePatch(patch: SourcePatch, source: string): string {
 
 function patchFor(filename: string): SourcePatch | undefined {
   const path = filename.replaceAll('\\', '/');
+  if (process.env.CORTICO_MINECRAFT_VIEWER_LOOPBACK === '1' && path.endsWith('/node_modules/prismarine-viewer/lib/mineflayer.js')) {
+    return {
+      pkg: 'prismarine-viewer', file: 'lib/mineflayer.js', edits: [
+        { find: 'http.listen(port, () => {', replace: "http.listen(port, '127.0.0.1', () => {" },
+        { find: 'web server running on *:', replace: 'web server running on 127.0.0.1:' },
+      ],
+    };
+  }
   return PATCHES.find((p) => path.endsWith(`/node_modules/${p.pkg}/${p.file}`));
 }
 
