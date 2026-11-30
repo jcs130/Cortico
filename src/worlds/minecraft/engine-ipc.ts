@@ -9,6 +9,7 @@ import type {
 } from '../../core/types.ts';
 import type { Language } from '../../core/language.ts';
 import type { MinecraftConfigSection } from './config.ts';
+import type { ViewerPhase } from './viewer-activity.ts';
 
 /** 构造引擎子进程 World 的一次性参数。 */
 export interface EngineInit {
@@ -53,6 +54,7 @@ export type EngineCast =
   | { kind: 'config'; cfg: MinecraftConfigSection }
   /** 主进程可选宿主能力的当前状态；子进程据此提供或移除对应句柄。 */
   | { kind: 'caps'; cognition: boolean }
+  | { kind: 'viewer-phase'; phase: ViewerPhase }
   | { kind: 'cancel-voice'; id: number };
 
 export interface VoiceBlobReply { b64: string; mime: string }

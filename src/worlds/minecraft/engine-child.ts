@@ -269,6 +269,10 @@ process.on('message', (msg: MainToChild) => {
     return;
   }
   const cast = msg.cast;
+  if (cast.kind === 'viewer-phase') {
+    mod?.onViewerPhase(cast.phase);
+    return;
+  }
   if (cast.kind === 'cancel-voice') {
     voiceCalls.get(cast.id)?.abort(new Error('Voice request cancelled by the host'));
     return;

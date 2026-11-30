@@ -7,6 +7,7 @@
  * worlds.vtuber.delayedSources 可延迟 vtuber 侧投递，避免画面先行。
  */
 import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+import type { EventEmitter } from 'node:events';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
@@ -23,6 +24,7 @@ import { Bridge } from './bridge.ts';
 import { serverLoginSetup } from './server-login.ts';
 import { randomUUID } from 'node:crypto';
 import { loadConnectedServices, type VoiceBlob } from './connected-services.ts';
+import { viewerAdmission, viewerBody, viewerPhase, viewerTaskReport, type ViewerPhase } from './viewer-activity.ts';
 import { createConnectedWorker } from './connected-worker.ts';
 import { SkillBlocked } from './skill-context.ts';
 import {
@@ -5276,7 +5278,12 @@ export class MinecraftWorld implements World {
     // 解析结果与她写的不一致就明说:被静默吃掉的参数是这条链上最贵的一类失败
     const notes = parsed.notes?.map(parseNoteText) ?? [];
     // 原文一并交过去:受理回执只回念解析+冻结之后与她所写不同的那几个字段
-    const accepted = this.executor.submit(parsed.steps, mode.mode, args.steps, onAdmission);
+    const accepted = this.executor.submit(parsed.steps, mode.mode, args.steps, id => {
+      onAdmission?.(id);
+      if (this.connectedServices?.profile.viewerAssetsDir) {
+        this.publishViewerActivity(viewerAdmission(id, parsed.steps, new Date().toISOString()));
+      }
+    });
     // 受理回执附当前队列状态，与结局回执和世界快照共用渲染。
     const queue = renderQueue(this.executor.status());
     return this.toolLog(
@@ -6075,6 +6082,31 @@ export class MinecraftWorld implements World {
     });
   }
 
+  onViewerPhase(phase: ViewerPhase): void {
+    this.publishViewerActivity(viewerPhase(phase));
+  }
+
+  private publishViewerActivity(record: object | null): void {
+    if (!record || !this.connectedServices?.profile.viewerAssetsDir) return;
+    const bot = this.bridge?.bot;
+    if (!bot?.entity) return;
+    try { (bot as EventEmitter).emit('viewer:activity', record); } catch { /* Viewer listeners are outside execution. */ }
+  }
+
+  private lastViewerBody: { key: string; startedAt: string; sentAt: number } | null = null;
+
+  private publishViewerBody(): void {
+    if (!this.connectedServices?.profile.viewerAssetsDir || !this.executor) return;
+    const now = Date.now();
+    const record = viewerBody(this.executor.status(), now);
+    const key = JSON.stringify([this.connectionGeneration, record.title, record.text]);
+    const previous = this.lastViewerBody;
+    if (previous?.key === key && now - previous.sentAt < 4_000) return;
+    if (previous?.key === key) record.at = previous.startedAt;
+    this.lastViewerBody = { key, startedAt: record.at, sentAt: now };
+    this.publishViewerActivity(record);
+  }
+
   private worldTick(): void {
     if (this.voice) {
       this.voice.sync();
@@ -6086,6 +6118,7 @@ export class MinecraftWorld implements World {
     void this.syncManagedServerLifecycle();
     const bot = this.bridge?.bot;
     if (!bot?.entity || !this.host) return;
+    this.publishViewerBody();
     this.observeBodyControl();
     const time = bot.time?.timeOfDay ?? 0;
     if (this.lastTickTime !== null) {
@@ -6676,6 +6709,9 @@ export class MinecraftWorld implements World {
    */
   private onTaskReport(r: TaskReport): void {
     this.worker?.onTaskReport(r);
+    if (this.connectedServices?.profile.viewerAssetsDir) {
+      this.publishViewerActivity(viewerTaskReport(r, new Date().toISOString()));
+    }
     // 反射汇报里已经写明了掉血的来由,紧接着的掉血播报就是复述
     if (r.kind === 'reflex' && r.hurt) this.lastReflexHurtAt = Date.now();
     if (r.kind === 'reflex') {

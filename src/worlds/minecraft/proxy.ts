@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
   World,
+  RunPhase,
   WorldHost,
   WorldWebUiDecl,
   StoragePart,
@@ -93,6 +94,12 @@ export class MinecraftWorldProxy implements World {
 
   constructor(private readonly opts: MinecraftWorldOptions) {
     this.serviceTools = connectedServicesToolDecls(opts.cfg);
+  }
+
+  onRunPhase({ state, round, enteredAt }: RunPhase): void {
+    if (this.opts.cfg.connectedServicesProfileFile) {
+      this.cast({ kind: 'viewer-phase', phase: { state, round, enteredAt } });
+    }
   }
 
   /**
