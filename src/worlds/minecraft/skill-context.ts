@@ -157,6 +157,7 @@ export type ResourcePlacementPreview = (item: string) => { ok: boolean; reason?:
 
 export interface SkillContext {
   playerVisionOnly?: boolean;
+  menuAction?: import('./connected-services.ts').ConnectedMenuPort;
   sendPlayerChat?: (text: string) => string;
   swimToBank?: import('./connected-services.ts').BorrowedWaterRecovery;
   readWaterStatus?: import('./connected-services.ts').BorrowedWaterReader;

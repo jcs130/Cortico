@@ -64,6 +64,8 @@ export function describeSkill(c: SkillCall, heldItem?: string | null): string {
     ? `(${c.tool === 'fastest' ? '最快工具' : `指定${zhName(c.tool)}`})`
     : '';
   switch (c.skill) {
+    case 'menu_click': return `点服务端菜单 #${c.windowId} 第 ${c.slot} 格`;
+    case 'menu_close': return `关闭服务端菜单 #${c.windowId}`;
     case 'goto': {
       const where = c.groundY ? `(${c.at[0]},${c.at[2]}) 的地表` : `坐标 ${anchorsText([c.at])}`;
       const dimension = c.dimension ? `[${zhDimension(c.dimension)}] ` : '';

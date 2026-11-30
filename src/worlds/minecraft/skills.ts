@@ -129,6 +129,7 @@ export type SkillCall = StepBounds & (
   | { skill: 'stow'; item: string; count: number; pick?: string }
   | { skill: 'take'; item?: string; count?: number; at?: Anchor; all?: true; pick?: string }
   | { skill: 'chat'; text: string }
+  | import('./connected-services.ts').ConnectedMenuAction
   | {
       skill: 'use';
       item?: string;
@@ -183,6 +184,18 @@ function intIn(v: unknown, lo: number, hi: number, fallback: number): number | n
   if (typeof v !== 'number' || !Number.isFinite(v)) return null;
   const n = Math.floor(v);
   return n >= lo && n <= hi ? n : null;
+}
+
+function parseConnectedMenu(c: Record<string, unknown>, at: string): ParseResult {
+  const { windowId, slot } = c;
+  if (typeof windowId !== 'number' || !Number.isInteger(windowId) || windowId < 1 || windowId > 255) {
+    return { error: `${at} 需要 mc_command action:window 刚读到的 windowId（1–255 的整数）` };
+  }
+  if (c.skill === 'menu_close') return { step: { skill: 'menu_close', windowId } };
+  if (typeof slot !== 'number' || !Number.isInteger(slot) || slot < 0 || slot > 255) {
+    return { error: `${at} menu_click 要指定已读菜单格的整数 slot（0–255）` };
+  }
+  return { step: { skill: 'menu_click', windowId, slot } };
 }
 
 /**
@@ -1508,6 +1521,19 @@ const SKILLS: readonly SkillSpec[] = [
     doc: '{"skill":"chat","text":"..."}                    游戏内说话',
     parse: parseChat,
     fields: [{ key: 'text', kind: 'string', required: true }],
+  },
+  {
+    name: 'menu_click',
+    doc: '{"skill":"menu_click","windowId":1,"slot":13}  点击刚由 mc_command action:window 读到的服务端菜单格；花费和交易格会拒绝。',
+    parse: parseConnectedMenu,
+    fields: [{ key: 'windowId', kind: 'opaque', required: true, schema: { type: 'integer', minimum: 1, maximum: 255 } },
+      { key: 'slot', kind: 'opaque', required: true, schema: { type: 'integer', minimum: 0, maximum: 255 } }],
+  },
+  {
+    name: 'menu_close',
+    doc: '{"skill":"menu_close","windowId":1}  关闭刚读到的服务端菜单。',
+    parse: parseConnectedMenu,
+    fields: [{ key: 'windowId', kind: 'opaque', required: true, schema: { type: 'integer', minimum: 1, maximum: 255 } }],
   },
 ];
 

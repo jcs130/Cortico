@@ -658,6 +658,11 @@ async function runSkill(bot: Bot, call: SkillCall, ctx: SkillContext): Promise<s
     case 'lead': return skillLead(bot, call, ctx);
     case 'stow': return skillStow(bot, call, ctx);
     case 'take': return withBlueprintGain(bot, ctx, () => skillTake(bot, call, ctx));
+    case 'menu_click':
+    case 'menu_close': {
+      if (!ctx.menuAction) throw new SkillBlocked('当前服务器未加载菜单操作。');
+      return ctx.menuAction(bot, call, ctx);
+    }
     case 'chat': {
       if (ctx.sendPlayerChat) return ctx.sendPlayerChat(call.text);
       bot.chat(call.text);
@@ -1309,6 +1314,7 @@ interface ExecutorOptions {
   getBot: () => Bot | null;
   playerVisionOnly?: boolean;
   sendPlayerChat?: SkillContext['sendPlayerChat'];
+  menuAction?: SkillContext['menuAction'];
   swimToBank?: SkillContext['swimToBank'];
   readWaterStatus?: SkillContext['readWaterStatus'];
   readWaterlineSupport?: SkillContext['readWaterlineSupport'];
@@ -2632,6 +2638,7 @@ export class Executor {
     const ctx: SkillContext = {
       playerVisionOnly: this.opts.playerVisionOnly,
       sendPlayerChat: this.opts.sendPlayerChat,
+      menuAction: this.opts.menuAction,
       swimToBank: this.opts.swimToBank,
       readWaterStatus: this.opts.readWaterStatus,
       readWaterlineSupport: this.opts.readWaterlineSupport,
