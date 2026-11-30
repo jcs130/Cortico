@@ -13,9 +13,15 @@ type VoiceDelivery = {
   channel: 'public' | 'private'; to?: string; text: string; callId?: string;
   boundary: 'client-transport'; recipientRead: 'unknown'; publicSpeechArtifactId?: string;
 };
+type WaterRecoveryPosition = { x: number; y: number; z: number };
 export type BorrowedWaterRecovery = (bot: Bot, options: {
   aborted(): boolean; taskId?: number; maxDurationMs?: number;
-}) => Promise<{ outcome: 'arrived' | 'unavailable' | 'blocked' | 'aborted'; reason: string | null }>;
+}) => Promise<{
+  outcome: 'arrived' | 'unavailable' | 'blocked' | 'aborted'; reason: string | null;
+  from?: WaterRecoveryPosition | null; position?: WaterRecoveryPosition | null;
+  failedSegments?: ReadonlyArray<{ from: [number, number, number]; to: [number, number, number];
+    position: WaterRecoveryPosition; reason: 'no_progress' }>;
+}>;
 export type BorrowedUnwedge = (bot: Bot, options: { aborted(): boolean; taskId?: number }) => Promise<number>;
 interface ConnectedProfile {
   host: string; port: number; username: string; version: string;

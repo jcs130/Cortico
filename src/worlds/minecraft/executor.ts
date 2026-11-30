@@ -484,6 +484,9 @@ async function tryWaterBank(bot: Bot, ctx: SkillContext) {
     checkAbort(ctx);
     if (result.outcome === 'aborted') throw new Aborted(ctx.abortedBy?.() ?? null);
     if (result.outcome === 'blocked') {
+      ctx.diag?.write({ lane: 'path', event: 'swim-bank-blocked', taskId: ctx.taskId,
+        msg: '沿水路登岸受阻', data: { reason: result.reason, from: result.from,
+          position: result.position, failedSegments: result.failedSegments } });
       throw new SkillBlocked(`沿水路登岸受阻(${result.reason});${surfaceStateText(bot)}`);
     }
     return result;
