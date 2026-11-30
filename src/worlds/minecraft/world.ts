@@ -23,7 +23,7 @@ import { nowIso, SYSTEM_TIMEZONE, readTextFile } from '../../core/util.ts';
 import { Bridge } from './bridge.ts';
 import { serverLoginSetup } from './server-login.ts';
 import { randomUUID } from 'node:crypto';
-import { loadConnectedServices, type VoiceBlob } from './connected-services.ts';
+import { loadConnectedServices, loadConnectedViewerSdk, type VoiceBlob } from './connected-services.ts';
 import { viewerAdmission, viewerBody, viewerPhase, viewerTaskReport, type ViewerPhase } from './viewer-activity.ts';
 import { observedBlockAt } from './player-observation.ts';
 import { createConnectedWorker } from './connected-worker.ts';
@@ -3709,6 +3709,12 @@ export class MinecraftWorld implements World {
     const serverLoginFile = this.cfg.serverLoginFile;
     const serverLogin = serverLoginFile === undefined || serverLoginFile === '' ? undefined : await serverLoginSetup(serverLoginFile);
     const services = loadConnectedServices(this.cfg);
+    const viewerSdk = services?.viewerSdkUrl
+      ? await loadConnectedViewerSdk(services.viewerSdkUrl).catch(error => {
+        host.log.warn('观战 SDK 加载失败', { error: String(error) });
+        return undefined;
+      })
+      : undefined;
     this.connectedServices = services;
     const svcConfig = services?.profile.simpleVoiceChat;
     if (svcConfig?.enabled && services) {
@@ -3767,10 +3773,10 @@ export class MinecraftWorld implements World {
       playerVisionOnly: this.cfg.playerVisionOnly,
       swimToBank: services?.sdk.swimBorrowedBodyToBank,
       safeUnwedge: services?.sdk.unwedgeBorrowedBody,
-      viewerCraft: services?.profile.viewerAssetsDir && services.sdk.beginViewerInteraction && services.sdk.finishViewerInteraction
+      viewerCraft: viewerSdk?.beginViewerInteraction && viewerSdk.finishViewerInteraction
         ? {
-            beginViewerInteraction: services.sdk.beginViewerInteraction,
-            finishViewerInteraction: services.sdk.finishViewerInteraction,
+            beginViewerInteraction: viewerSdk.beginViewerInteraction,
+            finishViewerInteraction: viewerSdk.finishViewerInteraction,
           }
         : undefined,
       sendPlayerChat: this.voice ? text => {
@@ -3931,8 +3937,9 @@ export class MinecraftWorld implements World {
         }) : undefined,
       attachViewer: services?.profile.viewerAssetsDir ? async (bot, signal) => {
         if (!this.servicesTargetMatches()) throw new Error('Viewer profile does not match the current connection');
+        if (!viewerSdk) throw new Error('Minecraft connected viewer SDK could not be loaded');
         const profile = services.profile;
-        return services.sdk.attachConnectedViewer(bot, {
+        return viewerSdk.attachConnectedViewer(bot, {
           port: this.cfg.viewerPort, assetsDir: profile.viewerAssetsDir!, maxSessions: profile.viewerMaxSessions,
           remoteTextures: profile.remoteTextures, speakerName: profile.viewerSpeakerName,
           speechSourceId: this.cfg.viewerSpeechSourceId?.trim() || profile.viewerSpeechSourceId,

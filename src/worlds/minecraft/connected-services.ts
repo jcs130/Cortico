@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import { isAbsolute, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import type { Bot } from 'mineflayer';
 import type { ToolDef } from '../../core/types.ts';
 import type { MinecraftConfigSection } from './config.ts';
@@ -37,7 +38,15 @@ interface ConnectedProfile {
   simpleVoiceChat?: { enabled: boolean };
 }
 
-interface ServicesSdk extends Partial<ViewerCraftHooks> {
+interface ViewerSdk extends Partial<ViewerCraftHooks> {
+  attachConnectedViewer(bot: Bot, options: {
+    port: number; assetsDir: string; maxSessions?: number; remoteTextures?: boolean;
+    speakerName?: string; speechSourceId?: string; performanceBridge?: ConnectedProfile['performanceBridge'];
+    signal: AbortSignal;
+  }): Promise<{ url: string; close(): Promise<void> }>;
+}
+
+interface ServicesSdk {
   readonly SIMPLE_VOICE_CHAT_TOOL: Declaration;
   readonly MINECRAFT_CHAT_TOOL: Declaration;
   installWorldIdentity(bot: Bot): unknown;
@@ -46,11 +55,6 @@ interface ServicesSdk extends Partial<ViewerCraftHooks> {
   }): () => void;
   swimBorrowedBodyToBank?: BorrowedWaterRecovery;
   unwedgeBorrowedBody?: BorrowedUnwedge;
-  attachConnectedViewer(bot: Bot, options: {
-    port: number; assetsDir: string; maxSessions?: number; remoteTextures?: boolean;
-    speakerName?: string; speechSourceId?: string; performanceBridge?: ConnectedProfile['performanceBridge'];
-    signal: AbortSignal;
-  }): Promise<{ url: string; close(): Promise<void> }>;
   createBorrowedSimpleVoiceChat(options: {
     config(): NonNullable<ConnectedProfile['simpleVoiceChat']>;
     currentBot(): Bot | null;
@@ -71,7 +75,9 @@ interface ServicesSdk extends Partial<ViewerCraftHooks> {
   chatDeliveryMessage(text: string): Pick<VoiceDelivery, 'channel' | 'text' | 'to'> | null;
 }
 
-export function loadConnectedServices(cfg: MinecraftConfigSection): { profile: ConnectedProfile; sdk: ServicesSdk } | undefined {
+export function loadConnectedServices(cfg: MinecraftConfigSection): {
+  profile: ConnectedProfile; sdk: ServicesSdk; viewerSdkUrl?: string;
+} | undefined {
   const file = cfg.connectedServicesProfileFile;
   if (!file) return undefined;
   if (!isAbsolute(file)) throw new Error('Minecraft connectedServicesProfileFile must be an absolute path');
@@ -86,7 +92,15 @@ export function loadConnectedServices(cfg: MinecraftConfigSection): { profile: C
     throw new Error('Minecraft connected services profile does not match the selected server, account and version');
   }
   const sdk = sdkRequire('agent-mc-world/extension') as ServicesSdk;
-  return { profile, sdk };
+  const viewerSdkUrl = profile.viewerAssetsDir
+    ? pathToFileURL(sdkRequire.resolve('agent-mc-world/extension')).href
+    : undefined;
+  return { profile, sdk, viewerSdkUrl };
+}
+
+/** The viewer imports its presentation state as ESM; publish to that same module instance. */
+export async function loadConnectedViewerSdk(url: string): Promise<ViewerSdk> {
+  return await import(url) as ViewerSdk;
 }
 
 export function connectedServicesToolDecls(cfg: MinecraftConfigSection): readonly Declaration[] {
