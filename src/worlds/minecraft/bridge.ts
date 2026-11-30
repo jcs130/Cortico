@@ -23,10 +23,12 @@ import { installTreadWater } from './travel.ts';
 import { trackMaps } from './map-view.ts';
 import { trackDamageSources } from './damage-source.ts';
 import { errorFailure, kickFailure, type LinkState, type LinkTarget } from './link.ts';
+import type { ServerLoginSetup } from './server-login.ts';
 
 interface BridgeOptions extends LinkTarget {
   /** prismarine-viewer 网页端口;0=不开 viewer */
   viewerPort: number;
+  serverLogin?: ServerLoginSetup;
   log: Logger;
   /** World 日志;不给就不记(合成与放置的包流走它) */
   diag?: MinecraftLog;
@@ -195,6 +197,8 @@ export class Bridge {
   private target: LinkTarget;
   /** 当前这代连接已 spawn */
   private spawned = false;
+  private loginSession: ReturnType<ServerLoginSetup['install']> | undefined;
+  private loginCredential: string | null = null;
   /** 当前这代连接收到的最后一个错误;断开时与断开理由一起成为失败原因 */
   private lastError: Error | null = null;
   private failure: string | null = null;
@@ -213,7 +217,7 @@ export class Bridge {
   get link(): LinkState {
     const phase = !this.started
       ? 'stopped'
-      : this.spawned && this._bot !== null
+      : this.spawned && this.bot !== null
         ? 'online'
         : this.reconnectTimer !== null
           ? 'retrying'
@@ -228,7 +232,15 @@ export class Bridge {
 
   /** 当前连接的 bot;未连接或重连中为 null。 */
   get bot(): mineflayer.Bot | null {
-    return this._bot;
+    return this.awaitingServerLogin ? null : this._bot;
+  }
+
+  get awaitingServerLogin(): boolean {
+    return this.opts.serverLogin !== undefined && (!this.spawned || this.loginSession?.status().stage !== 'confirmed');
+  }
+
+  isServerLoginEcho(text: string): boolean {
+    return this.loginCredential !== null && text.includes(this.loginCredential);
   }
 
   /** 登录后收到窗口 0 的 window_items 才将空物品栏视为真实状态。 */
@@ -237,7 +249,8 @@ export class Bridge {
   }
 
   get connected(): boolean {
-    return this._bot !== null && (this._bot as unknown as { entity?: unknown }).entity !== undefined;
+    const bot = this.bot;
+    return bot !== null && (bot as unknown as { entity?: unknown }).entity !== undefined;
   }
 
   /** 连接生命周期已启用；不要求当前已经完成登录。 */
@@ -297,6 +310,8 @@ export class Bridge {
     const bot = this._bot;
     this._bot = null;
     this.spawned = false;
+    this.loginSession = undefined;
+    this.loginCredential = null;
     this.lastError = null;
     this.failure = null;
     this._invSynced = false;
@@ -347,7 +362,9 @@ export class Bridge {
     log.info(`minecraft 连接 ${host}:${port} as ${username} (${version})`);
     let bot: mineflayer.Bot;
     try {
-      bot = mineflayer.createBot({ host, port, username, version, auth: 'offline' });
+      bot = mineflayer.createBot({ host, port, username, version, auth: 'offline',
+        ...(this.opts.serverLogin ? { logErrors: false, hideErrors: true } : {}),
+      });
     } catch (err) {
       log.warn(`createBot 失败: ${(err as Error).message}`);
       this.failure = errorFailure(err as Error);
@@ -371,8 +388,13 @@ export class Bridge {
       },
     );
 
-    bot.once('spawn', () => {
-      if (this.stopped || this._bot !== bot || this.generation !== gen) return;
+    const current = () => !this.stopped && this._bot === bot && this.generation === gen;
+    let spawnSeen = false;
+    const serverLogin = this.opts.serverLogin;
+    let login: ReturnType<ServerLoginSetup['install']> | undefined;
+    let loginRejected = false;
+    const activate = () => {
+      if (!current() || this.spawned || !spawnSeen || (serverLogin && login?.status().stage !== 'confirmed')) return;
       this.reconnectAttempt = 0;
       this.refusedStreak = 0;
       this.spawned = true;
@@ -382,15 +404,29 @@ export class Bridge {
       /** spawn 在死亡重生时也触发，连接装配使用 once；持续监听处理同连接重生。 */
       /** respawn 包也用于维度切换，不能单独识别死亡重生。 */
       bot.on('spawn', () => {
-        if (this.stopped || this._bot !== bot || this.generation !== gen) return;
+        if (!current() || this.awaitingServerLogin) return;
         this.opts.onRespawn?.();
       });
+    };
+    bot.once('spawn', () => {
+      spawnSeen = true;
+      activate();
     });
 
     const onGone = (reason: string, failure: string) => {
       if (this._bot !== bot || this.generation !== gen) return;
+      if (loginRejected) {
+        this.started = false;
+        this.stopped = true;
+        reason = failure = '服务器登录未通过，请核对账号绑定后重新连接';
+      }
+      if (this.isServerLoginEcho(reason) || this.isServerLoginEcho(failure)) {
+        reason = failure = '服务器登录连接已断开';
+      }
       this._bot = null;
       this.spawned = false;
+      this.loginSession = undefined;
+      this.loginCredential = null;
       this.failure = failure;
       this._invSynced = false;
       this.viewer = null;
@@ -404,10 +440,48 @@ export class Bridge {
     bot.once('end', (reason) => onGone(String(reason), errorFailure(this.lastError, String(reason))));
     bot.once('kicked', (reason) => onGone(`kicked: ${JSON.stringify(reason)}`, kickFailure(reason)));
     bot.on('error', (err) => {
+      if (this.isServerLoginEcho(err.message)) return;
       log.warn(`minecraft 连接错误: ${err.message}`);
       if (this._bot === bot && this.generation === gen) this.lastError = err;
       this.noteConnectError(err);
     });
+    if (serverLogin) {
+      const finish = (reason: string, retry: boolean) => {
+        if (!current()) return;
+        if (!retry) {
+          this.started = false;
+          this.stopped = true;
+        }
+        onGone(reason, reason);
+        bot.end(reason);
+      };
+      login = serverLogin.install({
+        on: bot.on.bind(bot), off: bot.off.bind(bot), once: bot.once.bind(bot), _client: bot._client,
+        chat: (command) => {
+          if (!current()) return;
+          this.loginCredential = command.split(' ', 2)[1] ?? null;
+          bot.chat(command);
+        },
+      }, {
+        server: `${host}:${port}`, username, configFile: serverLogin.file, confirmation: 'plugin',
+        report: ({ status, reason }) => {
+          if (status === 'blocked' || reason === 'server-rejected') loginRejected = true;
+          // The SDK reports invalid configuration before returning its session.
+          queueMicrotask(() => {
+            if (!current() || login?.status().stage !== status) return;
+            if (status === 'confirmed') {
+              log.info('Minecraft 服务器登录已确认');
+              activate();
+            }
+            else if (status === 'blocked' || reason === 'server-rejected') finish('服务器登录未通过，请核对账号绑定后重新连接', false);
+            else if (status === 'retrying' || status === 'required') finish('未收到有效的服务器登录确认', true);
+          });
+        },
+      });
+      this.loginSession = login;
+      this.bagFor(gen).register('server-login', login.stop);
+      if (login.status().stage === 'disabled') finish('服务器登录绑定未启用', false);
+    }
   }
 
   /** 连续 ECONNREFUSED 达到阈值时告警，并延长重连间隔。其他错误重置计数。 */

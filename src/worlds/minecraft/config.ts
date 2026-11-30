@@ -10,6 +10,8 @@ export const MINECRAFT_DEFAULTS = {
   /** 服务器地址(私服 dry-run 默认本机) */
   host: '127.0.0.1',
   port: 25565,
+  /** 可选的账号绑定文件，空时按原有方式进入服务器。 */
+  serverLoginFile: '',
   /** 游戏内用户名(offline 模式直接生效) */
   username: 'corti',
   /**
@@ -183,6 +185,7 @@ export interface MinecraftConfigSection {
   serverMode: MinecraftServerModeSetting;
   host: string;
   port: number;
+  serverLoginFile?: string;
   username: string;
   version: string;
   viewerPort: number;
@@ -250,6 +253,9 @@ export function minecraftConfigGroup(language: Language): ConfigGroup {
         },
         'worlds.minecraft.host': { type: 'string', title: t.hostTitle, 'x-hot': true },
         'worlds.minecraft.port': { type: 'integer', title: t.portTitle, minimum: 1, maximum: 65535, 'x-hot': true },
+        'worlds.minecraft.serverLoginFile': {
+          type: 'string', title: t.serverLoginFileTitle, description: t.serverLoginFileDescription, 'x-hot': false,
+        },
         'worlds.minecraft.username': {
           type: 'string', title: t.usernameTitle, 'x-hot': true,
           description: t.usernameDescription,

@@ -16,6 +16,7 @@ import { installPathfinderPerf, type SiteZone } from '../../../src/worlds/minecr
 import { MinecraftLog } from '../../../src/worlds/minecraft/log.ts';
 import { nullLogger } from '../../../src/core/util.ts';
 import { mapStateOf } from '../../../src/worlds/minecraft/map-view.ts';
+import type { ServerLoginSetup } from '../../../src/worlds/minecraft/server-login.ts';
 import { kickServer, type KickServer } from './kick-server.ts';
 
 // 禁垫区判在补丁装上的 getNeighbors 里;bridge 真跑时由 connect() 装
@@ -999,11 +1000,12 @@ describe('bridge 死亡重生通知', () => {
     createBotSpy.mockRestore();
   });
 
-  function rig(): { bridge: Bridge; events: string[]; bot: EventEmitter } {
+  function rig(serverLogin?: ServerLoginSetup): { bridge: Bridge; events: string[]; bot: EventEmitter } {
     const events: string[] = [];
     const bridge = new Bridge({
       host: '127.0.0.1', port: 25565, username: 'tester', version: '1.20.6', viewerPort: 0,
       log: nullLogger(),
+      serverLogin,
       onSpawn: () => events.push('spawn'),
       onRespawn: () => events.push('respawn'),
       onDisconnect: () => {},
@@ -1035,6 +1037,29 @@ describe('bridge 死亡重生通知', () => {
     await bridge.stop();
     bot.emit('spawn');
     expect(events).toEqual(['spawn']);
+  });
+
+  it('等服务器确认登录才暴露已出生的身体', async () => {
+    let stage = 'armed';
+    let confirm = () => {};
+    const { bridge, events, bot } = rig({
+      file: 'binding.json',
+      install: (_bot, { report }) => {
+        confirm = () => { stage = 'confirmed'; report({ status: stage, reason: null }); };
+        return { status: () => ({ stage }), stop: () => {} };
+      },
+    });
+    bot.emit('spawn');
+    expect(bridge.bot).toBeNull();
+    expect(bridge.link.phase).toBe('connecting');
+    expect(events).toEqual([]);
+
+    confirm();
+    await Promise.resolve();
+    expect(bridge.bot).toBe(bot);
+    expect(bridge.link.phase).toBe('online');
+    bot.emit('spawn');
+    expect(events).toEqual(['spawn', 'respawn']);
   });
 });
 

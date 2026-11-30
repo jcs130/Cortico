@@ -20,6 +20,7 @@ import { readMapId } from './item-facts.ts';
 import { Vec3 } from 'vec3';
 import { nowIso, SYSTEM_TIMEZONE, readTextFile } from '../../core/util.ts';
 import { Bridge } from './bridge.ts';
+import { serverLoginSetup } from './server-login.ts';
 import {
   REPEATED_QUERY_RECEIPT, RoundOnceGate, roundTokenOf,
 } from './round.ts';
@@ -3679,6 +3680,8 @@ export class MinecraftWorld implements World {
   }
 
   async start(host: WorldHost): Promise<void> {
+    const serverLoginFile = this.cfg.serverLoginFile;
+    const serverLogin = serverLoginFile === undefined || serverLoginFile === '' ? undefined : await serverLoginSetup(serverLoginFile);
     this.host = host;
     this.shuttingDown = false; // 重新启用同一个实例时要把收摊闸放开
     const log = host.log;
@@ -3828,6 +3831,7 @@ export class MinecraftWorld implements World {
     this.bridge = new Bridge({
       ...this.appliedTarget,
       viewerPort: this.cfg.viewerPort,
+      serverLogin,
       log,
       diag: this.diag,
       shuttingDown: () => this.shuttingDown,
@@ -3968,7 +3972,12 @@ export class MinecraftWorld implements World {
       },
       mc_escape: async () => this.toolLog('mc_escape', {}, await this.doEscape()),
     };
-    return MINECRAFT_TOOL_DECLS.map((decl) => ({ ...decl, handler: handlers[decl.name] }));
+    return MINECRAFT_TOOL_DECLS.map((decl) => ({
+      ...decl,
+      handler: async (args, ctx) => this.bridge?.awaitingServerLogin
+        ? { text: '服务器登录尚未确认，游戏工具暂不可用。', failed: true }
+        : handlers[decl.name](args, ctx),
+    }));
   }
 
   /** 一轮一答闸的账(见 round.ts);三个只读原语共用一本,各占一格 */
@@ -5576,6 +5585,7 @@ export class MinecraftWorld implements World {
   private hookBotEvents(bot: any): void {
     if (this.hookedBots.has(bot)) return;
     this.hookedBots.add(bot);
+    const loginBridge = this.cfg.serverLoginFile ? this.bridge : null;
 
     // 爆炸仅写 diag，不投递成文事件。
     // 包里没有的半径、炸掉格数记 null,文案省掉那一段。
@@ -5650,6 +5660,7 @@ export class MinecraftWorld implements World {
 
     bot.on('chat', (username: string, message: string, _translate: unknown, jsonMsg: object) => {
       this.chatClaimed.add(jsonMsg);
+      if (loginBridge?.isServerLoginEcho(message)) return;
       if (username === this.chatName()) {
         // 自己说的话:落库存档,但不投递——拿自己的话叫醒自己没有意义
         this.emit('minecraft.chat', `[MC] ${username}: ${message}`, false, { deliver: false });
@@ -5660,6 +5671,7 @@ export class MinecraftWorld implements World {
     });
     bot.on('whisper', (username: string, message: string, _translate: unknown, jsonMsg: object) => {
       this.chatClaimed.add(jsonMsg);
+      if (loginBridge?.isServerLoginEcho(message)) return;
       if (username === this.chatName()) return;
       this.emit('minecraft.chat', `[MC 私聊] ${username}: ${message}`, true, undefined, username);
     });
@@ -5772,10 +5784,11 @@ export class MinecraftWorld implements World {
     });
     bot.on('title', (text: unknown) => {
       const t = String((text as { toString?(): string })?.toString?.() ?? text ?? '').trim();
-      if (t) this.emit('minecraft.event', `[Minecraft] 屏幕大字:${t}`, false);
+      if (t && !loginBridge?.isServerLoginEcho(t)) this.emit('minecraft.event', `[Minecraft] 屏幕大字:${t}`, false);
     });
     // 其他玩家的死亡广播与成就走系统消息;自己的死亡/聊天已有专报
     bot.on('message', (jsonMsg: { translate?: string; toString(): string }, position: string) => {
+      if (loginBridge?.isServerLoginEcho(jsonMsg?.toString() ?? '')) return;
       const key = String(jsonMsg?.translate ?? '');
       if (key === SET_SPAWN_TRANSLATE) {
         this.lastSetSpawnAt = Date.now();
