@@ -1185,6 +1185,26 @@ describe('toss / pickup 过滤 / 箱子', () => {
     expect(reports[0].text).toContain('往(2, 64, 0) 的箱子存了生鳕鱼×20');
     expect(reports[0].text).toContain('往(5, 64, 0) 的箱子存了生鳕鱼×30');
   });
+
+  it('stow 全部受阻时给出当前余量，只对普通垫脚料提示可选丢弃', async () => {
+    const { bot, inv, box } = chestBot({ inv: { cobblestone: 128, diamond_pickaxe: 1 }, throws: 'destination full' });
+    const { exec, reports } = makeExecutorOn(bot);
+    exec.submit([{ skill: 'stow', item: 'cobblestone', count: 64 }]);
+    await waitUntil(() => reports.length === 1, 8000);
+    expect(reports[0].kind).toBe('blocked');
+    expect(reports[0].text).toContain('背包还剩圆石×128');
+    expect(reports[0].text).toContain('先留够垫脚和施工用量');
+    expect(reports[0].text).toContain('cobblestone 可用 toss 明确数量');
+    expect(inv.get('cobblestone')).toBe(128);
+    expect(box.get('cobblestone')).toBeUndefined();
+
+    exec.submit([{ skill: 'stow', item: 'diamond_pickaxe', count: 1 }]);
+    await waitUntil(() => reports.length === 2, 8000);
+    expect(reports[1].kind).toBe('blocked');
+    expect(reports[1].text).toContain('背包还剩钻石镐×1');
+    expect(reports[1].text).not.toContain('toss');
+    expect(inv.get('diamond_pickaxe')).toBe(1);
+  });
 });
 
 describe('brew · 与 smelt 同构的下料点火就走', () => {

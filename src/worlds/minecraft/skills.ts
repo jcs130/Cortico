@@ -1463,7 +1463,7 @@ const SKILLS: readonly SkillSpec[] = [
   {
     name: 'toss',
     doc: `{"skill":"toss","item":"cobblestone","count":64} 扔掉。不写 at = 自己挑一个开阔方向抛出去,
-                                                 免得东西落回脚边又被自己捡回来
+                                                 窄处可能落在脚边。腾格时到空地再丢,丢完走开,核对剩余量。
 {"skill":"toss","item":"gold_ingot","at":[12,32,10]}
                                                  **朝那一格扔**:以物易物把金锭扔到猪灵脚边、
                                                  把东西放到指定的地方。最远约 8 格,远了先走近。

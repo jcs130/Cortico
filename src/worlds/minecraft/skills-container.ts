@@ -11,7 +11,7 @@ import {
   itemAsked, itemPredOf, lootNote, moveExactSlot, noSuchItem, playerInvIn, type InvItem,
   type InvPred,
 } from './inventory.ts';
-import { isSpawnAnchorBlock } from './policy.ts';
+import { FALLBACK_DEFAULTS, isSpawnAnchorBlock } from './policy.ts';
 import { roman, zhDimension, zhEnchant, zhName } from './names.ts';
 import { Aborted, SkillBlocked, SkillNoop, checkAbort, sleep, type SkillContext } from './skill-context.ts';
 import { AIR_NAMES, LIQUIDS, blockAtCell, cellKeyOf, cellText, dimensionOf, feetOf, resolveAt } from './cell-facts.ts';
@@ -445,6 +445,15 @@ export function chestPartnerCell(bot: Bot, cell: Cell): Cell | null {
   return d ? { x: cell.x + d.x, y: cell.y, z: cell.z + d.z } : null;
 }
 
+function stowRecovery(bot: Bot, item: string, pred: InvPred, pick?: string): string {
+  const left = invCount(bot, pred);
+  if (left === 0) return '';
+  const reserve = `背包还剩${itemAsked(item, pick)}×${left}。箱况变化后再试。`;
+  const basicMaterial = FALLBACK_DEFAULTS.scaffold.find(name => matchItemName(item, name));
+  if (!basicMaterial || pick !== undefined) return reserve;
+  return reserve + `若只是腾空格，先留够垫脚和施工用量。多出的 ${basicMaterial} 可用 toss 明确数量，从空地丢出后走开，再核对背包。`;
+}
+
 /**
  * 存进附近箱子。首选那口按 orderForStow 挑,相邻 stow 步并进同一次开窗;这一步的
  * 东西没存完就按同一顺序换下一口接着存,大箱子的另一半不重开。回执逐口报存了多少,
@@ -458,7 +467,10 @@ export async function skillStow(
   const have = invCount(bot, pred);
   if (have === 0) throw noSuchItem(bot, item, pick);
   const found = findContainers(bot, 32);
-  if (found.length === 0) throw noContainerNearby(bot, ctx);
+  if (found.length === 0) {
+    const reason = noContainerNearby(bot, ctx);
+    throw new SkillBlocked(reason.message, [...reason.scene, stowRecovery(bot, item, pred, pick)], reason.source);
+  }
   const ordered = orderForStow(found, ctx, bot, item);
   const want = Math.min(count, have);
   const show = new ShowPacer(ctx.showTempo?.() ?? null);
@@ -503,7 +515,10 @@ export async function skillStow(
     const tail = left > 0 ? `;还有${zhName(item)}×${left}没放下,32 格内找到的箱子都试过了` : '';
     text = `分 ${lines.length} 口箱子存,共存进${zhName(item)}×${stored}${tail}。${text}`;
   }
-  if (!anyOk) throw new SkillBlocked(text);
+  if (!anyOk) {
+    const recovery = stowRecovery(bot, item, pred, pick);
+    throw new SkillBlocked(text, recovery ? [recovery] : []);
+  }
   // 存进箱子的床同样离开了地面:重生点跟着作废,这一句不能省
   const anchor = isSpawnAnchorBlock(item) ? anchorInHandNote(bot, ctx, [zhName(item)], '存走') : '';
   return `${text}${anchor}`;
