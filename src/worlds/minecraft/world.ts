@@ -26,10 +26,13 @@ import { serverLoginSetup } from './server-login.ts';
 import { randomUUID } from 'node:crypto';
 import { loadConnectedServices, loadConnectedViewerSdk, type IdleReadinessPolicy, type VoiceBlob } from './connected-services.ts';
 import { createConnectedVisual } from './connected-visual.ts';
+import { backgroundMinecraftAnalysisEnabled, MINECRAFT_ANALYSIS_TOOL, MinecraftAnalysisJobs, type MinecraftAnalysisWork } from './analysis-jobs.ts';
+import { loadMinecraftAnalysisModel, type MinecraftAnalysisModel } from './analysis-model.ts';
 import { countsAsGameplayWork } from './skills.ts';
 import { viewerAdmission, viewerBody, viewerPhase, viewerTaskReport, type ViewerPhase } from './viewer-activity.ts';
 import { isTravelStep, type PerformanceActivity } from './performance-activity.ts';
 import { observedBlockAt } from './player-observation.ts';
+import { MAX_BLUEPRINT_PREVIEW_VOLUME, previewBlueprint } from './analysis-blueprint.ts';
 import { createConnectedWorker } from './connected-worker.ts';
 import { SkillBlocked } from './skill-context.ts';
 import {
@@ -89,7 +92,7 @@ import {
   type BodyOwnerKind,
 } from './body-lease.ts';
 import {
-  bearing, canSeeEntity, classifyEntity, dayNightTransition, hazardTouch, isRaining,
+  bearing, canSeeEntity, classifyEntity, dayNightTransition, hazardTouch, isNight, isRaining,
   droppedStackOf, narrateWorld, narrateWorldSegments, scanMatureCrops, snapshotFingerprint, snapshotFromBot,
   standCellsAround, worldDelta, DIRECTION_ZH,
   type BlockReader, type ItemStack, type WorldSnapshot,
@@ -2086,7 +2089,7 @@ export const MINECRAFT_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
     name: 'mc_scout',
     tags: ['read'],
     description:
-      'Queue a read-only trial of the same skills as mc_do: probe, plus goto/build/excavate/tunnel (always dry-run). Same queue and task events; does not change the world.',
+      'Append a read-only trial of probe/goto/build/excavate/tunnel to the body queue. For a detached blueprint preview use mc_analyze when available.',
     parameters: {
       type: 'object',
       properties: {
@@ -2095,8 +2098,7 @@ export const MINECRAFT_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
           description: SCOUT_SKILL_DOC,
           items: SCOUT_STEP_SCHEMA,
         },
-        // 同一条队列就是同一套三态:试算不该另有一份排队语义要记
-        queue: QUEUE_SCHEMA,
+        queue: { type: 'string', enum: ['append'], description: '只接在已有动作之后；省略也按 append。' },
       },
       required: ['steps'],
     },
@@ -2459,6 +2461,8 @@ export class MinecraftWorld implements World {
   private readonly voiceBlob: NonNullable<MinecraftWorldOptions['voiceBlob']>;
   private connectedServices?: ReturnType<typeof loadConnectedServices>;
   private connectedVisual?: ReturnType<typeof createConnectedVisual>;
+  private analysisJobs?: MinecraftAnalysisJobs;
+  private analysisModel?: MinecraftAnalysisModel;
   private idleInitiativePolicy?: IdleReadinessPolicy;
   private idleInitiativeScope: string | null = null;
   private idleInitiativePending: { at: number; valid: boolean } | null = null;
@@ -3756,6 +3760,30 @@ export class MinecraftWorld implements World {
       if (!bot || !viewerUrl || !world?.key) return null;
       return { bot, viewerUrl, scope: JSON.stringify([this.connectionGeneration, world.key, world.revision]) };
     });
+    if (services && backgroundMinecraftAnalysisEnabled(this.cfg)) {
+      try {
+        this.analysisModel = loadMinecraftAnalysisModel() ?? undefined;
+      } catch {
+        host.log.warn('Minecraft 分析模型配置不可用，保留蓝图预演。');
+      }
+      this.analysisJobs = new MinecraftAnalysisJobs(receipt => {
+        const target = this.host;
+        if (!target) return;
+        const { jobId, kind, status, acceptedAt, endedAt, scope } = receipt;
+        const meta = { jobId, kind, status, acceptedAt, endedAt, scope };
+        const text = '[只读分析 ' + jobId + ' · ' + kind + ' · ' + status + '] ' + (receipt.text ?? '');
+        if (status === 'cancelled' || status === 'stale') {
+          void target.pushEvent({
+            type: 'minecraft.analysis', source: this.id, ts: nowIso(this.timezone), origin: 'internal', text, meta,
+          }, { deliver: false }).catch(() => target.log.warn('Minecraft 分析终态归档失败', { jobId, kind, status }));
+        } else {
+          target.pushDeferred({
+            type: 'minecraft.analysis', senderKey: 'minecraft-analysis', origin: 'internal', meta,
+            render: () => this.analysisJobs?.read(jobId) ? text : null,
+          }, { trigger: 'debounce' });
+        }
+      });
+    }
     const svcConfig = services?.profile.simpleVoiceChat;
     if (svcConfig?.enabled && services) {
       this.voice = services.sdk.createBorrowedSimpleVoiceChat({
@@ -4021,6 +4049,7 @@ export class MinecraftWorld implements World {
       // 不单独触发投递,随下一批带上。
       onDisconnect: (reason, willReconnect, attempt) => {
         this.connectedVisual?.cancel();
+        this.analysisJobs?.cancelAll();
         this.worker?.onDisconnect();
         this.resetIdleInitiative();
         this.detachVoice();
@@ -4065,6 +4094,9 @@ export class MinecraftWorld implements World {
     this.shuttingDown = true;
     this.connectedVisual?.cancel();
     this.connectedVisual = undefined;
+    this.analysisJobs?.cancelAll();
+    this.analysisJobs = undefined;
+    this.analysisModel = undefined;
     this.resetIdleInitiative();
     this.idleInitiativePending = null;
     this.worker?.onDisconnect();
@@ -4182,7 +4214,121 @@ export class MinecraftWorld implements World {
       } });
     }
     if (this.worker) native.push(this.worker.tool);
-    return [...native, ...serviceTools, ...(this.connectedVisual?.tools(acceptsPng) ?? [])];
+    const vision = this.connectedVisual?.tools(acceptsPng) ?? [];
+    if (this.analysisJobs) {
+      serviceTools.push(this.analysisTool());
+      if (this.analysisModel) {
+        const index = vision.findIndex(tool => tool.name === 'mc_review_view');
+        if (index >= 0) {
+          vision[index] = {
+            ...vision[index],
+            handler: async (args, ctx) => this.submitAnalysis({ ...args, op: 'view' }, ctx),
+          };
+        }
+      }
+    }
+    return [...native, ...serviceTools, ...vision];
+  }
+
+
+  private latestAnalysisScope(): { bot: Bot; key: string } | null {
+    const bot = this.connectedObservationBot();
+    const world = bot && this.connectedServices?.sdk.readWorldIdentity?.(bot);
+    if (!bot || !world?.key) return null;
+    return { bot, key: JSON.stringify([this.connectionGeneration, world.key, world.revision]) };
+  }
+
+  private analysisTool(): ToolDef {
+    return { ...MINECRAFT_ANALYSIS_TOOL, handler: async (args, ctx) => this.submitAnalysis(args, ctx) };
+  }
+
+  private submitAnalysis(args: Record<string, unknown>, ctx: ToolCallContext): ToolOutcome {
+    const { op } = args;
+    const failed = (text: string): ToolOutcome => ({ text, failed: true });
+    const jobs = this.analysisJobs;
+    if (!jobs || ctx.signal?.aborted) return failed('后台分析当前不可用。');
+    const keys = (allowed: string[]) => Object.keys(args).every(key => key === 'op' || allowed.includes(key));
+    if (op === 'status' || op === 'cancel') {
+      if (!keys(['job_id']) || typeof args.job_id !== 'string' || args.job_id.length > 40) return failed('请给出原任务号 job_id。');
+      if (op === 'cancel') return jobs.cancel(args.job_id)
+        ? { text: '已请求取消 ' + args.job_id } : failed('该任务已结束或不属于本次连接。');
+      const receipt = jobs.read(args.job_id);
+      return receipt ? { text: JSON.stringify(receipt) } : failed('该任务不在本次连接的近期记录中。');
+    }
+    const scene = this.latestAnalysisScope();
+    if (!scene) return failed('游戏连接未就绪。');
+    const current = () => {
+      const next = this.latestAnalysisScope();
+      return next?.bot === scene.bot && next.key === scene.key;
+    };
+    let work: MinecraftAnalysisWork;
+    if (op === 'blueprint') {
+      const at = args.at;
+      if (!keys(['blueprint', 'at']) || typeof args.blueprint !== 'string'
+        || !Array.isArray(at) || at.length !== 3 || !at.every(n => Number.isSafeInteger(n) && Math.abs(n) <= 30_000_000)) {
+        return failed('蓝图预演需要已加载的 blueprint 键和绝对整数 at:[x,y,z]。');
+      }
+      const preview = this.prepareBlueprintPreview(args.blueprint, at as PositionXYZ);
+      if ('error' in preview) return failed(preview.error);
+      work = {
+        kind: 'blueprint', scope: preview.scope,
+        subject: args.blueprint.slice(0, 32) + '@' + at.join(','),
+        current: () => current() && preview.current(), run: preview.run,
+      };
+    } else if (op === 'view' || op === 'battle') {
+      const focus = args.focus;
+      if (!keys(op === 'view' ? ['focus', 'force_image'] : ['focus'])
+        || (focus !== undefined && (typeof focus !== 'string' || focus.length > 200))
+        || (args.force_image !== undefined && typeof args.force_image !== 'boolean')) {
+        return failed('focus 最长 200 字，force_image 只用于看图。');
+      }
+      const specialist = this.analysisModel;
+      if (!specialist) return failed('本机还未配置分析模型。可用 mc_observe 读取现场。');
+      const focusText = typeof focus === 'string' ? focus : undefined;
+      const forceImage = args.force_image === true;
+      const camera = this.connectedVisual;
+      const battle = op === 'battle' ? this.captureBattleFacts(scene.bot) : null;
+      work = {
+        kind: op, scope: scene.key, subject: JSON.stringify([forceImage, focusText ?? '']), current,
+        run: async signal => {
+          if (battle !== null) {
+            const answer = await specialist.reviewBattle({ facts: battle, focus: focusText }, signal);
+            if (answer.usage) this.host?.reportUsage(answer.usage, { model: specialist.battleModel, label: 'Minecraft 战况分析' });
+            return '取自提交时战况；即时战斗仍由现场动作与反射处理。\n' + answer.text;
+          }
+          if (!camera) throw new Error('观战相机当前不可用。');
+          const result = await camera.capture({ forceImage, signal });
+          if (result.status === 'skipped') return '拍摄跳过，未做视觉评估。' + result.text;
+          if (result.status === 'failed') throw new Error(result.text);
+          if (result.status !== 'captured') return result.text;
+          const answer = await specialist.reviewImage({ png: result.png, focus: focusText }, signal);
+          if (answer.usage) this.host?.reportUsage(answer.usage, { model: specialist.model, label: 'Minecraft 实景分析' });
+          const at = result.readout?.position;
+          const location = at ? ' 拍摄后位置 (' + at.map(n => n.toFixed(1)).join(', ') + ')。' : '';
+          return result.text + location + '\n' + answer.text;
+        },
+      };
+    } else {
+      return failed('请选择 view、blueprint、battle、status 或 cancel。');
+    }
+    const accepted = jobs.submit(work);
+    if ('error' in accepted) return failed(accepted.error);
+    return { text: '后台分析任务 ' + accepted.receipt.jobId
+      + (accepted.reused ? ' 已在进行；继续原行动。' : ' 已受理；继续原行动。结果将随事件送达。') };
+  }
+
+  private captureBattleFacts(bot: Bot): string {
+    const position = bot.entity.position;
+    const enemies = Object.values(bot.entities)
+      .filter(entity => entity !== bot.entity && classifyEntity(entity.type, entity.name) === 'hostile'
+        && entity.position.distanceTo(position) <= 24 && canSeeEntity(bot, entity))
+      .map(entity => ({ name: entity.name ?? 'unknown', distance: Math.round(entity.position.distanceTo(position)) }))
+      .sort((a, b) => a.distance - b.distance).slice(0, 8);
+    return JSON.stringify({
+      observedAt: new Date().toISOString(), health: bot.health, food: bot.food,
+      held: bot.heldItem?.name ?? null, combatActive: this.combat?.active === true,
+      visibleHostiles: enemies, occluded: 'unknown',
+    });
   }
 
   private connectedObservationBot(): Bot | null {
@@ -5274,6 +5420,44 @@ export class MinecraftWorld implements World {
       : '后台想那一档收工了,但 mc_blueprint 的 save 一次都没成(没有交稿)']);
   }
 
+  prepareBlueprintPreview(key: string, anchor: PositionXYZ):
+    { scope: string; current(): boolean; run(signal: AbortSignal): Promise<string> } | { error: string } {
+    const bot = this.readyDirectBody();
+    if (!bot || this.bridge?.awaitingServerLogin) return { error: '游戏暂未连接，无法预演现场' };
+    const design = this.blueprints.get(key);
+    if (!design) return { error: `未装载蓝图「${key}」` };
+    if (design.metrics.totalCells > MAX_BLUEPRINT_PREVIEW_VOLUME) {
+      return { error: `预演范围超过 ${MAX_BLUEPRINT_PREVIEW_VOLUME} 格，请先拆分蓝图` };
+    }
+    const generation = this.connectionGeneration;
+    const realm = this.realmKey();
+    const dimension = normalizeDimension(bot.game?.dimension);
+    const worldIdentity = this.connectedServices?.sdk.readWorldIdentity;
+    const world = worldIdentity?.(bot);
+    const versionId = design.versionId;
+    const current = () => {
+      if (this.readyDirectBody() !== bot || this.connectionGeneration !== generation
+        || normalizeDimension(bot.game?.dimension) !== dimension || this.blueprints.get(key)?.versionId !== versionId) {
+        return false;
+      }
+      const now = worldIdentity?.(bot);
+      return now?.key === world?.key && now?.revision === world?.revision;
+    };
+    const at: PositionXYZ = [...anchor];
+    const scope = JSON.stringify([realm, dimension, generation, world?.key ?? null, world?.revision ?? null, key, versionId, at]);
+    return { scope, current, run: (signal) => previewBlueprint({
+      key, versionId, anchor: at, blueprint: design.blueprint, plan: design.plan, current,
+      ...this.stockNow(),
+      readVisible(x, y, z) {
+        const block = observedBlockAt(bot, { x, y, z });
+        if (!block) return null;
+        const raw = typeof block.getProperties === 'function' ? block.getProperties() as Record<string, unknown> : {};
+        const props = Object.entries(raw).map(([prop, value]) => `${prop}=${String(value)}`).sort();
+        return props.length === 0 ? block.name : `${block.name}[${props.join(',')}]`;
+      },
+    }, signal) };
+  }
+
   /** 同键重出图时只带摘要与现场初探，不把满矩阵重新塞进上下文。 */
   private blueprintRevisionContext(key: string): string {
     const design = this.blueprints.get(key);
@@ -5399,7 +5583,10 @@ export class MinecraftWorld implements World {
     parse: (raw: unknown) => { steps: SkillCall[]; notes?: ParseNote[] } | { error: string },
     onAdmission?: (id: number) => void,
   ): string {
-    const mode = parseQueueMode(args.queue);
+    if (name === 'mc_scout' && args.queue !== undefined && args.queue !== 'append') {
+      return this.toolLog(name, args, '[mc_scout 失败] 试跑只接受 queue=append，已有动作继续。');
+    }
+    const mode = parseQueueMode(name === 'mc_scout' ? 'append' : args.queue);
     if ('error' in mode) return this.toolLog(name, args, `[${name} 失败] ${mode.error}`);
     const parsed = parse(args.steps);
     if ('error' in parsed) {
@@ -5492,6 +5679,7 @@ export class MinecraftWorld implements World {
    */
   private onRespawn(): void {
     this.connectedVisual?.cancel();
+    this.analysisJobs?.cancelAll();
     this.resetIdleInitiative();
     this.worker?.onSpawn();
     this.voice?.sync();
@@ -6181,6 +6369,7 @@ export class MinecraftWorld implements World {
     bot.on('death', () => {
       // death 是 terminal 边界：先撤掉旧技能、冻结任务、队列与 path goal，再记录/播报。
       this.connectedVisual?.cancel();
+      this.analysisJobs?.cancelAll();
       // CombatSession 自己随后收到同一事件，只负责释放身体，不得恢复这些旧任务。
       this.bodyLease.invalidate('death', Date.now());
       this.resetBodyOwners();
@@ -6395,7 +6584,9 @@ export class MinecraftWorld implements World {
       this.idleInitiativeScope = null;
       return;
     }
-    const policy = this.idleInitiativePolicy ??= new Policy();
+    const timing = process.env.CORTICO_MINECRAFT_SHORT_IDLE_CUE === '1'
+      ? { initialIdleMs: 35_000, retryAfterCueMs: 90_000 } : undefined;
+    const policy = this.idleInitiativePolicy ??= new Policy(timing);
     if (state.scope !== this.idleInitiativeScope || state.busy) {
       this.resetIdleInitiative();
       this.idleInitiativeScope = state.scope;
@@ -6403,7 +6594,7 @@ export class MinecraftWorld implements World {
     if (state.busy || !state.queueEmpty) return;
     // A deferred event can be dropped when the World is hidden. Release its slot after five minutes.
     if (this.idleInitiativePending && now - this.idleInitiativePending.at < 300_000) return;
-    if (now - this.lastIdleInitiativeDeliveredAt < 180_000) return;
+    if (now - this.lastIdleInitiativeDeliveredAt < (timing?.retryAfterCueMs ?? 180_000)) return;
     const kind = policy.sample({ nowMs: now, ready: true, busy: false });
     if (!kind) return;
     const pending = { at: now, valid: true };
@@ -6419,10 +6610,15 @@ export class MinecraftWorld implements World {
         this.lastIdleInitiativeDeliveredAt = at;
         const { x, y, z } = current.bot.entity.position;
         this.host?.log.info('Minecraft 身体空闲，交给主循环选择下一件事', { kind, scope: current.scope });
-        const options = this.connectedServices?.sdk.minecraftLifeTool
-          ? ' 想找新活动可查 mc_life。想建造可用 mc_blueprint，再用 mc_scout 试跑。' : '';
-        return `[Minecraft] 当前游戏身体和动作队列空闲。我在 (${Math.floor(x)}, ${Math.floor(y)}, ${Math.floor(z)})，`
-          + `生命 ${current.bot.health}。可以选择现在就能推进的一件事；若确实要休息或等待，保留具体恢复条件。${options}`;
+        const timeOfDay = current.bot.time?.timeOfDay;
+        const day = Number.isFinite(timeOfDay) ? (isNight(timeOfDay) ? '现在游戏里是夜晚。' : '现在游戏里是白天。') : '';
+        const options = this.connectedServices?.sdk.minecraftLifeTool ? ' 有需要可查 mc_life。' : '';
+        const recent = this.lastFinishedTask;
+        const recap = recent && at - recent.at < 180_000
+          ? ' 上一件实际结果：' + recent.text.split('\n', 1)[0].slice(0, 160) : '';
+        return '[Minecraft] 当前游戏身体和动作队列空闲。我在 (' + [x, y, z].map(Math.floor).join(', ') + ')，'
+          + '生命 ' + current.bot.health + '。' + day + recap
+          + ' 随当前目标选一个可直接做的步骤；若决定休息、等待或改天再做，给出实际恢复条件。' + options;
       },
     }, { trigger: 'debounce' });
   }

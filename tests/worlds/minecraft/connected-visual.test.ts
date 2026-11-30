@@ -75,6 +75,18 @@ describe('connected Minecraft observations', () => {
     expect(f.sdk.observeSpatial).toHaveBeenCalledTimes(1);
   });
 
+  it('lends the same capture to a separately routed image model without requiring a legacy tool receipt', async () => {
+    const f = fixture('assets');
+    await expect(f.adapter.capture({ forceImage: false })).resolves.toEqual({
+      status: 'captured', text: 'Observed first-person scene.', png: f.captured,
+    });
+    await expect(fixture().adapter.capture({ forceImage: true })).resolves.toMatchObject({
+      status: 'failed', reason: 'unavailable',
+    });
+    const signal = AbortSignal.abort();
+    await expect(f.adapter.capture({ forceImage: true, signal })).resolves.toMatchObject({ status: 'failed' });
+  });
+
   it('attaches the SDK’s PNG bytes only for an image-capable caller with a current scene', async () => {
     const f = fixture('assets');
     const review = f.tool('mc_review_view');

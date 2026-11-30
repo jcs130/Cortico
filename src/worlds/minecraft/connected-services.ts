@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module';
+import { backgroundMinecraftAnalysisEnabled, MINECRAFT_ANALYSIS_TOOL } from './analysis-jobs.ts';
 import { isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Bot } from 'mineflayer';
@@ -69,7 +70,7 @@ interface ServicesSdk {
   readonly SIMPLE_VOICE_CHAT_TOOL: Declaration;
   readonly MINECRAFT_CHAT_TOOL: Declaration;
   minecraftLifeTool?(): ToolDef;
-  IdleReadinessWakePolicy?: new () => IdleReadinessPolicy;
+  IdleReadinessWakePolicy?: new (options?: { initialIdleMs?: number; retryAfterCueMs?: number }) => IdleReadinessPolicy;
   installWorldIdentity(bot: Bot): unknown;
   readWorldIdentity?(bot: Bot): WorldObservation & { revision: number };
   readFallRecoverySurface?(bot: Bot): FallRecoverySurface | null;
@@ -140,10 +141,16 @@ export function connectedServicesToolDecls(cfg: MinecraftConfigSection): readonl
   const services = loadConnectedServices(cfg);
   if (!services) return [];
   const { sdk, knowledge, profile } = services;
+  const backgroundAnalysis = backgroundMinecraftAnalysisEnabled(cfg);
+  const visuals = connectedVisualToolDecls(services).map(tool => backgroundAnalysis
+    && process.env.CORTICO_MINECRAFT_ANALYSIS_MODEL && tool.name === 'mc_review_view'
+    ? { ...tool, description: tool.description + ' 后台受理，随后通过 minecraft.analysis 交付实景评价。' }
+    : tool);
   return [
     ...(profile.simpleVoiceChat?.enabled ? [sdk.SIMPLE_VOICE_CHAT_TOOL, sdk.MINECRAFT_CHAT_TOOL] : []),
     ...(knowledge.KNOWLEDGE_TOOL && knowledge.queryMinecraftKnowledge ? [knowledge.KNOWLEDGE_TOOL] : []),
     ...(sdk.minecraftLifeTool ? [sdk.minecraftLifeTool()] : []),
-    ...connectedVisualToolDecls(services),
+    ...visuals,
+    ...(backgroundAnalysis ? [MINECRAFT_ANALYSIS_TOOL] : []),
   ];
 }

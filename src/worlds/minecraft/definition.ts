@@ -101,6 +101,14 @@ export const MINECRAFT: WorldDefinition<MinecraftConfigSection> = {
         trigger: 'debounce',
       },
       {
+        type: 'minecraft.analysis',
+        description: {
+          zh: '只读后台任务的终态，带任务号和现场范围。用于蓝图预演、实景和战况分析。',
+          en: 'Terminal receipt for a read-only blueprint, visual, or battle analysis job with job ID and scene scope.',
+        },
+        trigger: 'debounce',
+      },
+      {
         type: 'minecraft.world.snapshot',
         description: {
           zh: '定期的世界快照:周围环境、背包、队列、目标与地点,随下一批事件送达。',

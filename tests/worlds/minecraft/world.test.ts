@@ -423,15 +423,15 @@ describe('MinecraftWorld World 面(未连接状态)', () => {
     expect((await m.playerWebUi().teleport()).detail).toContain('传送不了');
   });
 
-  it('mc_do 收 steps 与 queue 两个字段;mc_scout 同一条队列同一套三态', async () => {
+  it('mc_do 可选择三种排队方式，mc_scout 只能追加', async () => {
     const m = new MinecraftWorld({ cfg: cfg() });
     const tools = Object.fromEntries(m.tools().map((t) => [t.name, t]));
     const ctx = { role: 'test', log: console as never };
     for (const name of ['mc_do', 'mc_scout']) {
       const props = tools[name].parameters.properties as Record<string, Record<string, unknown>>;
       expect(Object.keys(props).sort()).toEqual(['queue', 'steps']);
-      expect(props.queue.enum).toEqual(['replace', 'append', 'now']);
-      expect(tools[name].parameters.required).toEqual(['steps']); // queue 不写 = replace
+      expect(props.queue.enum).toEqual(name === 'mc_scout' ? ['append'] : ['replace', 'append', 'now']);
+      expect(tools[name].parameters.required).toEqual(['steps']);
     }
     // schema 外的字段照旧忽略,随后因 World 未启动而停止
     expect(await tools.mc_do.handler({ steps: [{ skill: 'eat', item: 'bread' }], mode: 'append' }, ctx as never))
@@ -1503,7 +1503,10 @@ describe('队列的全部入口:排进去、试算、清空', () => {
   it('mc_scout 与 mc_do 走同一条队列、同一段任务号', async () => {
     const { m, call } = await started();
     try {
-      const scout = await call('mc_scout', { steps: [{ skill: 'goto', at: [10, 64, 10] }] });
+      const steps = [{ skill: 'goto', at: [10, 64, 10] }];
+      const refused = await call('mc_scout', { steps, queue: 'now' });
+      expect(refused).toContain('queue=append');
+      const scout = await call('mc_scout', { steps });
       expect(scout).toContain('任务#1');
       const next = await call('mc_do', { steps: [{ skill: 'eat', item: 'bread' }] });
       expect(next).toContain('任务#2');

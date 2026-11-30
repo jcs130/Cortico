@@ -5,7 +5,7 @@ type Declaration = Omit<ToolDef, 'handler'>;
 type SpatialQuery = { mode: 'voxels'; format: 'visible'; bounds?: unknown; cursor?: unknown }
   | { mode: 'sites'; sites: unknown };
 type Scene = { bot: Bot; viewerUrl: string; scope: string };
-type Review = { status: 'captured'; text: string; png: Uint8Array }
+type Review = { status: 'captured'; text: string; png: Uint8Array; readout?: { position: [number, number, number] } }
   | { status: 'skipped' | 'failed'; text: string; reason: string };
 
 interface VisualSdk {
@@ -66,8 +66,13 @@ export function createConnectedVisual(
     ? sdk?.createBorrowedVisual?.({ current: currentScene, acceptsImage: () => true })
     : undefined;
   const failed = (text: string): ToolOutcome => ({ text, failed: true });
+  const capture = async (args: { forceImage: boolean; signal?: AbortSignal }): Promise<Review> => {
+    if (!camera) return { status: 'failed', reason: 'unavailable', text: '当前连接不支持实景拍摄。' };
+    return camera.capture(args);
+  };
 
   return {
+    capture,
     cancel() { camera?.cancel(); },
     tools(acceptsPng: boolean): ToolDef[] {
       return declarations.map((declaration): ToolDef => ({
@@ -105,7 +110,7 @@ export function createConnectedVisual(
               return failed('mc_review_view 的 force_image 必须是布尔值。');
             }
             if (!acceptsPng) return { text: '当前模型未声明支持图片。可用 mc_observe 核对结构，外观尚未评估。' };
-            const result = await camera!.capture({ forceImage: args.force_image === true, signal: ctx.signal });
+            const result = await capture({ forceImage: args.force_image === true, signal: ctx.signal });
             if (result.status !== 'captured') {
               return result.status === 'failed' ? failed(result.text) : { text: result.text };
             }
