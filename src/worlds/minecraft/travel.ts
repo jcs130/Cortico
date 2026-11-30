@@ -23,12 +23,15 @@ export const { goals } = pathfinderPkg;
 /** Run the connected swim implementation inside the current skill's body ownership. */
 export async function recoverWaterBank(bot: Bot, ctx: SkillContext) {
   if (!ctx.swimToBank) return undefined;
+  const scope = ctx.navigationScope?.();
   const previousEscape = ctx.escape.active;
   const previousWaterRoute = ctx.escape.waterRoute;
   ctx.escape.active = true;
   ctx.escape.waterRoute = true;
   try {
-    const result = await ctx.swimToBank(bot, { aborted: ctx.aborted, taskId: ctx.taskId });
+    const result = await ctx.swimToBank(bot, {
+      aborted: () => ctx.aborted() || ctx.navigationScope?.() !== scope, taskId: ctx.taskId,
+    });
     checkAbort(ctx);
     if (result.outcome === 'aborted') throw new Aborted(ctx.abortedBy?.() ?? null);
     if (result.outcome === 'blocked') {
@@ -41,6 +44,56 @@ export async function recoverWaterBank(bot: Bot, ctx: SkillContext) {
     ctx.escape.waterRoute = previousWaterRoute;
     ctx.escape.active = previousEscape;
   }
+}
+
+export function wetApproachPosition(bot: Bot, ctx: SkillContext): Vec3 | null {
+  if (ctx.wetApproachPosition) return ctx.wetApproachPosition(bot);
+  const entity = bot.entity as Bot['entity'] & { isInWater?: boolean };
+  return entity?.position && entity.onGround !== true && !(bot as Bot & { vehicle?: unknown }).vehicle
+    && (entity.isInWater === true || bodyInWater(bot)) ? entity.position.clone() : null;
+}
+
+/** Continue one failed interaction approach from a verified bank, without opening or using the target. */
+export async function approachWithWaterRecovery(
+  bot: Bot,
+  ctx: SkillContext,
+  approach: () => Promise<void>,
+  blocked: (cause: SkillBlocked, recovery?: string | null) => SkillBlocked,
+): Promise<void> {
+  checkAbort(ctx);
+  const body = bot.entity;
+  const dimension = dimensionOf(bot);
+  const scope = ctx.navigationScope?.();
+  const checkCurrent = () => {
+    checkAbort(ctx);
+    if (bot.entity !== body || dimensionOf(bot) !== dimension || ctx.navigationScope?.() !== scope) {
+      throw new Aborted('接近交互点期间世界发生变化，原坐标已失效');
+    }
+  };
+  try {
+    await approach();
+  } catch (error) {
+    if (!(error instanceof SkillBlocked) || error.source !== 'local') throw error;
+    checkCurrent();
+    if (!wetApproachPosition(bot, ctx)) throw error;
+
+    let recovery: Awaited<ReturnType<typeof recoverWaterBank>>;
+    try {
+      recovery = await recoverWaterBank(bot, ctx);
+    } catch (recoveryError) {
+      if (recoveryError instanceof Aborted) throw recoveryError;
+      const detail = recoveryError instanceof Error ? zhErrorText(recoveryError.message) : String(recoveryError);
+      throw blocked(error, detail);
+    }
+    checkCurrent();
+    if (recovery?.outcome !== 'arrived') throw blocked(error, recovery?.reason);
+    const water = ctx.readWaterStatus?.(bot);
+    const dry = water ? water.dryFooting : bot.entity.onGround === true && !bodyInWater(bot)
+      && (bot.entity as Bot['entity'] & { isInWater?: boolean }).isInWater !== true;
+    if (!dry) throw blocked(error, '未确认干燥落脚');
+    await approach();
+  }
+  checkCurrent();
 }
 
 /**

@@ -579,20 +579,24 @@ async function runSkill(bot: Bot, call: SkillCall, ctx: SkillContext): Promise<s
       if (dimensionOf(bot).includes('nether')) {
         throw new SkillBlocked('下界没有露天,这个技能在这儿用不了(顶上到 y=127 全是基岩)');
       }
-      if (!headInWater(bot) && !bodyInWater(bot)) return skillSurfaceLand(bot, ctx);
+      const isHeadWet = () => ctx.readWaterStatus?.(bot).headWet ?? headInWater(bot);
+      const isBodyWet = () => ctx.readWaterStatus?.(bot).bodyWet ?? bodyInWater(bot);
+      if (!isHeadWet() && !isBodyWet()) return skillSurfaceLand(bot, ctx);
       ctx.escape.active = true;
+      const previousWaterRoute = ctx.escape.waterRoute;
+      ctx.escape.waterRoute = true;
       let head = '我沿已加载的水路游到了岸边';
       try {
-        const wasSubmerged = headInWater(bot);
+        const wasSubmerged = isHeadWet();
         let recovered = await tryWaterBank(bot, ctx);
         if (recovered?.outcome !== 'arrived') {
           const breathe = Date.now() + 8_000;
-          while (headInWater(bot) && Date.now() < breathe && !ctx.aborted()) {
+          while (isHeadWet() && Date.now() < breathe && !ctx.aborted()) {
             bot.setControlState('jump', true);
             await sleep(200);
           }
           checkAbort(ctx);
-          const surfaced = !headInWater(bot);
+          const surfaced = !isHeadWet();
           if (surfaced) bot.setControlState('jump', false);
           head = surfaced ? '我浮上了水面'
             : `按着上浮 8 秒还没出水,人在 ${cellText(feetOf(bot))}(氧气 ${bot.oxygenLevel ?? '?'}/20)`;
@@ -626,6 +630,7 @@ async function runSkill(bot: Bot, call: SkillCall, ctx: SkillContext): Promise<s
           : `我脱离液体并站稳了,这里仍有遮盖,没有回到露天;${state}`;
       } finally {
         bot.setControlState('jump', false);
+        ctx.escape.waterRoute = previousWaterRoute;
       }
     }
     case 'collect':
@@ -1305,6 +1310,9 @@ interface ExecutorOptions {
   playerVisionOnly?: boolean;
   sendPlayerChat?: SkillContext['sendPlayerChat'];
   swimToBank?: SkillContext['swimToBank'];
+  readWaterStatus?: SkillContext['readWaterStatus'];
+  wetApproachPosition?: SkillContext['wetApproachPosition'];
+  navigationScope?: SkillContext['navigationScope'];
   safeUnwedge?: SkillContext['safeUnwedge'];
   viewerCraft?: SkillContext['viewerCraft'];
   report: (r: TaskReport) => void;
@@ -2624,6 +2632,9 @@ export class Executor {
       playerVisionOnly: this.opts.playerVisionOnly,
       sendPlayerChat: this.opts.sendPlayerChat,
       swimToBank: this.opts.swimToBank,
+      readWaterStatus: this.opts.readWaterStatus,
+      wetApproachPosition: this.opts.wetApproachPosition,
+      navigationScope: this.opts.navigationScope,
       safeUnwedge: this.opts.safeUnwedge,
       viewerCraft: this.opts.viewerCraft,
       aborted: () => flag.aborted || this.stopped || flag.epoch !== this.executionEpoch,
@@ -3231,6 +3242,7 @@ interface ReflexOptions {
   resumeAfterFall: (token: QueueHoldToken) => boolean;
   /** Optional shared SDK observation of safe ground or a breathable water surface. */
   readFallRecoverySurface?: (bot: Bot) => FallRecoverySurface | null;
+  readWaterStatus?: SkillContext['readWaterStatus'];
   /** 执行器的当前任务正在逃(flee/surface/战斗撤退):受击反应整个让路,不添乱 */
   escapeActive?: () => boolean;
   /** The current surface step owns oxygen checks and swimming inputs. */
@@ -3298,6 +3310,8 @@ const HOLD_WATCHDOG_MS = 60_000;
  * 目标一旦不可达就是死等。到点撤销目标,交回各反射自己的重试节奏重下。
  */
 const ESCAPE_STALL_MS = 5_000;
+/** Keep a started shore approach after breathing, with a bounded wet handoff. */
+const DROWN_LANDING_GRACE_MS = 6_000;
 /** 与 FALL_SAFE_MOVE 同口径:小于这个数的位移是站桩时的抖动,不算推进 */
 const ESCAPE_STALL_MOVE = 0.08;
 const FALL_SAFE_MOVE = 0.08;
@@ -3388,7 +3402,9 @@ export class Reflexes {
     this.burning = null;
     if (bot?.entity && this.buried !== null) bot.setControlState('jump', false);
     this.buried = null;
+    if (bot?.entity && this.drowning && !this.opts.waterRouteActive?.()) bot.setControlState('jump', false);
     this.drowning = false;
+    this.drownLandingAttempted = false;
     this.environmentHold = null;
     this.environmentHoldSince = 0;
     this.environmentForfeited = false;
@@ -3459,6 +3475,13 @@ export class Reflexes {
     if (esc === null) return;
     // 目标已经被别人换掉/撤掉了:这张不再归我看
     if (bot.pathfinder?.goal !== undefined && bot.pathfinder.goal !== esc.goal) {
+      if (this.drowning && esc.kind === 'drown' && bot.pathfinder.goal === null && esc.target) {
+        const dry = this.opts.readWaterStatus?.(bot).dryFooting ?? hasDryFooting(bot);
+        if (!dry) {
+          this.drownExcluded.add(cellKeyOf(esc.target));
+          this.lastDrownEscapeAt = 0;
+        }
+      }
       this.escapeGoal = null;
       return;
     }
@@ -3740,6 +3763,7 @@ export class Reflexes {
       this.environmentHoldStale = false;
       this.environmentSafe = null;
       this.drowning = false;
+      this.drownLandingAttempted = false;
       this.submergedAt = 0;
       this.surfacedAt = 0;
       this.drownExcluded.clear();
@@ -4511,6 +4535,7 @@ export class Reflexes {
   }
 
   private drowning = false;
+  private drownLandingAttempted = false;
   private lastDrownReportAt = 0;
   private lastDrownEscapeAt = 0;
   private submergedAt = 0;
@@ -4528,53 +4553,72 @@ export class Reflexes {
   private async antiDrown(bot: Bot): Promise<void> {
     if (this.opts.waterRouteActive?.()) return;
     const now = Date.now();
-    const headWet = headInWater(bot);
+    const water = this.opts.readWaterStatus?.(bot, now);
+    if (water?.headWet === null) {
+      this.surfacedAt = 0;
+      return;
+    }
+    const headWet = water?.headWet ?? headInWater(bot);
     const rawOxygen = bot.oxygenLevel ?? null;
     if (rawOxygen !== this.oxygenSeen) {
       this.oxygenSeen = rawOxygen;
       // 原版氧气读数 0–20;超出的是没换算的原始刻数(实测 303),同一时刻人已经在溺水掉血,不信它
       this.oxygenTrusted = rawOxygen === null || rawOxygen <= 20;
     }
-    const oxygen = Math.max(0, Math.min(20, rawOxygen ?? 20));
-    // 头部出水后按落脚或换气条件清除溺水状态；环境租约由剩余危机与落脚稳定性决定。
+    const oxygen = water?.oxygen ?? Math.max(0, Math.min(20, rawOxygen ?? 20));
+    const oxygenFresh = water?.oxygenFresh ?? this.oxygenTrusted;
     if (!headWet) {
       if (!this.drowning) {
         this.submergedAt = 0;
         return;
       }
       if (this.surfacedAt === 0) this.surfacedAt = now;
-      bot.setControlState('jump', false);
-      const dry = hasDryFooting(bot);
-      // 头部出水后，干燥落脚或可信氧气达到 15/20 即清除溺水状态；氧气不可信时要求连续出水三秒。
-      // 仍在水中且无其他环境身份时立即释放环境租约；干燥落脚走稳定窗口，登岸交给正常寻路。
-      const breathing = this.oxygenTrusted ? oxygen >= 15 : now - this.surfacedAt >= SURFACED_CLEAR_MS;
-      if (dry || breathing) {
-        const why = this.oxygenTrusted ? `氧气回满 ${oxygen}/20` : `已出水 ${Math.round((now - this.surfacedAt) / 1000)} 秒`;
+      const dry = water?.dryFooting ?? hasDryFooting(bot);
+      const surfacedMs = now - this.surfacedAt;
+      const escape = this.escapeGoal;
+      const ownsGoal = escape?.kind === 'drown' &&
+        (bot.pathfinder?.goal === undefined || bot.pathfinder.goal === escape.goal);
+      const landing = this.drownLandingAttempted;
+      const breathing = oxygenFresh ? oxygen >= 15 : surfacedMs >= SURFACED_CLEAR_MS;
+      // Let an existing landing goal finish before releasing the suspended task.
+      // A breathing pocket without a reachable bank still gets a bounded handoff.
+      if (dry || (breathing && (!landing || surfacedMs >= DROWN_LANDING_GRACE_MS))) {
+        const why = oxygenFresh ? `氧气 ${oxygen}/20` : `已连续换气 ${Math.round(surfacedMs / 1000)} 秒，氧气回满未核实`;
+        if (escape?.kind === 'drown') {
+          this.escapeGoal = null;
+          if (ownsGoal) dropGoal(bot, 'escape', dry ? '确认登岸' : '换气后未确认登岸', this.opts.diag);
+        }
+        bot.setControlState('jump', false);
         this.drowning = false;
+        this.drownLandingAttempted = false;
         this.submergedAt = 0;
         this.surfacedAt = 0;
+        this.lastDrownEscapeAt = 0;
+        this.drownRouteTold = null;
         this.drownExcluded.clear();
         this.opts.diag?.write({
           lane: 'reflex', event: 'drown-clear',
           msg: dry
             ? `离开水体并站稳了(氧气 ${oxygen}/20)`
-            : `头出水且${why}(脚下还是水)`,
-          data: { oxygen, oxygenTrusted: this.oxygenTrusted, dryFooting: dry, position: bot.entity.position },
+            : `头出水且${why}(未确认登岸)`,
+          data: { oxygen, oxygenTrusted: oxygenFresh, dryFooting: dry, landingTimedOut: Boolean(landing && !dry),
+            position: bot.entity.position },
         });
         this.opts.report({
           kind: 'reflex',
           text: dry
             ? `[反射] 溺水自救结束:离开水体,在 ${cellText(feetOf(bot))} 站稳了(氧气 ${oxygen}/20)。`
-            : `[反射] 溺水自救结束:头出水且${why},脚下还是水,人在 ${cellText(feetOf(bot))}。`,
+            : `[反射] 当前已换气(${why}),还没有确认登岸,人在 ${cellText(feetOf(bot))}。`,
         });
         // 站稳那条路由 resumeEnvironmentWhenSafe 按稳定窗口交还;水面上没有那个窗口
-        if (!dry) this.releaseEnvironmentHoldNow(bot, `头出水且${why}`);
+        if (!dry) this.releaseEnvironmentHoldNow(bot, `已换气但未确认登岸(${why})`);
         return;
       }
       if (!this.opts.escapeActive?.()) {
         this.beginEnvironment('防溺水上浮找岸');
         this.routeDrownToLand(bot, now, oxygen);
       }
+      if (this.escapeGoal?.kind !== 'drown') bot.setControlState('jump', false);
       return;
     }
     this.surfacedAt = 0;
@@ -4585,9 +4629,9 @@ export class Reflexes {
       this.lastSubmergedDiagAt = now;
       this.opts.diag?.write({
         lane: 'reflex', event: 'drown-submerged',
-        msg: `头在水下 ${(submergedMs / 1000).toFixed(1)}s,氧气读数 ${rawOxygen ?? '无'}${this.oxygenTrusted ? '' : '(复活后没刷新,不信)'}${this.drowning ? ',逃生中' : ''}`,
+        msg: `头在水下 ${(submergedMs / 1000).toFixed(1)}s,氧气读数 ${rawOxygen ?? '无'}${oxygenFresh ? '' : '(未确认是新读数)'}${this.drowning ? ',逃生中' : ''}`,
         data: {
-          headWet, oxygenLevel: rawOxygen, oxygenTrusted: this.oxygenTrusted,
+          headWet, oxygenLevel: rawOxygen, oxygenTrusted: oxygenFresh,
           submergedMs, drowning: this.drowning, position: bot.entity.position,
         },
       });
@@ -4598,22 +4642,24 @@ export class Reflexes {
       // 入水后的前 2 秒忽略氧气读数,等待实体元数据更新。
       if (submergedMs < 2_000 && !hurtUnderwater) return;
       // 氧气读数是主判据;读数不可信或一直不跌时按水下时长兜底(20 口气原版 15 秒耗尽)
-      const lowOxygen = this.oxygenTrusted && oxygen <= 6;
-      if (!lowOxygen && !hurtUnderwater && submergedMs < SUBMERGED_TRIGGER_MS) return;
+      const lowOxygen = oxygenFresh && oxygen <= 6;
+      if (!lowOxygen && !hurtUnderwater && (submergedMs < SUBMERGED_TRIGGER_MS || water?.progressingSwim)) return;
       const why = hurtUnderwater
         ? `头在水下、周围没有敌人却在掉血(生命 ${Math.ceil(bot.health ?? 0)}/20,已沉 ${Math.round(submergedMs / 1000)}s)`
         : lowOxygen
         ? `快溺水了(氧气 ${oxygen}/20,已沉 ${Math.round(submergedMs / 1000)}s)`
-        : `头在水下已 ${Math.round(submergedMs / 1000)} 秒${this.oxygenTrusted ? `,氧气读数 ${oxygen}/20` : ',氧气读数复活后没刷新'}`;
+          : `头在水下已 ${Math.round(submergedMs / 1000)} 秒${oxygenFresh ? `,氧气读数 ${oxygen}/20`
+            : water ? ',氧气读数尚未刷新' : ',氧气读数复活后没刷新'}`;
       this.opts.diag?.write({
         lane: 'reflex', event: 'drown-trigger',
         msg: `${why},开始上浮`,
         data: {
-          oxygen, rawOxygen, oxygenTrusted: this.oxygenTrusted, byTimer: !lowOxygen,
+          oxygen, rawOxygen, oxygenTrusted: oxygenFresh, byTimer: !lowOxygen,
           position: bot.entity.position, submergedMs,
         },
       });
       this.drowning = true;
+      this.drownLandingAttempted = false;
       this.drownExcluded.clear();
       this.drownRouteTold = null;
       if (now - this.lastDrownReportAt > 20_000) {
@@ -4622,11 +4668,11 @@ export class Reflexes {
       }
     }
     // 持续上浮,并每 8s 尝试给寻路器一个换气点或登岸点
+    if (!this.opts.escapeActive?.()) {
+      this.beginEnvironment('防溺水上浮找岸');
+      this.routeDrownToLand(bot, now, oxygen);
+    }
     bot.setControlState('jump', true);
-    // surface 任务持有寻路目标时，反射只保留上浮按键，避免双方覆盖目标。
-    if (this.opts.escapeActive?.()) return;
-    this.beginEnvironment('防溺水上浮找岸');
-    this.routeDrownToLand(bot, now, oxygen);
   }
 
   /**
@@ -4634,6 +4680,7 @@ export class Reflexes {
    * 两级都排除本轮零推进过的格,登岸点还要求头高那一层到它之间没有实心阻隔。
    */
   private routeDrownToLand(bot: Bot, now: number, oxygen: number): void {
+    if (this.escapeGoal?.kind === 'drown' && bot.pathfinder?.goal === this.escapeGoal.goal) return;
     if (now - this.lastDrownEscapeAt <= 8_000) return;
     this.lastDrownEscapeAt = now;
     const up = landSearchUp(bot);
@@ -4662,6 +4709,7 @@ export class Reflexes {
       data: { land, position: bot.entity.position, oxygen, excluded: [...this.drownExcluded] },
     });
     if (land) {
+      this.drownLandingAttempted = true;
       this.setEscapeGoal(bot, 'drown', new goals.GoalBlock(land.x, land.y, land.z), land);
     }
     this.tellDrownRoute(

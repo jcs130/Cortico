@@ -6,8 +6,8 @@
 import type { Bot } from 'mineflayer';
 import { Vec3 } from 'vec3';
 import { type Cell } from './geometry.ts';
-import { Aborted, SkillBlocked, checkAbort, sleep, type SkillContext } from './skill-context.ts';
-import { goals, gotoGoal, reachCell, recoverWaterBank } from './travel.ts';
+import { SkillBlocked, checkAbort, sleep, type SkillContext } from './skill-context.ts';
+import { approachWithWaterRecovery, goals, gotoGoal, reachCell, wetApproachPosition } from './travel.ts';
 import { blockAtCell, cellText, dimensionOf } from './cell-facts.ts';
 import { zhName } from './names.ts';
 import { moveExactSlot, playerInvIn, type InvPred } from './inventory.ts';
@@ -15,8 +15,8 @@ import { readDurability, readEnchants, readPotionName, type EnchantRegistry } fr
 import {
   CONTAINER_FIND, ChestBook, FURNACE_KINDS, chestBlockName, hasItem, hasRoom, type ChestRecord,
 } from './chests.ts';
-import { bodyInWater, type ItemStack } from './terrain.ts';
-import { contentsText, zhErrorText } from './receipt.ts';
+import type { ItemStack } from './terrain.ts';
+import { contentsText } from './receipt.ts';
 
 /** 三种磨损态的铁砧都认 */
 export const ANVIL_BLOCKS = ['anvil', 'chipped_anvil', 'damaged_anvil'] as const;
@@ -387,41 +387,13 @@ export class ContainerWaterApproachBlocked extends SkillBlocked {
   }
 }
 
-function wetContainerPosition(bot: Bot): Vec3 | null {
-  return bot.entity.onGround !== true && !(bot as Bot & { vehicle?: unknown }).vehicle && bodyInWater(bot)
-    ? bot.entity.position.clone() : null;
-}
-
 /** Recover a stalled approach before clicking a container. Retry the same target once after bank recovery. */
 export async function reachContainer(bot: Bot, spot: Cell, ctx: SkillContext): Promise<void> {
-  checkAbort(ctx);
-  const from = wetContainerPosition(bot);
-  const dimension = dimensionOf(bot);
-  const approach = () => gotoGoal(bot, new goals.GoalNear(spot.x, spot.y, spot.z, 2), ctx);
-  try {
-    const block = from ? blockAtCell(bot, spot) : null;
+  await approachWithWaterRecovery(bot, ctx, async () => {
+    const block = wetApproachPosition(bot, ctx) ? blockAtCell(bot, spot) : null;
     if (block && bot.canSeeBlock?.(block)) await reachCell(bot, spot, ctx);
-    else await approach();
-  } catch (error) {
-    if (!from || !(error instanceof SkillBlocked) || error.source !== 'local' || dimensionOf(bot) !== dimension) throw error;
-    const current = wetContainerPosition(bot);
-    if (!current || current.distanceTo(from) >= 1) throw error;
-    let recovery: Awaited<ReturnType<typeof recoverWaterBank>>;
-    try {
-      recovery = await recoverWaterBank(bot, ctx);
-    } catch (recoveryError) {
-      if (recoveryError instanceof Aborted) throw recoveryError;
-      const detail = recoveryError instanceof Error ? zhErrorText(recoveryError.message) : String(recoveryError);
-      throw new ContainerWaterApproachBlocked(error, detail);
-    }
-    checkAbort(ctx);
-    if (dimensionOf(bot) !== dimension) throw new Aborted('上岸期间世界发生变化，原容器坐标已失效');
-    if (recovery?.outcome === 'arrived' && bot.entity.onGround === true && !bodyInWater(bot)) {
-      await approach();
-      return;
-    }
-    throw new ContainerWaterApproachBlocked(error, recovery?.reason);
-  }
+    else await gotoGoal(bot, new goals.GoalNear(spot.x, spot.y, spot.z, 2), ctx);
+  }, (cause, recovery) => new ContainerWaterApproachBlocked(cause, recovery));
 }
 
 export interface GenericWindow {

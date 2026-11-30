@@ -3870,7 +3870,7 @@ describe('Reflexes 防溺水:换气点、登岸通路与计时兜底', () => {
     return bot;
   }
 
-  function reflexesOn(bot: unknown) {
+  function reflexesOn(bot: unknown, readWaterStatus?: ConstructorParameters<typeof Reflexes>[0]['readWaterStatus']) {
     const diag = new MinecraftLog();
     const reports: TaskReport[] = [];
     const { exec: environmentExec } = makeExecutorOn(bot);
@@ -3884,6 +3884,7 @@ describe('Reflexes 防溺水:换气点、登岸通路与计时兜底', () => {
       preempt: () => {},
       stopFallTask: () => null,
       resumeAfterFall: () => false,
+      readWaterStatus,
       fightBack: () => false,
       fleeHealth: () => 8,
       reactCooldownSec: () => 8,
@@ -3952,6 +3953,67 @@ describe('Reflexes 防溺水:换气点、登岸通路与计时兜底', () => {
     expect(all.length).toBeGreaterThan(1);
     const again = all.slice(1).some((g) => g.x === first[0].x && g.y === first[0].y && g.z === first[0].z);
     expect(again).toBe(false);
+  });
+
+  it.each([true, false])('a planned bank keeps the lease after breathing and releases only on landing or grace expiry: dry=%s', dry => {
+    const bot = waterBot((x, y, z) => x === 0 && z === 0
+      ? y <= 62 ? 'water' : 'air' : y <= 62 ? 'stone' : 'air', 3);
+    const observed = { headWet: true, bodyWet: true, dryFooting: false, oxygen: 3,
+      oxygenFresh: true, progressingSwim: false };
+    const { reflexes, diag } = reflexesOn(bot, () => observed);
+    reflexes.start();
+    vi.advanceTimersByTime(2_600);
+    expect(setGoals(bot)).toHaveLength(1);
+    observed.headWet = false;
+    observed.oxygen = 20;
+    vi.advanceTimersByTime(800);
+    expect(reflexes.environmentOwnerKind).toBe('drown');
+    expect(diag.after(0).some(row => row.event === 'drown-clear')).toBe(false);
+    // Advancing within one tick of the reported shore is not a dry-footing receipt.
+    Object.assign(bot.pathfinder, { goal: null });
+    if (dry) {
+      observed.dryFooting = true;
+      observed.bodyWet = false;
+      bot.entity.position = new V(1.5, 63, 0.5);
+      bot.entity.onGround = true;
+    }
+    vi.advanceTimersByTime(dry ? 1_000 : 6_200);
+    expect(reflexes.environmentOwnerKind).toBeNull();
+    const report = diag.after(0).find(row => row.event === 'drown-clear')!;
+    expect(report.data).toMatchObject({ dryFooting: dry, landingTimedOut: !dry });
+    expect(diag.after(0).some(row => row.event === 'environment-safe')).toBe(true);
+    reflexes.stop();
+  });
+
+  it('a progressing swim suppresses only the timing fallback; fresh low oxygen still takes over', () => {
+    const bot = waterBot(pocket, 20);
+    const observed = { headWet: true, bodyWet: true, dryFooting: false, oxygen: 20,
+      oxygenFresh: true, progressingSwim: true };
+    const { reflexes, diag } = reflexesOn(bot, () => observed);
+    reflexes.start();
+    vi.advanceTimersByTime(11_000);
+    expect(reflexes.environmentOwnerKind).toBeNull();
+    observed.oxygen = 4;
+    vi.advanceTimersByTime(400);
+    expect(reflexes.environmentOwnerKind).toBe('drown');
+    expect(diag.after(0).find(row => row.event === 'drown-trigger')?.data).toMatchObject({ oxygen: 4, byTimer: false });
+    reflexes.stop();
+  });
+
+  it('unknown SDK head immersion does not confirm breathing or hand back the body', () => {
+    const bot = waterBot(pocket, 3);
+    const observed = { headWet: true as boolean | null, bodyWet: true,
+      dryFooting: false, oxygen: 3, oxygenFresh: true, progressingSwim: false };
+    const { reflexes, diag } = reflexesOn(bot, () => observed);
+    reflexes.start();
+    vi.advanceTimersByTime(2_600);
+    expect(reflexes.environmentOwnerKind).toBe('drown');
+    observed.headWet = null;
+    observed.oxygen = 20;
+    vi.advanceTimersByTime(7_000);
+    expect(reflexes.environmentOwnerKind).toBe('drown');
+    expect(diag.after(0).some(row => row.event === 'drown-clear')).toBe(false);
+    reflexes.stop();
   });
 
   /** 登岸目标按传送前的位置算,mc_escape 传送前不撤,落地后寻路器会把人拽回原落水处。 */

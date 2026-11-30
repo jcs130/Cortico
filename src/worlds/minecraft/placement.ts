@@ -19,7 +19,7 @@ import {
   type SkillContext,
 } from './skill-context.ts';
 import { zhName } from './names.ts';
-import { gotoGoal } from './travel.ts';
+import { approachWithWaterRecovery, gotoGoal, reachCell, wetApproachPosition } from './travel.ts';
 import { invCount, type InvItem } from './inventory.ts';
 import { forgetPlaced } from './placed-ledger.ts';
 import { contentsText, type PlaceCall, zhErrorText } from './receipt.ts';
@@ -1002,8 +1002,17 @@ export async function ensureStation(
   const carried = kinds.find((k) => invCount(bot, (n) => n === k) > 0) ?? null;
   const inReach = near !== null && near.d <= PLACE_REACH;
   if (near && (carried === null || inReach)) {
-    await gotoGoal(bot, new goals.GoalNear(near.x, near.y, near.z, 2), ctx);
-    const block = bot.blockAt(new Vec3(near.x, near.y, near.z));
+    const target = near;
+    await approachWithWaterRecovery(bot, ctx, async () => {
+      const block = wetApproachPosition(bot, ctx) ? blockAtCell(bot, target) : null;
+      if (block && kinds.includes(block.name) && bot.canSeeBlock?.(block)) await reachCell(bot, target, ctx);
+      else await gotoGoal(bot, new goals.GoalNear(target.x, target.y, target.z, 2), ctx);
+    }, (cause, recovery) => new SkillBlocked(
+      `从水中接近${label}未推进。${recovery ? `登岸回执：${recovery}。` : ''}`
+        + `先用 surface 上岸并站稳，或换一处可直接使用的${label}。原路线回执：${cause.message}`,
+      cause.scene, cause.source,
+    ));
+    const block = bot.blockAt(new Vec3(target.x, target.y, target.z));
     if (block && kinds.includes(block.name)) {
       ctx.diag?.write({
         lane: 'craft', event: 'station-reuse', taskId: ctx.taskId,

@@ -3,6 +3,7 @@ import { backgroundMinecraftAnalysisEnabled, MINECRAFT_ANALYSIS_TOOL } from './a
 import { isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Bot } from 'mineflayer';
+import type { Vec3 } from 'vec3';
 import type { ToolDef } from '../../core/types.ts';
 import type { MinecraftConfigSection } from './config.ts';
 import type { FallRecoverySurface } from './executor.ts';
@@ -22,6 +23,12 @@ type VoiceDelivery = {
   boundary: 'client-transport'; recipientRead: 'unknown'; publicSpeechArtifactId?: string;
 };
 type WaterRecoveryPosition = { x: number; y: number; z: number };
+export type BorrowedWaterStatus = {
+  headWet: boolean | null; bodyWet: boolean | null; dryFooting: boolean;
+  oxygen: number | null; oxygenFresh: boolean; progressingSwim: boolean;
+};
+export type BorrowedWaterReader = (bot: Bot, nowMs?: number) => BorrowedWaterStatus;
+export type BorrowedWetApproachReader = (bot: Bot) => Vec3 | null;
 export type BorrowedWaterRecovery = (bot: Bot, options: {
   aborted(): boolean; taskId?: number; maxDurationMs?: number;
 }) => Promise<{
@@ -74,6 +81,8 @@ interface ServicesSdk {
   installWorldIdentity(bot: Bot): unknown;
   readWorldIdentity?(bot: Bot): WorldObservation & { revision: number };
   readFallRecoverySurface?(bot: Bot): FallRecoverySurface | null;
+  readBorrowedWaterStatus?: BorrowedWaterReader;
+  readBorrowedWetApproachPosition?: BorrowedWetApproachReader;
   installBorrowedWaterNavigation?(bot: Bot, options: {
     passiveAscent(): boolean; isEnvironmentOwner(): boolean;
   }): () => void;

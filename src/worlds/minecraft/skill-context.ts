@@ -159,6 +159,9 @@ export interface SkillContext {
   playerVisionOnly?: boolean;
   sendPlayerChat?: (text: string) => string;
   swimToBank?: import('./connected-services.ts').BorrowedWaterRecovery;
+  readWaterStatus?: import('./connected-services.ts').BorrowedWaterReader;
+  wetApproachPosition?: import('./connected-services.ts').BorrowedWetApproachReader;
+  navigationScope?: () => string | null;
   safeUnwedge?: import('./connected-services.ts').BorrowedUnwedge;
   viewerCraft?: import('./connected-services.ts').ViewerCraftHooks;
   aborted: () => boolean;

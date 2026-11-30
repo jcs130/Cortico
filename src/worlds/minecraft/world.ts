@@ -3849,6 +3849,9 @@ export class MinecraftWorld implements World {
       getBot: () => this.bridge?.bot ?? null,
       playerVisionOnly: this.cfg.playerVisionOnly,
       swimToBank: services?.sdk.swimBorrowedBodyToBank,
+      readWaterStatus: services?.sdk.readBorrowedWaterStatus,
+      wetApproachPosition: services?.sdk.readBorrowedWetApproachPosition,
+      navigationScope: services?.sdk.readWorldIdentity ? () => this.latestSceneScope()?.key ?? null : undefined,
       safeUnwedge: services?.sdk.unwedgeBorrowedBody,
       viewerCraft: viewerSdk?.beginViewerInteraction && viewerSdk.finishViewerInteraction
         ? {
@@ -3988,6 +3991,7 @@ export class MinecraftWorld implements World {
       stopFallTask: (reason) => this.executor?.stopCurrent(reason) ?? null,
       resumeAfterFall: (token) => this.executor?.resumeQueue(token) ?? false,
       readFallRecoverySurface: services?.sdk.readFallRecoverySurface,
+      readWaterStatus: services?.sdk.readBorrowedWaterStatus,
       escapeActive: () => (this.executor?.escaping ?? false) || Date.now() < this.escapeHoldUntil,
       waterRouteActive: () => this.executor?.waterRouteActive ?? false,
       fightBack: () => this.cfg.reflex.fightBack,
