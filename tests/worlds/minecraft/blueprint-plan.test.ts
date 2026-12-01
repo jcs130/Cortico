@@ -129,6 +129,39 @@ describe('IR 编译', () => {
     ]);
   });
 
+  it.each(['minecraft:cobblestone_wall', AIR])('门上半格不能被额外设计成 %s', (state) => {
+    const design = {
+      site_mode: 'new',
+      size_xyz: [1, 3, 1],
+      layers: [[[STONE]], [[DOOR_LOW]], [[state]]],
+    };
+    const accepted = acceptBlueprint(design);
+    expect(accepted.ok).toBe(false);
+    expect(accepted.failures).toEqual([{
+      path: 'layers[2][0][0]',
+      state: expect.stringContaining(state),
+      reason: expect.stringContaining('局部坐标 (0,1,0) 时会占用伴随格 (0,2,0)'),
+    }]);
+  });
+
+  it('横向的床头也不能被占用，保留格及图外仍可隐式生成上半格', () => {
+    const occupied = acceptBlueprint({
+      site_mode: 'retrofit',
+      size_xyz: [1, 1, 2],
+      layers: [[[BED_FOOT], [STONE]]],
+    });
+    expect(occupied.failures[0]).toMatchObject({
+      path: 'layers[0][1][0]', reason: expect.stringContaining('伴随格 (0,0,1)'),
+    });
+    for (const top of [[], [[['minecraft:structure_void']]]]) {
+      expect(acceptBlueprint({
+        site_mode: 'new',
+        size_xyz: [1, 2 + top.length, 1],
+        layers: [[[STONE]], [[DOOR_LOW]], ...top],
+      }).ok).toBe(true);
+    }
+  });
+
   it('并块不跨层——一柱石头出三步,层序才说得清', () => {
     const plan = compileBlueprint(normalizeBlueprint({
       site_mode: 'retrofit',

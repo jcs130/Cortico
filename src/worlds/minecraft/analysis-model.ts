@@ -5,7 +5,9 @@ const MAX_PNG_BYTES = 1024 * 1024;
 const MAX_FACT_CHARS = 5_000;
 const MAX_FOCUS_CHARS = 200;
 const MAX_REPLY_CHARS = 1_200;
-const MAX_OUTPUT_TOKENS = 500;
+// The Responses budget includes hidden reasoning. A low-effort vision request
+// can spend 500 tokens reasoning before it returns any visible assessment.
+const MAX_IMAGE_OUTPUT_TOKENS = 1_200;
 const MAX_BATTLE_OUTPUT_TOKENS = 1_000;
 const REQUEST_TIMEOUT_MS = 20_000;
 const PNG_SIGNATURE = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10);
@@ -45,7 +47,8 @@ export function loadMinecraftAnalysisModel(env: NodeJS.ProcessEnv = process.env)
     return request({
       model: battle ? battleModel : model, effort: battle ? battleReasoning : reasoning,
       instruction, content, timeoutMs: REQUEST_TIMEOUT_MS,
-      maxOutputTokens: battle ? MAX_BATTLE_OUTPUT_TOKENS : MAX_OUTPUT_TOKENS, maxTextChars: MAX_REPLY_CHARS,
+      maxOutputTokens: battle ? MAX_BATTLE_OUTPUT_TOKENS : MAX_IMAGE_OUTPUT_TOKENS, maxTextChars: MAX_REPLY_CHARS,
+      reportIncompleteReason: !battle,
     }, signal);
   };
 

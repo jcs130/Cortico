@@ -30,7 +30,7 @@ import { invCount, invSnapshot } from './inventory.ts';
 import { matchMaterialName } from './chests.ts';
 import { type BlockFace, type Cell } from './geometry.ts';
 import {
-  billForSteps, blueprintProgress, blueprintStepStateMatches, diffBlueprint,
+  billForSteps, blueprintCompanionConflictNote, blueprintProgress, blueprintStepStateMatches, diffBlueprint,
   renderBlueprintAdvisories, stepCountThroughLayer, stepToBuildCall, summarizeReadback, toWorld,
   type BlueprintCheckCell, type BlueprintConflict, type BlueprintDiff, type BlueprintStep,
   type ItemTally, type ReadbackEntry,
@@ -884,6 +884,8 @@ export async function skillBuildBlueprint(
       ],
     );
   }
+  const conflict = blueprintCompanionConflictNote(site.key, site.plan);
+  if (conflict) throw new SkillBlocked(conflict.text, conflict.details);
   const seat = call.at ? resolveAt(bot, call.at) : null;
   const anchor: PositionXYZ | null = seat
     ? [seat.x, seat.y, seat.z]
