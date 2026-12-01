@@ -67,6 +67,7 @@ export interface MinecraftServerState extends MinecraftLaneCommon {
     target: string;
     username: string;
     version: string;
+    negotiated?: { version: string; protocol: number | null; stack: string } | null;
     attempt: number;
     failure: string | null;
   };

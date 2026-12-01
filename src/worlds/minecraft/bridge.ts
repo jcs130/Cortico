@@ -23,14 +23,19 @@ import { trackWindowProps } from './containers.ts';
 import { installTreadWater } from './travel.ts';
 import { trackMaps } from './map-view.ts';
 import { trackDamageSources } from './damage-source.ts';
-import { errorFailure, kickFailure, type LinkState, type LinkTarget } from './link.ts';
+import { errorFailure, kickFailure, sameTarget, type LinkState, type LinkTarget, type NegotiatedProtocol } from './link.ts';
 import type { ServerLoginSetup } from './server-login.ts';
-import { borrowedScaffoldTracker } from './connected-services.ts';
+import { borrowedScaffoldTracker, type ConnectedProtocolResolver, type ConnectedProtocolStack } from './connected-services.ts';
 
 interface BridgeOptions extends LinkTarget {
   /** prismarine-viewer 网页端口;0=不开 viewer */
   viewerPort: number;
   serverLogin?: ServerLoginSetup;
+  resolveProtocolStack?: ConnectedProtocolResolver;
+  protocolProfile?: {
+    target: LinkTarget;
+    options: Omit<Parameters<ConnectedProtocolResolver>[0], 'requestedVersion' | 'host' | 'port' | 'signal'>;
+  };
   prepareBot?: (bot: mineflayer.Bot) => void;
   attachWaterNavigation?: (bot: mineflayer.Bot) => () => void;
   attachViewer?: (bot: mineflayer.Bot, signal: AbortSignal) => Promise<{close(): Promise<void>}>;
@@ -219,6 +224,8 @@ export class Bridge {
   /** 当前这代连接收到的最后一个错误;断开时与断开理由一起成为失败原因 */
   private lastError: Error | null = null;
   private failure: string | null = null;
+  private negotiating = false;
+  private negotiated: NegotiatedProtocol | null = null;
 
   /**
    * 挖掘失败按格坐标记账；连续失败 DIG_BACKOFF_TRIES 次进入退避，
@@ -239,7 +246,8 @@ export class Bridge {
         : this.reconnectTimer !== null
           ? 'retrying'
           : 'connecting';
-    return { phase, target: { ...this.target }, attempt: this.reconnectAttempt, failure: this.failure };
+    return { phase, target: { ...this.target }, attempt: this.reconnectAttempt, failure: this.failure,
+      negotiated: phase === 'online' ? this.negotiated : null };
   }
 
   /** 换连接目标,在下一次 `start` 时采用;只在 stop 之后调用。 */
@@ -327,6 +335,8 @@ export class Bridge {
     const bot = this._bot;
     this._bot = null;
     this.spawned = false;
+    this.negotiating = false;
+    this.negotiated = null;
     this.loginSession = undefined;
     this.loginCredential = null;
     this.lastError = null;
@@ -355,7 +365,7 @@ export class Bridge {
    * 服务器进入 running 时取消退避并立即重连；已连接或正在连接时不操作。
    */
   reconnectNow(reason: string): void {
-    if (this.stopped || this._bot !== null) return;
+    if (this.stopped || this._bot !== null || this.negotiating) return;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -367,20 +377,64 @@ export class Bridge {
 
   private connect(): void {
     if (this.stopped || this.opts.shuttingDown?.()) return;
-    const { log } = this.opts;
-    const { host, port, username, version } = this.target;
+    const { log, resolveProtocolStack, protocolProfile } = this.opts;
+    const target = this.target;
+    const { host, port, username, version } = target;
+    const requestedVersion = version.trim() || 'auto';
+    const protocolOptions = protocolProfile && sameTarget(protocolProfile.target, target) ? protocolProfile.options : undefined;
     const gen = ++this.generation;
     for (const old of [...this.bags.keys()]) {
       if (old < gen) void this.disposeGeneration(old);
     }
     this.bagFor(gen);
     this.spawned = false;
+    this.negotiated = null;
     this.lastError = null;
     log.info(`minecraft 连接 ${host}:${port} as ${username} (${version})`);
-    log.info('Minecraft 原生协议依赖', resolvedWireVersions());
+    if (!resolveProtocolStack) {
+      this.openBot(gen, target, requestedVersion, protocolOptions?.handshakeHost);
+      return;
+    }
+
+    this.negotiating = true;
+    const probe = new AbortController();
+    this.bagFor(gen).register('protocol probe', () => probe.abort());
+    const current = () => !this.stopped && this.generation === gen && this.target === target && !this.opts.shuttingDown?.();
+    void resolveProtocolStack({
+      ...protocolOptions, requestedVersion, host, port, signal: probe.signal,
+    }).then((stack) => {
+      if (!current()) return;
+      this.openBot(gen, target, stack.minecraftVersion, protocolOptions?.handshakeHost, stack);
+    }).catch((err: unknown) => {
+      if (!current()) return;
+      this.failure = errorFailure(err instanceof Error ? err : new Error(String(err)));
+      log.warn(`协议栈选择失败: ${this.failure}`);
+      if ((err as NodeJS.ErrnoException | null)?.code === 'MINECRAFT_JAVA_PROTOCOL_UNSUPPORTED') {
+        this.started = false;
+        this.stopped = true;
+        void this.disposeGeneration(gen);
+        this.opts.onDisconnect(this.failure, false, this.reconnectAttempt);
+        return;
+      }
+      this.scheduleReconnect(this.failure);
+    }).finally(() => {
+      if (this.generation === gen) this.negotiating = false;
+    });
+  }
+
+  private openBot(gen: number, target: LinkTarget, selectedVersion: string, handshakeHost?: string, stack?: ConnectedProtocolStack): void {
+    const { log } = this.opts;
+    const { host, port, username, version } = target;
+    const factory = stack?.experimental ? stack.mineflayer : mineflayer;
+    const endpoint = stack?.endpoint;
+    const fakeHost = endpoint?.fakeHost || handshakeHost;
+    if (!stack?.experimental) log.info('Minecraft 原生协议依赖', resolvedWireVersions());
     let bot: mineflayer.Bot;
     try {
-      bot = mineflayer.createBot({ host, port, username, version, auth: 'offline',
+      bot = factory.createBot({
+        host: endpoint?.host ?? host, port: endpoint?.port ?? port, username,
+        version: selectedVersion === 'auto' ? undefined : selectedVersion, auth: 'offline',
+        ...(fakeHost ? { fakeHost } : {}),
         ...(this.opts.serverLogin ? { logErrors: false, hideErrors: true } : {}),
       });
     } catch (err) {
@@ -408,6 +462,14 @@ export class Bridge {
     );
 
     const current = () => !this.stopped && this._bot === bot && this.generation === gen;
+    const actualProtocol = (): NegotiatedProtocol => {
+      const protocol = Number(bot.protocolVersion);
+      return { version: bot.version, protocol: Number.isInteger(protocol) && protocol > 0 ? protocol : null,
+        stack: stack?.kind ?? 'official' };
+    };
+    bot.once('inject_allowed', () => {
+      if (current()) log.info('Minecraft 原生协议已协商', { requestedVersion: version, ...actualProtocol() });
+    });
     let spawnSeen = false;
     const serverLogin = this.opts.serverLogin;
     let login: ReturnType<ServerLoginSetup['install']> | undefined;
@@ -418,6 +480,8 @@ export class Bridge {
       this.refusedStreak = 0;
       this.spawned = true;
       this.failure = null;
+      this.negotiated = actualProtocol();
+      log.info('Minecraft 实际连接协议', { requestedVersion: version, ...this.negotiated });
       this.installSpawnGear(bot, gen);
       this.opts.onSpawn();
       /** spawn 在死亡重生时也触发，连接装配使用 once；持续监听处理同连接重生。 */
@@ -444,6 +508,7 @@ export class Bridge {
       }
       this._bot = null;
       this.spawned = false;
+      this.negotiated = null;
       this.loginSession = undefined;
       this.loginCredential = null;
       this.failure = failure;

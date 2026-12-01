@@ -2,7 +2,7 @@ import { createRequire } from 'node:module';
 import { backgroundMinecraftAnalysisEnabled, MINECRAFT_ANALYSIS_TOOL } from './analysis-jobs.ts';
 import { isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type { Bot } from 'mineflayer';
+import type { Bot, BotOptions } from 'mineflayer';
 import type { Vec3 } from 'vec3';
 import type { ToolDef } from '../../core/types.ts';
 import type { MinecraftConfigSection } from './config.ts';
@@ -14,6 +14,25 @@ import { Aborted, type SkillContext } from './skill-context.ts';
 import type { ShowTempo } from './show.ts';
 
 type Declaration = Omit<ToolDef, 'handler'>;
+export interface ConnectedProtocolStack {
+  kind: 'official' | 'experimental-26.2';
+  minecraftVersion: string;
+  protocol?: number;
+  mineflayer: { createBot(options: BotOptions): Bot };
+  experimental: boolean;
+  endpoint?: { host: string; port: number; fakeHost?: string };
+}
+export type ConnectedProtocolResolver = (options: {
+  requestedVersion: string;
+  host: string;
+  port: number;
+  handshakeHost?: string;
+  publicDnsFallback?: boolean;
+  pinnedAddresses?: readonly string[];
+  dohResolvers?: readonly string[];
+  connectTimeoutMs?: number;
+  signal?: AbortSignal;
+}) => Promise<ConnectedProtocolStack>;
 export type BlueprintSubmissionDecoder = (args: Record<string, unknown>) =>
   { submission: Record<string, unknown> } | { error: string };
 type CommandRules = { commands?: { mode?: 'all' | 'allowlist'; allow?: string[]; block?: string[]; minIntervalMs?: number }; privateMessages?: boolean };
@@ -123,6 +142,8 @@ export interface ViewerCraftHooks {
 }
 interface ConnectedProfile {
   host: string; port: number; username: string; version: string;
+  fakeHost?: string; publicDnsFallback?: boolean; connectAddresses?: string[]; dohResolvers?: string[];
+  connectTimeoutMs?: number;
   server?: string; knowledge?: unknown;
   serverSafety?: CommandRules;
   viewerAssetsDir?: string; viewerMaxSessions?: number; remoteTextures?: boolean;
@@ -150,6 +171,7 @@ interface CatalogSummary {
 }
 
 interface ServicesSdk extends Partial<ConnectedStorageSdk> {
+  resolveJavaProtocolStack?: ConnectedProtocolResolver;
   skillConnectedMenuAction?: ConnectedMenuPort;
   borrowTemporaryScaffoldTracker?(bot: Bot): BorrowedScaffoldTracker;
   installInventoryWindowSyncGuard?(bot: Bot, diag?: Pick<MinecraftLog, 'write'>): void;

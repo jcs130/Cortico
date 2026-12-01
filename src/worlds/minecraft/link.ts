@@ -17,6 +17,12 @@ export interface LinkTarget {
  */
 export type LinkPhase = 'stopped' | 'connecting' | 'online' | 'retrying';
 
+export interface NegotiatedProtocol {
+  version: string;
+  protocol: number | null;
+  stack: 'official' | 'experimental-26.2';
+}
+
 export interface LinkState {
   phase: LinkPhase;
   target: LinkTarget;
@@ -24,6 +30,8 @@ export interface LinkState {
   attempt: number;
   /** 最近一次失败的原因;开启连接与进入世界时清空 */
   failure: string | null;
+  /** Version observed on the authenticated connection. */
+  negotiated: NegotiatedProtocol | null;
 }
 
 export function sameTarget(a: LinkTarget, b: LinkTarget): boolean {
@@ -60,7 +68,7 @@ const KICK_KINDS: ReadonlyArray<{ kind: string; keys: readonly string[]; text: R
 ];
 
 /** 网络库报出的版本不符(nmp 的版本检查与 mineflayer 的协议表) */
-const VERSION_ERROR = /this server is version|is not supported/i;
+const VERSION_ERROR = /this server is version|is not supported|unsupported protocol/i;
 
 /** 服务器 NBT 形式的文本组件化成普通对象(1.20.3 起断开理由走 NBT) */
 function simplifyNbt(node: unknown): unknown {
@@ -136,7 +144,7 @@ export function errorFailure(err: Error | null, end?: string): string {
   const code = (err as NodeJS.ErrnoException).code ?? '';
   const message = errorText(err);
   if (NETWORK_CODES.has(code) || [...NETWORK_CODES].some((c) => message.includes(c))) return `网络:${message}`;
-  if (VERSION_ERROR.test(message)) return `版本:${message}`;
+  if (code === 'MINECRAFT_JAVA_PROTOCOL_UNSUPPORTED' || VERSION_ERROR.test(message)) return `版本:${message}`;
   return message;
 }
 

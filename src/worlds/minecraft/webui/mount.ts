@@ -146,10 +146,12 @@ function linkRows(ctx: WebUiPanelContext, T: Text, st: MinecraftServerState): We
   const M = T.mount;
   const external = st.mode === 'external';
   const link = st.link;
+  const version = link.negotiated?.version ?? link.version;
+  const protocol = link.negotiated?.protocol;
   const rows: WebUiKvRow[] = [];
   if (external) {
     rows.push(
-      { k: M.target, v: `${link.username}@${link.target}(${link.version})` },
+      { k: M.target, v: `${link.username}@${link.target}(${version}${protocol == null ? '' : ` / ${protocol}`})` },
       { k: M.port, v: ui.pill(st.reachable ? M.reachable : M.unreachable, st.reachable ? 'on' : 'off') },
     );
   }
