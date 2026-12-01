@@ -6,6 +6,8 @@ import type { Bot, BotOptions } from 'mineflayer';
 import type { Vec3 } from 'vec3';
 import type { ToolDef } from '../../core/types.ts';
 import type { MinecraftConfigSection } from './config.ts';
+import type { BlueprintPlan } from './blueprint-plan.ts';
+import type { NormalizedBlueprint, PositionXYZ, VoxelMetrics } from './blueprint.ts';
 import type { MinecraftLog } from './log.ts';
 import type { FallRecoverySurface } from './executor.ts';
 import { connectedVisualToolDecls } from './connected-visual.ts';
@@ -35,6 +37,14 @@ export type ConnectedProtocolResolver = (options: {
 }) => Promise<ConnectedProtocolStack>;
 export type BlueprintSubmissionDecoder = (args: Record<string, unknown>) =>
   { submission: Record<string, unknown> } | { error: string };
+type BlueprintCellPosition = Readonly<PositionXYZ>;
+export interface BlueprintCellEdit { at: BlueprintCellPosition; from: string; to: string }
+export type ConnectedBlueprintPatch = (base: NormalizedBlueprint, edits: readonly BlueprintCellEdit[]) =>
+  | { ok: true; blueprint: NormalizedBlueprint; plan: BlueprintPlan; metrics: VoxelMetrics; changedCells: number }
+  | { ok: false; error: string };
+type ConnectedBlueprintInspect = (base: NormalizedBlueprint, cells: readonly BlueprintCellPosition[]) =>
+  | { ok: true; cells: { at: BlueprintCellPosition; state: string }[] }
+  | { ok: false; error: string };
 type CommandRules = { commands?: { mode?: 'all' | 'allowlist'; allow?: string[]; block?: string[]; minIntervalMs?: number }; privateMessages?: boolean };
 export type ConnectedMenuAction = { skill: 'menu_click'; windowId: number; slot: number } | { skill: 'menu_close'; windowId: number };
 export type ConnectedMenuPort = (bot: Bot, call: ConnectedMenuAction,
@@ -189,6 +199,8 @@ interface ServicesSdk extends Partial<ConnectedStorageSdk> {
   installBorrowedCraftTransactions?(bot: Bot, options: ConnectedCraftOptions): ConnectedCraft;
   readonly BLUEPRINT_SUBMIT_TOOL?: Declaration;
   decodeBlueprintSubmission?: BlueprintSubmissionDecoder;
+  prepareBlueprintPatch?: ConnectedBlueprintPatch;
+  readBlueprintCellStates?: ConnectedBlueprintInspect;
   listBlueprintCatalog?(options?: { query?: string }): CatalogSummary[];
   selectBlueprintCatalog?(id: string): { summary: CatalogSummary; plan: Record<string, unknown> } | null;
   readonly SIMPLE_VOICE_CHAT_TOOL: Declaration;

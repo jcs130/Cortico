@@ -25,7 +25,7 @@ import { Bridge } from './bridge.ts';
 import { serverLoginSetup } from './server-login.ts';
 import { randomUUID } from 'node:crypto';
 import { connectedBlueprintSubmission, connectedInventoryReadConfirmed, loadConnectedServices, loadConnectedViewerSdk, prepareConnectedBot,
-  type BlueprintSubmissionDecoder, type IdleReadinessPolicy, type VoiceBlob } from './connected-services.ts';
+  type BlueprintCellEdit, type BlueprintSubmissionDecoder, type IdleReadinessPolicy, type VoiceBlob } from './connected-services.ts';
 import { createConnectedVisual } from './connected-visual.ts';
 import { backgroundMinecraftAnalysisEnabled, MINECRAFT_ANALYSIS_TOOL, MinecraftAnalysisJobs, type MinecraftAnalysisWork } from './analysis-jobs.ts';
 import { loadMinecraftAnalysisModel, type MinecraftAnalysisModel } from './analysis-model.ts';
@@ -1488,13 +1488,13 @@ export class BlueprintBook {
     return this.list().filter((d) => d.restored).length;
   }
 
-  /** 受理成功的一份进表 + 落盘。同键覆盖 = 重出图,施工绑定跟着作废(图变了,进度不算数) */
+  /** 同键重出图删除旧绑定；逐格修订保留锚点并重新核验进度。 */
   save(label: BlueprintLabel, accepted: {
     blueprint: NormalizedBlueprint;
     plan: BlueprintPlan;
     metrics: VoxelMetrics;
   }, identity: BlueprintVersionIdentity = createBlueprintVersion(accepted.blueprint), sourceJobId: string | null = null,
-  at = Date.now()): BlueprintDesign {
+  at = Date.now(), keepSiteAnchors = false): BlueprintDesign {
     if (!identity.versionId.trim() || identity.contentHash !== blueprintContentHash(accepted.blueprint)) {
       throw new Error('蓝图版本身份与规范化内容不一致');
     }
@@ -1514,7 +1514,15 @@ export class BlueprintBook {
     this.designs.set(label.key, design);
     if (replaced) {
       for (const dimensions of this.sites.values()) {
-        for (const space of dimensions.values()) space.delete(label.key);
+        for (const space of dimensions.values()) {
+          const binding = space.get(label.key);
+          if (!binding) continue;
+          if (keepSiteAnchors) {
+            space.set(label.key, { ...binding, cursor: 0, at, survey: null, startedAt: null });
+          } else {
+            space.delete(label.key);
+          }
+        }
       }
     }
     this.persist();
@@ -1534,6 +1542,15 @@ export class BlueprintBook {
 
   binding(key: string): BlueprintBinding | undefined {
     return this.sites.get(this.currentRealm)?.get(this.currentDimension)?.get(key);
+  }
+
+  hasSiteBindings(key: string): boolean {
+    for (const dimensions of this.sites.values()) {
+      for (const space of dimensions.values()) {
+        if (space.has(key)) return true;
+      }
+    }
+    return false;
   }
 
   /** 首次开工登记锚点(realm 域);再给一个不同的锚点 = 换地方重盖,游标归零 */
@@ -1591,7 +1608,8 @@ export class BlueprintBook {
     const miss = short ? `,还缺${zhName(short.item)} ${short.missing}` : '';
     if (!bound) return `已装载,还没开工${miss}`;
     if (bound.startedAt === null) {
-      const conflicts = (bound.survey?.wrongBlock ?? 0) + (bound.survey?.shouldBeAir ?? 0);
+      if (!bound.survey) return `已保留工地锚点,待复查${miss}`;
+      const conflicts = bound.survey.wrongBlock + bound.survey.shouldBeAir;
       return `已初探,还没开工${conflicts > 0 ? `,冲突 ${conflicts} 格` : ''}${miss}`;
     }
     return `已施工 ${Math.round(progress.ratio * 100)}%(${CURSOR_AS_OF})${miss}`;
@@ -1617,7 +1635,7 @@ export class BlueprintBook {
         : bound.startedAt === null
           ? `已初探${bound.survey
             ? `(冲突 ${bound.survey.wrongBlock + bound.survey.shouldBeAir} 格)`
-            : ''},还没开工`
+            : ',待复查'},还没开工`
         : progress.steps.done >= progress.steps.total ? '已施工完' : `已施工 ${Math.round(progress.ratio * 100)}%`;
       return `${d.key} ${how}`;
     });
@@ -1811,9 +1829,13 @@ const BLUEPRINT_DOC = [
   '  立刻回执"开工了",几分钟后成没成都会浮上来。同键再下一次 = 带新要求重出图。',
   '· {"save":{…}} —— 交一份现成的设计;',
   '  太大就分批:每批带同样的 key/size_xyz/palette,加 "append":true,layers 只放接着的几层。'
-    + '分批齐了先成为 draft,不会替换当前可执行版本。',
+    + '分批齐了或整份覆盖已有工地的图，先成为待 accept 的 draft。',
   '· {"accept":{"key":"farm-v2","version_id":"…","content_hash":"…"}} —— '
     + '核对回执里的版本与摘要后,把完整 draft 提升成当前可执行版本。',
+  '· ' + JSON.stringify({ patch: { key: 'farm-v2', base_content_hash: '…',
+    edits: [{ at: [1, 2, 3], from: 'minecraft:stone', to: 'minecraft:structure_void' }] } })
+    + ' —— 按蓝图内 [X,Y,Z] 精确修订，先成 draft。accept 后保留工地锚点，重新核验进度。',
+  '· {"inspect":{"key":"farm-v2","cells":[[1,2,3]]}} —— 查蓝图当前版本摘要和指定格的完整状态。',
   '· {"reserve_override":{"reason":"紧急脱困","ttl_sec":30,"max_blocks":8}} —— '
     + '限时借用蓝图保留料;原因、时效和最大块数缺一不可,用后标记需补料。',
   '· {} —— 看现在装载着哪几份、施工到哪儿了、还缺什么。',
@@ -1841,13 +1863,15 @@ type BlueprintOp =
       jobId: string | null; versionId: string | null;
     }
   | { kind: 'design'; key: string; name: string | null; brief: string }
+  | { kind: 'inspect'; key: string; cells: PositionXYZ[] }
+  | { kind: 'patch'; key: string; baseContentHash: string; edits: BlueprintCellEdit[] }
   | { kind: 'accept'; key: string; versionId: string; contentHash: string }
   | { kind: 'reserveOverride'; reason: string; ttlMs: number; maxBlocks: number }
   | { kind: 'unload'; key: string };
 
-/** `{}` = 查询；其余顶层字段各是一次写，一次只受理一个。 */
+/** 一次受理一个操作；空参数列出蓝图。 */
 export function parseBlueprintArgs(args: Record<string, unknown>): BlueprintOp | { error: string } {
-  const given = (['save', 'design', 'accept', 'reserve_override', 'unload', 'catalog', 'import_template'] as const)
+  const given = (['save', 'design', 'inspect', 'patch', 'accept', 'reserve_override', 'unload', 'catalog', 'import_template'] as const)
     .filter((k) => args[k] !== undefined && args[k] !== null);
   if (given.length === 0) return { kind: 'query' };
   if (given.length > 1) {
@@ -1900,6 +1924,30 @@ export function parseBlueprintArgs(args: Record<string, unknown>): BlueprintOp |
     if (!brief) return { error: 'design.brief 要一段话:这项结构或工程要什么样,你自己说清楚' };
     return { kind: 'design', key: label.key, name: label.name, brief };
   }
+  if (which === 'inspect') {
+    if (!Array.isArray(body.cells) || body.cells.length === 0 || body.cells.length > 24
+      || !body.cells.every(blueprintCellPosition)) {
+      return { error: 'inspect.cells 要填 1 至 24 个蓝图内坐标 [X,Y,Z]' };
+    }
+    return { kind: 'inspect', key: label.key, cells: body.cells };
+  }
+  if (which === 'patch') {
+    const baseContentHash = typeof body.base_content_hash === 'string' ? body.base_content_hash.trim().toLowerCase() : '';
+    if (!/^[0-9a-f]{64}$/.test(baseContentHash)) return { error: 'patch.base_content_hash 要填当前蓝图的 64 位摘要' };
+    if (!Array.isArray(body.edits) || body.edits.length === 0 || body.edits.length > 256) {
+      return { error: 'patch.edits 要填 1 至 256 条格子修订' };
+    }
+    const edits: BlueprintCellEdit[] = [];
+    for (const edit of body.edits) {
+      if (!edit || typeof edit !== 'object') return { error: 'patch.edits 的每条修订都需要 at、from 和 to' };
+      const { at, from, to } = edit as Record<string, unknown>;
+      if (!blueprintCellPosition(at) || typeof from !== 'string' || typeof to !== 'string') {
+        return { error: 'patch.edits 的每条修订都需要 at:[X,Y,Z]、from 和 to 方块状态' };
+      }
+      edits.push({ at, from, to });
+    }
+    return { kind: 'patch', key: label.key, baseContentHash, edits };
+  }
   if (which === 'accept') {
     const versionId = typeof body.version_id === 'string' ? body.version_id.trim() : '';
     const contentHash = typeof body.content_hash === 'string' ? body.content_hash.trim().toLowerCase() : '';
@@ -1910,6 +1958,10 @@ export function parseBlueprintArgs(args: Record<string, unknown>): BlueprintOp |
   const jobId = typeof body.job_id === 'string' && body.job_id.trim() ? body.job_id.trim() : null;
   const versionId = typeof body.version_id === 'string' && body.version_id.trim() ? body.version_id.trim() : null;
   return { kind: 'save', submission: body, label, append: body.append === true, jobId, versionId };
+}
+
+function blueprintCellPosition(value: unknown): value is PositionXYZ {
+  return Array.isArray(value) && value.length === 3 && [...value].every(Number.isSafeInteger);
 }
 
 /** 分批 save 的缓冲：层数按声明的 Y 齐了才进入完整 draft。 */
@@ -1935,6 +1987,7 @@ interface BlueprintReadyDraft extends BlueprintVersionIdentity {
   plan: BlueprintPlan;
   metrics: VoxelMetrics;
   repairText: string;
+  revisionBase?: BlueprintVersionIdentity & { keepSiteAnchors: boolean };
   at: number;
 }
 
@@ -2270,7 +2323,8 @@ export const MINECRAFT_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
     description:
       'Design and hold Minecraft project blueprints: buildings, farms, mob systems, pits, redstone, '
       + 'and other functional structures. Hand a brief to background thinking, submit a finished '
-      + 'design, select a catalog template, inspect what is loaded, or drop one. A loaded blueprint is what mc_do build works from. '
+      + 'design, patch individual cells, select a catalog template, inspect what is loaded, or drop one. '
+      + 'A loaded blueprint is what mc_do build works from. '
       + 'Designs survive a world change; how far one is built does not.',
     parameters: {
       type: 'object',
@@ -2343,6 +2397,39 @@ export const MINECRAFT_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
             content_hash: { type: 'string' },
           },
           required: ['key', 'version_id', 'content_hash'],
+        },
+        inspect: {
+          type: 'object',
+          description: '查当前蓝图摘要和指定格的完整状态，无需读取整张图。',
+          properties: {
+            key: { type: 'string' },
+            cells: {
+              type: 'array', minItems: 1, maxItems: 24,
+              items: { type: 'array', items: { type: 'integer' }, minItems: 3, maxItems: 3 },
+            },
+          },
+          required: ['key', 'cells'],
+        },
+        patch: {
+          type: 'object',
+          description: '按当前版本的格子旧状态做局部修订。生成待 accept 的草稿，保留工地锚点。',
+          properties: {
+            key: { type: 'string' },
+            base_content_hash: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+            edits: {
+              type: 'array', minItems: 1, maxItems: 256,
+              items: {
+                type: 'object',
+                properties: {
+                  at: { type: 'array', items: { type: 'integer' }, minItems: 3, maxItems: 3 },
+                  from: { type: 'string', maxLength: 512, description: '蓝图中该格当前的完整方块状态' },
+                  to: { type: 'string', maxLength: 512, description: '要写入的完整方块状态' },
+                },
+                required: ['at', 'from', 'to'],
+              },
+            },
+          },
+          required: ['key', 'base_content_hash', 'edits'],
         },
         reserve_override: {
           type: 'object',
@@ -5114,8 +5201,7 @@ export class MinecraftWorld implements World {
   // ── mc_blueprint ─────────────────────────────────────────────────────────
 
   /**
-   * mc_blueprint:四条路(查询 / save / design / unload)。与 mc_goal 同一档 ——
-   * 不进队列、不产生任务事件;design 的构思在后台跑,这里只给受理回执。
+   * 蓝图操作不进身体队列。design 的构思在后台跑；这里只给受理回执。
    */
   private setBlueprint(args: Record<string, unknown>): string {
     const op = parseBlueprintArgs(args);
@@ -5129,6 +5215,8 @@ export class MinecraftWorld implements World {
       case 'unload': return this.blueprintUnload(op.key);
       case 'save': return this.blueprintSave(op);
       case 'design': return this.blueprintDesign(op);
+      case 'inspect': return this.blueprintInspect(op);
+      case 'patch': return this.blueprintPatch(op);
       case 'accept': return this.blueprintAccept(op);
       case 'reserveOverride': return this.blueprintReserveOverride(op);
     }
@@ -5600,7 +5688,7 @@ export class MinecraftWorld implements World {
       const progress = blueprintProgress(d.plan.steps, bound?.cursor ?? 0);
       const where = bound
         ? bound.startedAt === null
-          ? `锚点 (${bound.anchor.join(', ')});初探已保存,尚未开工`
+          ? `锚点 (${bound.anchor.join(', ')});${bound.survey ? '初探已保存,尚未开工' : '待复查后开工'}`
             + `${bound.survey
               ? `(冲突 ${bound.survey.wrongBlock + bound.survey.shouldBeAir} 格,读不到 ${bound.survey.unknown} 格)`
               : ''}`
@@ -5667,6 +5755,22 @@ export class MinecraftWorld implements World {
         this.blueprintReadyDrafts.set(prepared.draft.versionId, prepared.draft);
         job.outputVersionId = prepared.draft.versionId;
         return this.blueprintReadyReceipt(prepared.draft, '后台交稿已绑定本轮 job,等本轮收尾后再决定是否提升');
+      }
+      const current = this.blueprints.get(key);
+      if (current && this.blueprints.hasSiteBindings(key)) {
+        if (current.contentHash === prepared.draft.contentHash) {
+          return `[mc_blueprint] 「${key}」内容与当前版本一致，工地锚点与进度仍有效`
+            + `(版本 ${current.versionId}，内容摘要 ${current.contentHash})。`;
+        }
+        const draft = prepared.draft;
+        const keepSiteAnchors = current.blueprint.site_mode === draft.blueprint.site_mode
+          && current.blueprint.size_xyz.every((size, index) => size === draft.blueprint.size_xyz[index]);
+        draft.revisionBase = { versionId: current.versionId, contentHash: current.contentHash, keepSiteAnchors };
+        this.blueprintReadyDrafts.set(draft.versionId, draft);
+        return this.blueprintReadyReceipt(draft, '整图替换草稿待核对。'
+          + `施工格 ${current.plan.placeCells}→${draft.plan.placeCells}，`
+          + `明确清空 ${blueprintVoidCounts(current.blueprint).clear}→${blueprintVoidCounts(draft.blueprint).clear} 格。`
+          + (keepSiteAnchors ? '提升后保留工地锚点并复查' : '提升后须重新登记工地锚点'));
       }
       return this.blueprintPromote(prepared.draft).receipt;
     }
@@ -5794,6 +5898,42 @@ export class MinecraftWorld implements World {
       + coda;
   }
 
+  private blueprintPatch(op: Extract<BlueprintOp, { kind: 'patch' }>): string {
+    const current = this.blueprints.get(op.key);
+    if (!current) return `[mc_blueprint 失败] 「${op.key}」目前没有装载可修订的版本`;
+    if (current.contentHash !== op.baseContentHash) {
+      return `[mc_blueprint 失败] 「${op.key}」当前内容摘要已变为 ${current.contentHash}，请重新核对改格`;
+    }
+    const prepare = this.connectedServices?.sdk.prepareBlueprintPatch;
+    if (!prepare) return '[mc_blueprint 失败] 当前连接的 SDK 尚未提供局部修订';
+    const result = prepare(current.blueprint, op.edits);
+    if (!result.ok) return `[mc_blueprint 失败] 「${op.key}」修订未受理：${result.error}`;
+    const draft: BlueprintReadyDraft = {
+      kind: 'ready',
+      label: { key: current.key, name: current.name },
+      sourceJobId: null,
+      versionId: createBlueprintVersionId(),
+      contentHash: blueprintContentHash(result.blueprint),
+      blueprint: result.blueprint, plan: result.plan, metrics: result.metrics,
+      revisionBase: { versionId: current.versionId, contentHash: current.contentHash, keepSiteAnchors: true },
+      repairText: '',
+      at: Date.now(),
+    };
+    this.blueprintReadyDrafts.set(draft.versionId, draft);
+    return this.blueprintReadyReceipt(draft, `修订 ${result.changedCells} 格已成草稿，等待核对后提升`);
+  }
+
+  private blueprintInspect(op: Extract<BlueprintOp, { kind: 'inspect' }>): string {
+    const current = this.blueprints.get(op.key);
+    if (!current) return `[mc_blueprint 失败] 「${op.key}」目前没有装载`;
+    const read = this.connectedServices?.sdk.readBlueprintCellStates;
+    if (!read) return '[mc_blueprint 失败] 当前连接的 SDK 尚未提供逐格读取';
+    const result = read(current.blueprint, op.cells);
+    if (!result.ok) return `[mc_blueprint 失败] ${result.error}`;
+    return `「${op.key}」尺寸 ${current.blueprint.size_xyz.join('×')}，内容摘要 ${current.contentHash}。\n`
+      + result.cells.map(({ at, state }) => `[${at.join(',')}] ${state}`).join('\n');
+  }
+
   /** draft → accepted/current；可选 expected 是后台 job 的同键代次比较并交换边界。 */
   private blueprintPromote(
     draft: BlueprintReadyDraft,
@@ -5812,7 +5952,8 @@ export class MinecraftWorld implements World {
       blueprint: draft.blueprint,
       plan: draft.plan,
       metrics: draft.metrics,
-    }, { versionId: draft.versionId, contentHash: draft.contentHash }, draft.sourceJobId);
+    }, { versionId: draft.versionId, contentHash: draft.contentHash }, draft.sourceJobId,
+    Date.now(), draft.revisionBase?.keepSiteAnchors ?? false);
     this.markBlueprintMutation(draft.label.key);
     this.blueprintReadyDrafts.delete(draft.versionId);
     this.syncBlueprintResources();
@@ -5832,7 +5973,9 @@ export class MinecraftWorld implements World {
         + `(明确清空 ${voids.clear} 格、保留原状 ${voids.preserve} 格),用料 top:${materialsTop(design.plan)};`
         + `编译成 ${design.plan.steps.length} 步。${draft.repairText}`
         + `版本 ${design.versionId},内容摘要 ${design.contentHash}。\n`
-        + `已装载,build 就能用:{"skill":"build","blueprint":"${design.key}","at":[x,y,z]}`
+        + (draft.revisionBase?.keepSiteAnchors && this.blueprints.binding(design.key)
+          ? `已保留原工地锚点，先试算 {"skill":"build","blueprint":"${design.key}","dryRun":true}。`
+          : `已装载,build 就能用:{"skill":"build","blueprint":"${design.key}","at":[x,y,z]}`)
         + '(at 是蓝图 [0,0,0] 落在世界的哪一格;改造图第一次只探测,'
         + '两种工地都要你审阅过冲突格、带 confirm:true 才清场)。'
         + (design.plan.advisories.length > 0
@@ -5856,6 +5999,16 @@ export class MinecraftWorld implements World {
     }
     if (draft.contentHash !== op.contentHash) {
       return `[mc_blueprint 失败] content_hash 对不上;draft 没提升,current 没变`;
+    }
+    if (draft.revisionBase) {
+      const current = this.blueprints.get(op.key);
+      if (current?.contentHash !== draft.revisionBase.contentHash || current.versionId !== draft.revisionBase.versionId) {
+        return `[mc_blueprint 失败] 「${op.key}」的修订所用版本已变化，草稿保留，请基于当前版本重新修订`;
+      }
+      const step = this.executor?.currentStep;
+      if (step?.skill === 'build' && 'blueprint' in step && step.blueprint === op.key) {
+        return `[mc_blueprint 失败] 「${op.key}」仍在施工，草稿保留，等本步结束后再提升`;
+      }
     }
     return this.blueprintPromote(draft).receipt;
   }

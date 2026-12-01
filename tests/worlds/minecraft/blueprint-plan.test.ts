@@ -823,3 +823,19 @@ describe('回读三分类', () => {
     expect(summary.failedSamples).toHaveLength(2);
   });
 });
+
+it('reports an occupied upper door cell before the lower door is placed', () => {
+  const lower = 'minecraft:oak_door[half=lower,facing=south,hinge=left,open=false,powered=false]';
+  const accepted = acceptBlueprint({
+    size_xyz: [1, 3, 1], site_mode: 'retrofit', axis_order: 'YZX',
+    palette: ['minecraft:stone', lower, lower.replace('half=lower', 'half=upper')],
+    layers: [[[0]], [[1]], [[2]]],
+  });
+  expect(accepted.ok).toBe(true);
+  const diff = diffBlueprint(accepted.blueprint!, accepted.plan!, [0, 64, 0], (_x, y) =>
+    y === 64 ? 'stone' : y === 66 ? 'cobblestone_wall' : 'air');
+  expect(diff).toMatchObject({ matched: 1, missing: 1, cursor: 1 });
+  expect(diff.conflicts).toMatchObject([
+    { pos: [0, 66, 0], expect: 'minecraft:oak_door', actual: 'minecraft:cobblestone_wall' },
+  ]);
+});
