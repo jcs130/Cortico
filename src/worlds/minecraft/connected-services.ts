@@ -4,7 +4,7 @@ import { isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Bot, BotOptions } from 'mineflayer';
 import type { Vec3 } from 'vec3';
-import type { ToolDef } from '../../core/types.ts';
+import type { BlobInput, ToolDef } from '../../core/types.ts';
 import type { MinecraftConfigSection } from './config.ts';
 import type { BlueprintPlan } from './blueprint-plan.ts';
 import type { NormalizedBlueprint, PositionXYZ, VoxelMetrics } from './blueprint.ts';
@@ -16,6 +16,16 @@ import { Aborted, type SkillContext } from './skill-context.ts';
 import type { ShowTempo } from './show.ts';
 
 type Declaration = Omit<ToolDef, 'handler'>;
+interface ConnectedMapReadout {
+  text: string;
+  data: { status: 'invalid' | 'inventory_syncing' | 'no_maps' | 'not_carried' | 'waiting' | 'listed' | 'ready' };
+  blobs?: BlobInput[];
+}
+export interface ConnectedMapMetadata {
+  xCenter: number;
+  zCenter: number;
+  dimension?: string | null;
+}
 export interface ConnectedProtocolStack {
   kind: 'official' | 'experimental-26.2';
   minecraftVersion: string;
@@ -191,6 +201,11 @@ interface CatalogSummary {
 }
 
 interface ServicesSdk extends Partial<ConnectedStorageSdk> {
+  trackMaps?(bot: Bot): void;
+  readHeldMap?(bot: Bot, args: Record<string, unknown>, options?: {
+    inventorySynced?: boolean;
+    metadata?: (id: number) => ConnectedMapMetadata | null;
+  }): ConnectedMapReadout;
   resolveJavaProtocolStack?: ConnectedProtocolResolver;
   skillConnectedMenuAction?: ConnectedMenuPort;
   borrowTemporaryScaffoldTracker?(bot: Bot): BorrowedScaffoldTracker;

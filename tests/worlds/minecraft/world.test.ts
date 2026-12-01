@@ -13,6 +13,7 @@ import { SET_SPAWN_TRANSLATE, playerDatPath } from '../../../src/worlds/minecraf
 import { offlineUuid } from '../../../src/worlds/minecraft/client-launch.ts';
 import { renderQueue } from '../../../src/worlds/minecraft/executor.ts';
 import { Bridge } from '../../../src/worlds/minecraft/bridge.ts';
+import { encodePng, trackMaps } from '../../../src/worlds/minecraft/map-view.ts';
 import mineflayer from 'mineflayer';
 import { kickServer } from './kick-server.ts';
 import { MinecraftServerManager, type MinecraftServerState } from '../../../src/worlds/minecraft/server.ts';
@@ -58,6 +59,57 @@ function idleBot(): unknown {
 function stub(m: MinecraftWorld, parts: Record<string, unknown>): void {
   Object.assign(m, parts);
 }
+
+describe('随身地图读取', () => {
+  function rig() {
+    const map = { name: 'filled_map', componentMap: new Map([['map_id', { data: 5 }]]) };
+    const bot = Object.assign(idleBot() as { _client: EventEmitter }, {
+      heldItem: map, getEquipmentDestSlot: () => 45,
+    });
+    const world = new MinecraftWorld({ cfg: cfg() });
+    stub(world, { bridge: { bot, invSynced: true } });
+    const ctx = { role: 'main', log: new FakeHost().log };
+    const read = (args: Record<string, unknown>, acceptsPng: boolean) =>
+      world.tools(acceptsPng).find(tool => tool.name === 'mc_view_map')!.handler(args, ctx);
+    return { bot, world, read };
+  }
+
+  it('passes map target and image intent to the shared reader and returns its PNG only when supported', async () => {
+    const { world, read, bot } = rig();
+    const bytes = encodePng(1, 1, Uint8Array.of(22, 33, 44));
+    const blobs = [{ bytes, mime: 'image/png', name: 'map_5.png', fallbackText: '地图画面无法传送' }];
+    const readHeldMap = vi.fn((_bot: unknown, args: Record<string, unknown>) => {
+      if (typeof args.image !== 'boolean' && args.image !== undefined) {
+        return { text: 'image 必须为布尔值', data: { status: 'invalid' } };
+      }
+      return { text: `目标像素 ${(args.target as number[]).join(',')}，向东 22 格`, data: { status: 'ready' },
+        ...(args.image === false ? {} : { blobs }) };
+    });
+    stub(world, { connectedServices: { sdk: { trackMaps, readHeldMap }, profile: {} } });
+    const args = { id: 5, target: [18, 27] };
+    expect(await read(args, true)).toEqual({ text: '目标像素 18,27，向东 22 格', blobs });
+    expect(await read(args, false)).toBe('目标像素 18,27，向东 22 格\n当前模型只收文字。');
+    expect(await read({ ...args, image: false }, true)).toBe('目标像素 18,27，向东 22 格');
+    expect(await read({ ...args, image: 'invalid' }, false)).toEqual({ text: 'image 必须为布尔值', failed: true });
+    expect(readHeldMap).toHaveBeenCalledWith(bot, args, expect.objectContaining({ inventorySynced: true }));
+  });
+
+  it('keeps the native 512px map fallback working with installed SDKs that lack the map reader', async () => {
+    const { bot, read, world } = rig();
+    stub(world, { connectedServices: { sdk: {}, profile: {} } });
+    trackMaps(bot as never);
+    bot._client.emit('map', {
+      itemDamage: 5, scale: 1, locked: false, icons: [], columns: 128, rows: 128, x: 0, y: 0,
+      data: Buffer.alloc(128 * 128, 5),
+    });
+    const output = await read({ id: 5 }, true);
+    expect(output).toMatchObject({ text: expect.stringContaining('已探索 100%'),
+      blobs: [{ mime: 'image/png', name: 'map_5.png' }] });
+    expect(await read({ list: true }, true)).toBe('随身地图:#5');
+    expect(await read({ id: 5 }, false)).toContain('比例 1:2');
+    expect(await read({ target: [5, 5] }, true)).toContain('旧地图读取器');
+  });
+});
 
 
 describe('实体接近滞回(常规 16/24，持弓可见敌对 32/40)', () => {

@@ -46,8 +46,8 @@ export const MINECRAFT: WorldDefinition<MinecraftConfigSection> = {
         en: 'Checks a list of assertions against the world and returns only the ones that do not hold.',
       },
       mc_view_map: {
-        zh: '看身上带的一张地图:图片、比例、探索程度与图上标记的坐标。',
-        en: 'Looks at a carried map: the picture, scale, explored share and the world coordinates of its markers.',
+        zh: '读随身成图的画面、比例和图上标记，按图中坐标查询探索方向。',
+        en: 'Reads the image, scale, and markers of a carried map and checks directions to points selected on it.',
       },
       mc_bag: { zh: '读当前背包内容。', en: 'Reads the current inventory.' },
       mc_queue: { zh: '读工作队列:正在做的任务、做到哪一步、后面排着什么。', en: 'Reads the work queue: the running task, its current step and what waits behind it.' },

@@ -145,7 +145,7 @@ export class MinecraftWorldProxy implements World {
               kind: 'tool', name: decl.name, args, role: ctx.role,
               callId: ctx.callId ?? null,
               round: roundTokenOf(ctx),
-              ...(decl.name === 'mc_review_view'
+              ...(decl.name === 'mc_review_view' || decl.name === 'mc_view_map'
                 ? { acceptsPng: this.host?.modelFacts.accepts('image/png') === true }
                 : {}),
             },
