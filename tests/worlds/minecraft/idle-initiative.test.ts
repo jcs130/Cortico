@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { Vec3 } from 'vec3';
 import type { WorldHost } from '../../../src/core/types.ts';
 import { MINECRAFT_DEFAULTS, type MinecraftConfigSection } from '../../../src/worlds/minecraft/config.ts';
+import type { TaskReport } from '../../../src/worlds/minecraft/executor.ts';
 import { countsAsGameplayWork } from '../../../src/worlds/minecraft/skills.ts';
 import { MinecraftWorld } from '../../../src/worlds/minecraft/world.ts';
 import { FakeHost } from '../../helpers/fake-host.ts';
@@ -26,7 +27,9 @@ function setup() {
   const deferred = vi.fn<WorldHost['pushDeferred']>();
   const mockHost = Object.assign(new FakeHost(), { pushDeferred: deferred });
   const policy = { sample: vi.fn().mockReturnValue('initial'), reset: vi.fn() };
-  const sut = world as unknown as { offerIdleInitiative(now: number): void; connectionGeneration: number };
+  const sut = world as unknown as {
+    offerIdleInitiative(now: number): void; connectionGeneration: number; onTaskReport(report: TaskReport): void;
+  };
   Object.assign(world, {
     bridge, executor, connectionGeneration: 1, host: mockHost,
     connectedServices: { profile: { host, port, username, version }, sdk: {
@@ -181,6 +184,31 @@ it('a superseded deferred cue cannot hold up fresh readiness after scope changes
   expect(deferred).toHaveBeenCalledTimes(2);
   expect(previous.render()).toBeNull();
   expect(render()).toContain('身体和动作队列空闲');
+});
+
+it('offers a fresh choice with the native failure rather than repeating the failed plan', () => {
+  const { sut, policy, tick, render } = setup();
+  sut.onTaskReport({
+    kind: 'blocked', taskId: 22, text: '挖通道并采集小麦\n步骤失败',
+    blockingReason: '脚下悬空，背包没有适用垫脚材料',
+  });
+  policy.sample.mockReturnValue('recheck');
+  tick();
+  expect(policy.sample).toHaveBeenCalledWith({ nowMs: 90_000, ready: true, busy: false, recheck: true });
+  const cue = render();
+  expect(cue).toContain('脚下悬空，背包没有适用垫脚材料');
+  expect(cue).toContain('换站位、路线、材料');
+  expect(cue).not.toContain('挖通道并采集小麦');
+});
+
+it.each(['work completed', 'scope changed'])('drops a blocked recheck after %s', (change) => {
+  const { sut, worldIdentity, policy, tick, render } = setup();
+  sut.onTaskReport({ kind: 'blocked', text: '动作没完成', blockingReason: '路径受阻' });
+  policy.sample.mockReturnValue('recheck');
+  tick();
+  if (change === 'work completed') sut.onTaskReport({ kind: 'done', text: '补给已完成' });
+  else worldIdentity.revision++;
+  expect(render()).toBeNull();
 });
 
 it('distinguishes looking and chatting from observed actions and travel searches', () => {

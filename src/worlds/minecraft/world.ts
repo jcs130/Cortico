@@ -4711,7 +4711,9 @@ export class MinecraftWorld implements World {
    * 最近一单的终态。onTaskReport 每收一条非反射汇报就换掉这一格 —— 那条回执本身
    * 早被后续事件挤出上下文,而「我刚才那一单到底怎么了」正是她最常拿重下单去问的事。
    */
-  private lastFinishedTask: { at: number; kind: string; text: string } | null = null;
+  private lastFinishedTask: {
+    at: number; kind: TaskReport['kind']; text: string; scope: string | null; blockingReason?: string;
+  } | null = null;
 
   /** mc_policy 同步修改常驻设置，不进队列或产生任务事件；回执报告实际变更和未收下的字段。 */
   private setPolicy(args: Record<string, unknown>): string {
@@ -6784,17 +6786,26 @@ export class MinecraftWorld implements World {
       || bot.usingHeldItem || entity.isInWater || entity.isInLava);
   }
 
+  private idleBodyScope(bot: Bot) {
+    const world = this.connectedServices?.sdk.readWorldIdentity?.(bot);
+    const scope = JSON.stringify([this.connectionGeneration, world?.key ?? null, world?.revision ?? 0]);
+    return { scope, dimension: world?.dimensionType ?? bot.game?.dimension };
+  }
+
   private idleInitiativeBody(now: number) {
     const bot = this.readyDirectBody();
     if (!bot || !this.cfg.idleInitiative?.enabled || !this.servicesTargetMatches() || !this.executor) return null;
-    const world = this.connectedServices?.sdk.readWorldIdentity?.(bot);
-    const scope = JSON.stringify([this.connectionGeneration, world?.key ?? null, world?.revision ?? 0]);
     const queue = this.executor.status();
     const velocity = bot.entity.velocity;
     const busy = Boolean(queue.hold || this.executor.hasGameplayWork || this.directBodyProtection(bot, now)
       || bot.pathfinder?.isMoving() || (velocity && Math.hypot(velocity.x, velocity.z) > 0.08));
-    return { bot, scope, busy, dimension: world?.dimensionType ?? bot.game?.dimension,
+    return { bot, ...this.idleBodyScope(bot), busy,
       queueEmpty: queue.running === null && queue.waiting.length === 0 };
+  }
+
+  private idleBodyBlocker(scope: string) {
+    const last = this.lastFinishedTask;
+    return last?.scope === scope && last.kind === 'blocked' ? last.blockingReason : undefined;
   }
 
   private observeIdleDawn(timeOfDay: number | undefined, now: number): void {
@@ -6878,8 +6889,8 @@ export class MinecraftWorld implements World {
       return;
     }
     const timing = process.env.CORTICO_MINECRAFT_SHORT_IDLE_CUE === '1'
-      ? { initialIdleMs: 35_000, retryAfterCueMs: 90_000 } : undefined;
-    const policy = this.idleInitiativePolicy ??= new Policy(timing);
+      ? { initialIdleMs: 35_000, retryAfterCueMs: 90_000 } : {};
+    const policy = this.idleInitiativePolicy ??= new Policy({ ...timing, recheckAfterRetryMs: 300_000 });
     const scopeChanged = state.scope !== this.idleInitiativeScope;
     if (scopeChanged) {
       this.idleInitiativeScope = state.scope;
@@ -6891,8 +6902,9 @@ export class MinecraftWorld implements World {
     if (state.busy || !state.queueEmpty) return;
     // A deferred event can be dropped when the World is hidden. Release its slot after five minutes.
     if (this.idleInitiativePending && now - this.idleInitiativePending.at < 300_000) return;
-    if (now - this.lastIdleInitiativeDeliveredAt < (timing?.retryAfterCueMs ?? 180_000)) return;
-    const kind = policy.sample({ nowMs: now, ready: true, busy: false });
+    if (now - this.lastIdleInitiativeDeliveredAt < (timing.retryAfterCueMs ?? 180_000)) return;
+    const blocker = this.idleBodyBlocker(state.scope);
+    const kind = policy.sample({ nowMs: now, ready: true, busy: false, ...(blocker ? { recheck: true } : {}) });
     if (!kind) return;
     const pending = { at: now };
     this.idleInitiativePending = pending;
@@ -6904,6 +6916,8 @@ export class MinecraftWorld implements World {
         const at = Date.now();
         const current = this.idleInitiativeBody(at);
         if (current?.scope !== state.scope || current.busy || !current.queueEmpty) return null;
+        const currentBlocker = this.idleBodyBlocker(current.scope);
+        if (kind === 'recheck' && !currentBlocker) return null;
         this.lastIdleInitiativeDeliveredAt = at;
         const { x, y, z } = current.bot.entity.position;
         this.host?.log.info('Minecraft 身体空闲，交给主循环选择下一件事', { kind, scope: current.scope });
@@ -6913,8 +6927,11 @@ export class MinecraftWorld implements World {
           : '';
         const options = this.connectedServices?.sdk.minecraftLifeTool ? ' 有需要可查 mc_life。' : '';
         const recent = this.lastFinishedTask;
-        const recap = recent && at - recent.at < 180_000
-          ? ' 上一件实际结果：' + recent.text.split('\n', 1)[0].slice(0, 160) : '';
+        const recap = currentBlocker
+          ? ' 上次动作受阻：' + currentBlocker
+            + '。核对阻碍是否已变化，换站位、路线、材料，或选另一件当下可做的事。'
+          : recent?.scope === current.scope && at - recent.at < 180_000
+            ? ' 上一件实际结果：' + recent.text.split('\n', 1)[0].slice(0, 160) : '';
         return '[Minecraft] 当前游戏身体和动作队列空闲。我在 (' + [x, y, z].map(Math.floor).join(', ') + ')，'
           + '生命 ' + current.bot.health + '。' + day + recap
           + ' 选一个能推进当前目标或当下可验证的安全动作；需要等待时，说明会恢复行动的具体事件或状态。' + options;
@@ -7485,7 +7502,11 @@ export class MinecraftWorld implements World {
       return;
     }
     // 「最近一单是什么下场」的单槽:mc_queue 现读它(见 lastFinishedTask)
-    this.lastFinishedTask = { at: Date.now(), kind: r.kind, text: r.text };
+    const bot = this.bridge?.bot;
+    this.lastFinishedTask = {
+      at: Date.now(), kind: r.kind, text: r.text, blockingReason: r.blockingReason,
+      scope: bot?.entity ? this.idleBodyScope(bot).scope : null,
+    };
     // 任务终态只是采样时机；里程碑仍由独立世界现读判定，并先搭同一批事件。
     this.publishGoalPlanEdges('piggyback');
     // 「在干活却没记账」的分子:做完与做了一半都算干了活,受阻/顶替/撤单不算

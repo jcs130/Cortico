@@ -39,7 +39,7 @@ export function borrowedScaffoldTracker(bot: Bot): BorrowedScaffoldTracker | und
   return scaffoldTrackers.get(bot);
 }
 export interface IdleReadinessPolicy {
-  sample(input: { nowMs: number; ready: boolean; busy: boolean }): 'initial' | 'retry' | null;
+  sample(input: { nowMs: number; ready: boolean; busy: boolean; recheck?: boolean }): 'initial' | 'retry' | 'recheck' | null;
   reset(): void;
 }
 type VoiceDelivery = {
@@ -113,7 +113,9 @@ interface ServicesSdk {
   readonly PLAYER_COMMAND_TOOL?: Declaration;
   playerCommandTool?(options: { currentBot(): Bot | null; rules(): CommandRules | undefined; busy(bot: Bot): boolean }): ToolDef;
   minecraftLifeTool?(): ToolDef;
-  IdleReadinessWakePolicy?: new (options?: { initialIdleMs?: number; retryAfterCueMs?: number }) => IdleReadinessPolicy;
+  IdleReadinessWakePolicy?: new (options?: {
+    initialIdleMs?: number; retryAfterCueMs?: number; recheckAfterRetryMs?: number;
+  }) => IdleReadinessPolicy;
   installWorldIdentity(bot: Bot): unknown;
   readWorldIdentity?(bot: Bot): WorldObservation & { revision: number };
   readFallRecoverySurface?(bot: Bot): FallRecoverySurface | null;
