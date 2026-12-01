@@ -51,14 +51,20 @@ export const DROP_SOURCE_HINT: Record<string, string> = {
 
 /**
  * collect 在 findBlocks 结果上执行视线检查；区块索引查询本身不检查遮挡。
- * 4.5 格内、非 air 的空碰撞形状方块可直接视为可见，避免射线穿过草花命中后方地面。
+ * 草花的空碰撞形状不会接住普通射线。近距离用无阻挡射线确认，不能仅凭距离选中。
  */
 export function collectVisible(bot: Bot, p: { x: number; y: number; z: number }): boolean {
   if (canSeeBlockAt(bot, p)) return true;
-  const b = bot.blockAt(p as never);
+  const b = blockAtCell(bot, p);
   if (!b || b.boundingBox !== 'empty' || b.name === 'air') return false;
   const me = bot.entity.position;
-  return Math.hypot(me.x - (p.x + 0.5), me.y - (p.y + 0.5), me.z - (p.z + 0.5)) <= 4.5;
+  if (Math.hypot(me.x - (p.x + 0.5), me.y - (p.y + 0.5), me.z - (p.z + 0.5)) > 4.5) return false;
+  const eye = me.offset(0, (bot.entity as { eyeHeight?: number }).eyeHeight ?? 1.62, 0);
+  const ray = new Vec3(p.x + 0.5, p.y + 0.5, p.z + 0.5).minus(eye);
+  const range = ray.norm();
+  if (range < 0.001) return true;
+  const hit = bot.world.raycast(eye, ray.scaled(1 / range), range);
+  return !hit || ('position' in hit && b.position.equals(hit.position as Vec3));
 }
 
 /**

@@ -6,6 +6,7 @@ import type { Bot } from 'mineflayer';
 import type { Vec3 } from 'vec3';
 import type { ToolDef } from '../../core/types.ts';
 import type { MinecraftConfigSection } from './config.ts';
+import type { MinecraftLog } from './log.ts';
 import type { FallRecoverySurface } from './executor.ts';
 import { connectedVisualToolDecls } from './connected-visual.ts';
 
@@ -28,15 +29,27 @@ interface BorrowedScaffoldTracker {
   isSupportCell(at: { x: number; y: number; z: number }): boolean;
 }
 const scaffoldTrackers = new WeakMap<Bot, BorrowedScaffoldTracker>();
+const inventoryReaders = new WeakMap<Bot, (bot: Bot) => boolean>();
 
-export function prepareConnectedBot(bot: Bot, sdk: ServicesSdk): void {
+export function prepareConnectedBot(bot: Bot, sdk: ServicesSdk, diag?: Pick<MinecraftLog, 'write'>): void {
   sdk.installWorldIdentity(bot);
   const scaffold = sdk.borrowTemporaryScaffoldTracker?.(bot);
   if (scaffold) scaffoldTrackers.set(bot, scaffold);
+  const { installInventoryWindowSyncGuard, inventoryReadConfirmed } = sdk;
+  if (installInventoryWindowSyncGuard && inventoryReadConfirmed) {
+    bot.loadPlugin(live => {
+      installInventoryWindowSyncGuard(live, diag);
+      inventoryReaders.set(live, inventoryReadConfirmed);
+    });
+  }
 }
 
 export function borrowedScaffoldTracker(bot: Bot): BorrowedScaffoldTracker | undefined {
   return scaffoldTrackers.get(bot);
+}
+
+export function connectedInventoryReadConfirmed(bot: Bot): boolean {
+  return inventoryReaders.get(bot)?.(bot) ?? true;
 }
 export interface IdleReadinessPolicy {
   sample(input: { nowMs: number; ready: boolean; busy: boolean; recheck?: boolean }): 'initial' | 'retry' | 'recheck' | null;
@@ -104,6 +117,8 @@ interface CatalogSummary {
 interface ServicesSdk {
   skillConnectedMenuAction?: ConnectedMenuPort;
   borrowTemporaryScaffoldTracker?(bot: Bot): BorrowedScaffoldTracker;
+  installInventoryWindowSyncGuard?(bot: Bot, diag?: Pick<MinecraftLog, 'write'>): void;
+  inventoryReadConfirmed?(bot: Bot): boolean;
   readonly BLUEPRINT_SUBMIT_TOOL?: Declaration;
   decodeBlueprintSubmission?: BlueprintSubmissionDecoder;
   listBlueprintCatalog?(options?: { query?: string }): CatalogSummary[];
