@@ -145,7 +145,7 @@ import {
   spawnAt, type SpawnTarget, type Vec3like,
 } from './escape.ts';
 import { minecraftConfigGroup, minecraftRhythmConfigGroup, minecraftClientConfigGroup, minecraftPlayerConfigGroup, PLAYER_VISION_NOTICE, type MinecraftConfigSection, type MinecraftServerMode, serverModeOf } from './config.ts';
-import { sameTarget, targetAddress, type LinkPhase, type LinkTarget } from './link.ts';
+import { sameTarget, targetAddress, type LinkPhase, type LinkTarget, type NegotiatedProtocol } from './link.ts';
 import type { Language } from '../../core/language.ts';
 import { text } from './strings.ts';
 
@@ -314,6 +314,7 @@ export interface MinecraftServerWebUiState extends MinecraftServerState {
     target: string;
     username: string;
     version: string;
+    negotiated: NegotiatedProtocol | null;
     attempt: number;
     failure: string | null;
   };
@@ -2907,6 +2908,7 @@ export class MinecraftWorld implements World {
         target: targetAddress(target),
         username: target.username,
         version: target.version,
+        negotiated: link?.negotiated ?? null,
         attempt: link?.attempt ?? 0,
         failure: link?.failure ?? null,
       },
@@ -4087,6 +4089,17 @@ export class MinecraftWorld implements World {
       ...this.appliedTarget,
       viewerPort: this.cfg.viewerPort,
       serverLogin,
+      resolveProtocolStack: services?.sdk.resolveJavaProtocolStack,
+      protocolProfile: services ? {
+        target: services.profile,
+        options: {
+          handshakeHost: services.profile.fakeHost || undefined,
+          publicDnsFallback: services.profile.publicDnsFallback,
+          pinnedAddresses: services.profile.connectAddresses,
+          dohResolvers: services.profile.dohResolvers,
+          connectTimeoutMs: services.profile.connectTimeoutMs,
+        },
+      } : undefined,
       prepareBot: services ? bot => prepareConnectedBot(bot, services.sdk, this.diag) : undefined,
       attachWaterNavigation: services?.sdk.installBorrowedWaterNavigation ? bot =>
         services.sdk.installBorrowedWaterNavigation!(bot, {
