@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MinecraftWorld, BlueprintBook, encodeBlueprint, parseBlueprintArgs } from '../../../src/worlds/minecraft/world.ts';
 import { MINECRAFT_DEFAULTS, type MinecraftConfigSection } from '../../../src/worlds/minecraft/config.ts';
-import type { BlueprintSubmissionDecoder } from '../../../src/worlds/minecraft/connected-services.ts';
+import type { BlueprintSubmissionDecoder, ConnectedBlueprintPatch } from '../../../src/worlds/minecraft/connected-services.ts';
 import { acceptBlueprint } from '../../../src/worlds/minecraft/blueprint-plan.ts';
 import { skillBuildBlueprint } from '../../../src/worlds/minecraft/skills-build.ts';
 import {
@@ -105,6 +105,7 @@ function rig(opts: {
   over?: Partial<MinecraftConfigSection>;
   cognition?: (req: CognitionRequest) => Promise<CognitionResult>;
   decode?: BlueprintSubmissionDecoder;
+  patch?: ConnectedBlueprintPatch;
 } = {}): Rig {
   const dir = opts.dir ?? tempDir();
   const m = new MinecraftWorld({
@@ -114,9 +115,13 @@ function rig(opts: {
   const host = new FakeHost() as Rig['host'];
   if (opts.cognition) host.cognition = { request: opts.cognition };
   Object.assign(m, { host });
-  if (opts.decode) Object.assign(m, { connectedServices: { profile: {}, sdk: {
+  if (opts.decode || opts.patch) Object.assign(m, { connectedServices: { profile: {}, sdk: {
     BLUEPRINT_SUBMIT_TOOL: { name: 'mc_blueprint_submit', tags: ['write'], description: 'Fixture', parameters: { type: 'object' } },
     decodeBlueprintSubmission: opts.decode,
+    prepareBlueprintPatch: opts.patch,
+    readBlueprintCellStates: (base: Parameters<ConnectedBlueprintPatch>[0], cells: [number, number, number][]) => ({
+      ok: true, cells: cells.map(at => ({ at, state: base.layers[at[1]][at[2]][at[0]] })),
+    }),
   } } });
   const tools = Object.fromEntries(m.tools().map((t) => [t.name, t]));
   return {
@@ -245,6 +250,150 @@ describe('mc_blueprint{save}:整份交', () => {
     expect(await bp({ save: floorSubmission({ key: 'Home V2' }) })).toContain('save.key');
     expect(await bp({ design: { key: 'ok', brief: '' } })).toContain('design.brief');
     expect(await bp({ save: floorSubmission(), unload: 'x' })).toContain('一次只受理一件事');
+  });
+});
+
+describe('mc_blueprint inspect and patch', () => {
+  const patch: ConnectedBlueprintPatch = (base, edits) => {
+    const changes = structuredClone(base);
+    for (const { at: [x, y, z], from, to } of edits) {
+      if (base.layers[y][z][x] !== from) return { ok: false, error: '原状态不符' };
+      changes.layers[y][z][x] = to;
+    }
+    const result = acceptBlueprint(changes);
+    if (!result.ok || !result.blueprint || !result.plan || !result.metrics) {
+      throw new Error('台架蓝图无效');
+    }
+    return {
+      ok: true, blueprint: result.blueprint, plan: result.plan, metrics: result.metrics,
+      changedCells: edits.length,
+    };
+  };
+
+  async function prepare(r: Rig) {
+    const key = 'home-v2';
+    await r.bp({ save: floorSubmission({ site_mode: 'retrofit' }) });
+    const inspection = await r.bp({ inspect: { key, cells: [[1, 0, 0]] } });
+    expect(inspection).toContain('[1,0,0] minecraft:cobblestone');
+    const base_content_hash = inspection.match(/内容摘要 ([0-9a-f]{64})/)?.[1];
+    expect(base_content_hash).toBeDefined();
+    const edits = [{ at: [1, 0, 0], from: 'minecraft:cobblestone', to: 'minecraft:stone' }];
+    return { key, base_content_hash: base_content_hash!, edits };
+  }
+
+  it('stages changes and retains anchors while clearing old progress when accepted', async () => {
+    const r = rig({ patch });
+    const input = await prepare(r);
+    const { blueprints } = r.m as any;
+    const actualRealm = blueprints.realm;
+    const actualDimension = blueprints.dimension;
+    startBlueprint(r.m, input.key, [3, 64, 3]);
+    blueprints.progress(input.key, 1);
+    blueprints.useRealm('other-realm', 'minecraft:the_nether');
+    blueprints.bind(input.key, [8, 65, 8]);
+    blueprints.progress(input.key, 1);
+    blueprints.useRealm(actualRealm, actualDimension);
+
+    const draft = await r.bp({ patch: input });
+    expect(draft).toContain('修订 1 格已成草稿');
+    expect(await r.bp({ inspect: { key: input.key, cells: [[1, 0, 0]] } })).toContain(input.base_content_hash);
+    const accepted = await r.bp({ accept: { key: input.key, ...draftRef(draft) } });
+    expect(accepted).toContain('已保留原工地锚点');
+    expect(accepted).toContain('"dryRun":true');
+    const inspection = await r.bp({ inspect: { key: input.key, cells: [[0, 0, 0], [1, 0, 0]] } });
+    expect(inspection).toContain('[0,0,0] minecraft:cobblestone');
+    expect(inspection).toContain('[1,0,0] minecraft:stone');
+    expect(await r.bp()).toContain('待复查后开工');
+
+    const restored = new BlueprintBook(join(r.dir, 'minecraft-blueprints.json'));
+    restored.useRealm(actualRealm, actualDimension);
+    expect(restored.binding(input.key)).toMatchObject({ anchor: [3, 64, 3], cursor: 0, survey: null, startedAt: null });
+    restored.useRealm('other-realm', 'minecraft:the_nether');
+    expect(restored.binding(input.key)).toMatchObject({ anchor: [8, 65, 8], cursor: 0, survey: null, startedAt: null });
+  });
+
+  it('rejects an out-of-date patch and retains drafts when the base changes before acceptance', async () => {
+    const r = rig({ patch });
+    const input = await prepare(r);
+    expect(await r.bp({ patch: { ...input, base_content_hash: '0'.repeat(64) } }))
+      .toContain('当前内容摘要已变为');
+    const draft = await r.bp({ patch: input });
+    expect(await r.bp({ save: floorSubmission({ site_mode: 'retrofit' }) })).toContain('收下了');
+    const ref = draftRef(draft);
+    expect(await r.bp({ accept: { key: input.key, ...ref } })).toContain('草稿保留');
+    expect(await r.bp()).toContain(ref.version_id);
+    expect(await r.bp({ inspect: { key: input.key, cells: [[1, 0, 0]] } })).toContain('[1,0,0] minecraft:cobblestone');
+  });
+
+  it('keeps a draft available while the same blueprint is actively building', async () => {
+    const r = rig({ patch });
+    const input = await prepare(r);
+    const ref = draftRef(await r.bp({ patch: input }));
+    Object.assign(r.m, { executor: { currentStep: { skill: 'build', blueprint: input.key } } });
+    expect(await r.bp({ accept: { key: input.key, ...ref } })).toContain('仍在施工');
+    Object.assign(r.m, { executor: null });
+    expect(await r.bp({ accept: { key: input.key, ...ref } })).toContain('收下了');
+  });
+
+  it('keeps the current design intact if the SDK finds a conflicting edit', async () => {
+    const r = rig({ patch });
+    const input = await prepare(r);
+    input.edits[0].from = 'minecraft:stone';
+    expect(await r.bp({ patch: input })).toContain('原状态不符');
+    expect(await r.bp({ inspect: { key: input.key, cells: [[1, 0, 0]] } })).toContain(input.base_content_hash);
+  });
+
+  it('requires approval of whole-design changes while any realm has a bound site', async () => {
+    const r = rig({ patch });
+    const input = await prepare(r);
+    const { blueprints } = r.m as any;
+    const actualRealm = blueprints.realm;
+    const actualDimension = blueprints.dimension;
+    blueprints.useRealm('other-realm', 'minecraft:the_nether');
+    blueprints.bind(input.key, [8, 65, 8]);
+    blueprints.progress(input.key, 1);
+    blueprints.useRealm(actualRealm, actualDimension);
+
+    const ledger = join(r.dir, 'minecraft-blueprints.json');
+    const before = readFileSync(ledger, 'utf8');
+    expect(await r.bp({ save: floorSubmission({ site_mode: 'retrofit' }) })).toContain('内容与当前版本一致');
+    const changed = floorSubmission({
+      site_mode: 'retrofit', palette: ['minecraft:cobblestone', 'minecraft:air'], layers: [[[1, 0], [0, 0]]],
+    });
+    const draft = await r.bp({ save: changed });
+    expect(draft).toContain('明确清空 0→1 格');
+    expect(draft).toContain('提升后保留工地锚点并复查');
+    expect(readFileSync(ledger, 'utf8')).toBe(before);
+    const ref = draftRef(draft);
+    Object.assign(r.m, { executor: { currentStep: { skill: 'build', blueprint: input.key } } });
+    expect(await r.bp({ accept: { key: input.key, ...ref } })).toContain('仍在施工');
+    expect(readFileSync(ledger, 'utf8')).toBe(before);
+    Object.assign(r.m, { executor: null });
+
+    expect(await r.bp({ accept: { key: input.key, ...ref } })).toContain('收下了');
+    expect(await r.bp({ inspect: { key: input.key, cells: [[0, 0, 0]] } })).toContain('[0,0,0] minecraft:air');
+    blueprints.useRealm('other-realm', 'minecraft:the_nether');
+    expect(blueprints.binding(input.key)).toMatchObject({ anchor: [8, 65, 8], cursor: 0, survey: null, startedAt: null });
+    blueprints.useRealm(actualRealm, actualDimension);
+    const resized = await r.bp({ save: floorSubmission({ site_mode: 'retrofit', size_xyz: [1, 1, 1], layers: [[[0]]] }) });
+    expect(resized).toContain('提升后须重新登记工地锚点');
+    expect(await r.bp({ accept: { key: input.key, ...draftRef(resized) } })).toContain('收下了');
+    blueprints.useRealm('other-realm', 'minecraft:the_nether');
+    expect(blueprints.binding(input.key)).toBeUndefined();
+  });
+
+  it('rejects a staged full replacement after another revision was accepted', async () => {
+    const r = rig({ patch });
+    const input = await prepare(r);
+    startBlueprint(r.m, input.key);
+    const changed = floorSubmission({
+      site_mode: 'retrofit', palette: ['minecraft:cobblestone', 'minecraft:air'], layers: [[[1, 0], [0, 0]]],
+    });
+    const replacement = draftRef(await r.bp({ save: changed }));
+    const revision = draftRef(await r.bp({ patch: input }));
+    expect(await r.bp({ accept: { key: input.key, ...revision } })).toContain('已保留原工地锚点');
+    expect(await r.bp({ accept: { key: input.key, ...replacement } })).toContain('草稿保留');
+    expect(await r.bp()).toContain(replacement.version_id);
   });
 });
 

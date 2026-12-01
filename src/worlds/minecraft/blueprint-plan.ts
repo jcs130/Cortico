@@ -621,9 +621,8 @@ export function diffBlueprint(
     if (stepDone) done.add(step.index);
   }
 
-  // 门上半格、床头等从部件不单独消耗物品，但仍是主步骤的终态。
+  // 从部件不耗材料，但施工前也要检查它的占位，即使主格还没建。
   for (const check of plan.checks) {
-    if (!done.has(check.mainStep)) continue;
     const pos = toWorld(anchor, check.pos);
     const raw = read(pos[0], pos[1], pos[2]);
     if (raw === null) {
