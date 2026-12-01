@@ -529,6 +529,8 @@ export interface BlueprintDiff {
   doneSteps: number[];
   /** 还没完成的步(不只是游标之后那些) */
   remaining: BlueprintStep[];
+  /** 仍需放置物品的主格，按施工步保存局部坐标。 */
+  placements: Readonly<Record<number, readonly PositionXYZ[]>>;
   /** 游标 = 从头连着已完成的步数 */
   cursor: number;
 }
@@ -581,6 +583,7 @@ export function diffBlueprint(
   };
 
   const done = new Set<number>();
+  const placements: Record<number, PositionXYZ[]> = {};
   for (const step of plan.steps) {
     const expectId = blockIdOf(step.state);
     // 可转换基材由执行器原地加工，不计清场冲突；豁免集包含全部等价源方块。
@@ -590,14 +593,21 @@ export function diffBlueprint(
         : [],
     );
     let stepDone = true;
+    const needed: PositionXYZ[] | null = step.method.kind === 'place' ? (placements[step.index] = []) : null;
     for (let y = step.from[1]; y <= step.to[1]; y++) {
       for (let z = step.from[2]; z <= step.to[2]; z++) {
         for (let x = step.from[0]; x <= step.to[0]; x++) {
           const local: PositionXYZ = [x, y, z];
           const pos = toWorld(anchor, local);
           const raw = read(pos[0], pos[1], pos[2]);
-          if (raw === null) { unknown++; stepDone = false; continue; }
+          if (raw === null) {
+            unknown++;
+            stepDone = false;
+            needed?.push(local);
+            continue;
+          }
           const actual = normalizeBlockName(raw);
+          if (blockIdOf(actual) !== expectId) needed?.push(local);
           if (blueprintStepStateMatches(step, actual)) { matched++; continue; }
           stepDone = false;
           missing++;
@@ -660,8 +670,17 @@ export function diffBlueprint(
     conflicts,
     doneSteps,
     remaining,
+    placements,
     cursor,
   };
+}
+
+export function remainingPlacementBillSteps(
+  steps: readonly BlueprintStep[],
+  placements: Readonly<Record<number, readonly PositionXYZ[]>>,
+): BlueprintStep[] {
+  return steps.map((step) => step.method.kind === 'place' && placements[step.index] !== undefined
+    ? { ...step, cells: placements[step.index].length } : step);
 }
 
 // ── 三分账单 ──────────────────────────────────────────────────────────────────

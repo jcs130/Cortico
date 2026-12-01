@@ -2232,7 +2232,7 @@ describe('放置 =(参照方块, 面):她指名贴哪一面,执行器不再猜',
       report: (report) => reports.push(report),
       log,
       nextId: nextTaskId(),
-      permitResourcePlacement: () => ({ ok: true, finish: (placed) => settled.push(placed) }),
+      permitResourcePlacement: () => ({ ok: true, finish: (placed) => { settled.push(placed); } }),
     });
 
     exec.submit([{ skill: 'build', material: 'dirt', anchors: [[1, 64, 0]] } as never]);

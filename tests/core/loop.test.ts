@@ -293,10 +293,12 @@ describe('MainLoop standard Response execution', () => {
     } finally { await rig.cleanup(); }
   });
 
-  it('offers the declared JSON field type once and executes only the corrected call', async () => {
+  it.each([true, false])('offers the actual schema once when a diagnostic includes a field path (%s)', async hasPath => {
     const act = vi.fn(() => 'moved');
     const ended = vi.fn<NonNullable<Persona['onTurnEnded']>>();
-    const tool = { ...makeTool('act', act), parameters: { type: 'object', properties: {requiresBody:{type:'boolean'}} } };
+    const tool = { ...makeTool('act', act), parameters: {
+      type: 'object', properties: {requiresBody:{type:'boolean'}}, required: ['requiresBody'],
+    } };
     const rig = makeRig({silent:true,worlds:[makeFakeIO('test',[tool])],
       hooks:{onTurnEnded:ended,onToolGenerationRejected:()=> '按本次工具定义纠正参数。'}});
     const inputs:string[] = [];
@@ -306,7 +308,7 @@ describe('MainLoop standard Response execution', () => {
       if (inputs.length===1) {
         response.status='failed';
         response.error={code:'server_error',message:'Tool diagnostics '+JSON.stringify({origin:'generated_output',
-          kind:'arguments_schema',tool_name:'act',instance_path:['requiresBody'],untrusted:'never-display-this'})};
+          kind:'arguments_schema',tool_name:'act',instance_path:hasPath ? ['requiresBody'] : [],untrusted:'never-display-this'})};
         throw new GenerationError(response.error.message,[],response,origin);
       }
       response.status='completed';
@@ -317,7 +319,7 @@ describe('MainLoop standard Response execution', () => {
     try {
       rig.start();rig.pushEvent('act now');await until(()=>ended.mock.calls.length===1);
       expect(inputs).toHaveLength(3);
-      expect(inputs[1]).toContain('requiresBody 的 JSON 类型为 boolean');
+      expect(inputs[1]).toContain(hasPath ? 'requiresBody 的 JSON 类型为 boolean' : 'requiresBody');
       expect(inputs[1]).not.toContain('never-display-this');
       expect(inputs[2]).not.toContain('按本次工具定义纠正参数');
       expect(act).toHaveBeenCalledTimes(1);
@@ -1684,6 +1686,36 @@ describe('MainLoop user事件协议', () => {
     const delivered = rig.session.messages.filter((message) => message.role === 'user');
     expect(delivered).toHaveLength(1);
     expect(delivered[0].content).toBe('[10:05] 阿明: 有人吗');
+  });
+
+  it('projects persisted event tool pairs as user input without changing ordinary tool history or disk records', async () => {
+    const ts = '2026-12-01T10:05:03+08:00';
+    const said = '[10:05] Fishy: 来看看这间屋';
+    const event = { cursor: 101, ts, type: 'minecraft.chat', source: 'minecraft', start: 0, chars: said.length };
+    rig = makeRig({ eventDelivery: 'user', silent: true, preSession: [
+      functionCall('evf_101', 'external_event_frame', '{}'),
+      functionResult('evf_101', said, { frame: { events: [event] }, ts }),
+      functionCall('observation', 'mc_observe', '{}'),
+      functionResult('observation', 'ordinary result'),
+    ] });
+    const captures: Request['input'][] = [];
+    const respond = rig.llm.respond.bind(rig.llm);
+    rig.llm.respond = (request, options) => {
+      captures.push(request.input);
+      return respond(request, options);
+    };
+    rig.start();
+    rig.pushEvent('新消息');
+    await until(() => captures.length >= 1);
+    const wire = captures[0];
+    expect(wire).toContainEqual(expect.objectContaining({ id: 'msg_evf_101', role: 'user', content: [{ type: 'input_text', text: said }] }));
+    expect(wire).not.toContainEqual(expect.objectContaining({ call_id: 'evf_101' }));
+    expect(wire).toContainEqual(expect.objectContaining({ call_id: 'observation', type: 'function_call' }));
+    expect(wire).toContainEqual(expect.objectContaining({ call_id: 'observation', type: 'function_call_output' }));
+    expect(rig.session.records).toContainEqual(expect.objectContaining({
+      context: expect.objectContaining({ frame: { events: [event] } }),
+      item: expect.objectContaining({ call_id: 'evf_101', type: 'function_call_output' }),
+    }));
   });
 
   it('工具执行完后由下一次无工具assistant自然收尾', async () => {

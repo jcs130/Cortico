@@ -2,6 +2,7 @@
  * 管理 Mineflayer 连接、重连和 prismarine-viewer。
  * 重连会替换 bot 实例，World 与执行器须通过 bridge.bot 取得当前实例。
  */
+import { createRequire } from 'node:module';
 import mineflayer from 'mineflayer';
 import pathfinderPkg, { pathfinder, Movements } from 'mineflayer-pathfinder';
 
@@ -64,6 +65,18 @@ interface BridgeOptions extends LinkTarget {
   managedServer?: () => boolean;
   /** 停止期间不创建连接或安排重连。 */
   shuttingDown?: () => boolean;
+}
+
+export function resolvedWireVersions() {
+  const fromHost = createRequire(import.meta.url);
+  const fromMineflayer = createRequire(fromHost.resolve('mineflayer'));
+  const fromProtocol = createRequire(fromMineflayer.resolve('minecraft-protocol'));
+  return {
+    mineflayer: String(fromHost('mineflayer/package.json').version),
+    protocol: String(fromMineflayer('minecraft-protocol/package.json').version),
+    codecRegistry: String(fromProtocol('minecraft-data/package.json').version),
+    bodyRegistry: String(fromMineflayer('minecraft-data/package.json').version),
+  };
 }
 
 const RECONNECT_DELAYS_MS = [3_000, 10_000, 30_000, 60_000];
@@ -364,6 +377,7 @@ export class Bridge {
     this.spawned = false;
     this.lastError = null;
     log.info(`minecraft 连接 ${host}:${port} as ${username} (${version})`);
+    log.info('Minecraft 原生协议依赖', resolvedWireVersions());
     let bot: mineflayer.Bot;
     try {
       bot = mineflayer.createBot({ host, port, username, version, auth: 'offline',

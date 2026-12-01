@@ -9,6 +9,9 @@ import type { MinecraftConfigSection } from './config.ts';
 import type { MinecraftLog } from './log.ts';
 import type { FallRecoverySurface } from './executor.ts';
 import { connectedVisualToolDecls } from './connected-visual.ts';
+import { installConnectedStorage, type ConnectedStorageSdk } from './connected-storage.ts';
+import { Aborted, type SkillContext } from './skill-context.ts';
+import type { ShowTempo } from './show.ts';
 
 type Declaration = Omit<ToolDef, 'handler'>;
 export type BlueprintSubmissionDecoder = (args: Record<string, unknown>) =>
@@ -30,17 +33,49 @@ interface BorrowedScaffoldTracker {
 }
 const scaffoldTrackers = new WeakMap<Bot, BorrowedScaffoldTracker>();
 const inventoryReaders = new WeakMap<Bot, (bot: Bot) => boolean>();
+type CraftContext = Pick<SkillContext, 'aborted' | 'abortedBy' | 'taskId'>;
+type CraftRecipe = Parameters<Bot['craft']>[0];
+type CraftTable = Parameters<Bot['craft']>[2];
+type ConnectedCraft = (recipe: CraftRecipe, count: number, table: CraftTable, ctx: CraftContext) => Promise<void>;
+interface ConnectedCraftOptions {
+  diag?: Pick<MinecraftLog, 'write'>;
+  trace(event: string, msg: string, data?: Record<string, unknown>): void;
+  setTracing(delta: number): void;
+  showTempo?: () => ShowTempo | null;
+}
+const craftInstallers = new WeakMap<Bot, NonNullable<ServicesSdk['installBorrowedCraftTransactions']>>();
+const craftOperations = new WeakMap<Bot, ConnectedCraft>();
 
 export function prepareConnectedBot(bot: Bot, sdk: ServicesSdk, diag?: Pick<MinecraftLog, 'write'>): void {
   sdk.installWorldIdentity(bot);
   const scaffold = sdk.borrowTemporaryScaffoldTracker?.(bot);
   if (scaffold) scaffoldTrackers.set(bot, scaffold);
+  if (sdk.installBorrowedCraftTransactions) craftInstallers.set(bot, sdk.installBorrowedCraftTransactions);
   const { installInventoryWindowSyncGuard, inventoryReadConfirmed } = sdk;
   if (installInventoryWindowSyncGuard && inventoryReadConfirmed) {
     bot.loadPlugin(live => {
       installInventoryWindowSyncGuard(live, diag);
       inventoryReaders.set(live, inventoryReadConfirmed);
+      installConnectedStorage(live, sdk);
     });
+  }
+}
+
+export function installConnectedCraftTransactions(bot: Bot, options: ConnectedCraftOptions): boolean {
+  const install = craftInstallers.get(bot);
+  if (!install) return false;
+  craftOperations.set(bot, install(bot, options));
+  return true;
+}
+
+export async function craftConnectedRecipe(bot: Bot, recipe: CraftRecipe, table: CraftTable, ctx: CraftContext): Promise<void> {
+  const craft = craftOperations.get(bot);
+  if (!craft) return bot.craft(recipe, 1, table);
+  try {
+    await craft(recipe, 1, table, ctx);
+  } catch (error) {
+    if (error instanceof Error && 'by' in error) throw new Aborted(typeof error.by === 'string' ? error.by : null);
+    throw error;
   }
 }
 
@@ -114,11 +149,12 @@ interface CatalogSummary {
   provenance: { author: string; license: string; sourceUrl: string };
 }
 
-interface ServicesSdk {
+interface ServicesSdk extends Partial<ConnectedStorageSdk> {
   skillConnectedMenuAction?: ConnectedMenuPort;
   borrowTemporaryScaffoldTracker?(bot: Bot): BorrowedScaffoldTracker;
   installInventoryWindowSyncGuard?(bot: Bot, diag?: Pick<MinecraftLog, 'write'>): void;
   inventoryReadConfirmed?(bot: Bot): boolean;
+  installBorrowedCraftTransactions?(bot: Bot, options: ConnectedCraftOptions): ConnectedCraft;
   readonly BLUEPRINT_SUBMIT_TOOL?: Declaration;
   decodeBlueprintSubmission?: BlueprintSubmissionDecoder;
   listBlueprintCatalog?(options?: { query?: string }): CatalogSummary[];

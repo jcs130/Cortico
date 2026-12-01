@@ -34,6 +34,10 @@ it('retains a failed streamed tool diagnostic for the caller after one wire atte
   expect(error).toBeInstanceOf(GenerationError);
   expect(error.message).toContain('arguments_schema');
   expect(error.attempts).toHaveLength(1);
+  expect(error.attempts[0].timing).toMatchObject({
+    preparationMs: expect.any(Number), headersMs: expect.any(Number), firstContentMs: null,
+    tailMs: null, upstreamQueueMs: null, upstreamPrefillMs: null,
+  });
   expect(fetcher).toHaveBeenCalledTimes(1);
 });
 

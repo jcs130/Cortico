@@ -16,6 +16,7 @@ import type { ChatMessage } from '../core/fixture-types.ts';
 import type { EventEnvelope } from '../../src/core/types.ts';
 import { estimateTokens, nullLogger } from '../../src/core/util.ts';
 import { CoreState } from '../../src/core/state.ts';
+import { message } from '../../src/protocol/open-responses/context.ts';
 import { makeFakeHarnessApi, sleep } from '../core/helpers.ts';
 
 /** core 交给交接策略的物理上限;这些用例不靠它 */
@@ -590,6 +591,35 @@ describe('CortiV 并行梦', () => {
   afterEach(() => {
     vi.useRealTimers();
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('coalesces fresh handoff archives while skipping the same external cursor', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-01T02:30:00Z'));
+    p = new CortiV({ memoryDir: dir, boundedContext: true });
+    p.attach(makeFakeHarnessApi({
+      spawnFork: async opts => { forks.push(opts); return '(nothing)'; },
+    }));
+    const handoff = (cursor: number, text: string) => p.onHandoff([message('user', text, {
+      ts: new Date().toISOString(),
+      frame: { events: [{ cursor, ts: new Date().toISOString(), source: 'minecraft', type: 'chat', start: 0, chars: text.length }] },
+    })], HANDOFF_CTX);
+    await handoff(10, '第一次收到的游戏消息');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(forks).toHaveLength(1);
+    await handoff(10, '重复旧消息');
+    await vi.advanceTimersByTimeAsync(1000);
+    await handoff(11, '收好工作台');
+    await vi.advanceTimersByTimeAsync(1000);
+    await handoff(12, '然后把房顶修好');
+    expect(forks).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+    expect(forks).toHaveLength(2);
+    const body = forks[1].messages.find(item => item.role === 'user')?.content;
+    expect(body).toContain('本批 2 份交接档案');
+    expect(body).toContain('收好工作台');
+    expect(body).toContain('然后把房顶修好');
+    expect(body).not.toContain('重复旧消息');
   });
 
   it('声明 dream session:同档模型、只有文件工具、不收事件', () => {

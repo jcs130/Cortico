@@ -4,6 +4,7 @@
  * 只管开窗与读写槽位,存什么取什么由技能族决定。
  */
 import type { Bot } from 'mineflayer';
+import { connectedStorageCandidates, openConnectedStorageWindow } from './connected-storage.ts';
 import { Vec3 } from 'vec3';
 import { type Cell } from './geometry.ts';
 import { SkillBlocked, checkAbort, sleep, type SkillContext } from './skill-context.ts';
@@ -304,7 +305,7 @@ export function orderForStow(
     else if (!rec) unseen.push(s);
     else rest.push(s);
   }
-  return [...withRoom, ...unseen, ...rest];
+  return connectedStorageCandidates(bot, [...withRoom, ...unseen, ...rest]);
 }
 
 export function orderForTake(
@@ -321,7 +322,7 @@ export function orderForTake(
     if (rec && hasItem(rec, item)) withItem.push(s);
     else rest.push(s);
   }
-  return [...withItem, ...rest];
+  return connectedStorageCandidates(bot, [...withItem, ...rest]);
 }
 
 /** mineflayer 拿错窗口身份时抛的话:「Non-container window used as a container」一族 */
@@ -376,7 +377,13 @@ export async function openNearbyContainer(
   await reachContainer(bot, spot, ctx);
   const block = bot.blockAt(new Vec3(spot.x, spot.y, spot.z));
   if (!block) throw new SkillBlocked(`${zhName(spot.name)}不见了`);
-  return openWindowGuarded(bot, ctx, () => bot.openContainer(block));
+  return openContainerBlock(bot, block, ctx);
+}
+
+export function openContainerBlock(
+  bot: Bot, block: NonNullable<ReturnType<Bot['blockAt']>>, ctx: SkillContext,
+): Promise<Awaited<ReturnType<Bot['openContainer']>>> {
+  return openConnectedStorageWindow(bot, block, ctx, () => openWindowGuarded(bot, ctx, () => bot.openContainer(block)));
 }
 
 export class ContainerWaterApproachBlocked extends SkillBlocked {

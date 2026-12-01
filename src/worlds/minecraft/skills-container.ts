@@ -23,7 +23,7 @@ import { pickMissText, pickTargetOf, pickedText, type PickTarget } from './item-
 import {
   BREW_BOTTLE_SLOTS, BREW_FUEL_SLOT, BREW_INPUT_SLOT, BREW_PROP_FUEL, BREW_PROP_TIME, WINDOW_SETTLE_MS,
   brewStandText, ContainerWaterApproachBlocked, containerStacks, findContainers, furnaceDoneAt, noContainerNearby, openNearbyContainer,
-  openWindowGuarded, orderForStow, orderForTake, potionText, reachContainer, rememberChest, slotStack, smeltPerItemMs,
+  openContainerBlock, openWindowGuarded, orderForStow, orderForTake, potionText, reachContainer, rememberChest, slotStack, smeltPerItemMs,
   windowProp, type GenericWindow,
 } from './containers.ts';
 import { contentsText, zhErrorText } from './receipt.ts';
@@ -472,13 +472,14 @@ export async function skillStow(
     throw new SkillBlocked(reason.message, [...reason.scene, stowRecovery(bot, item, pred, pick)], reason.source);
   }
   const ordered = orderForStow(found, ctx, bot, item);
+  if (!ordered.length) throw new SkillBlocked('候选箱子最近未能打开，内容未知；稍后再试或先核对另外一口箱子');
   const want = Math.min(count, have);
   const show = new ShowPacer(ctx.showTempo?.() ?? null);
   const lines: Array<{ ok: boolean; text: string }> = [];
   const opened: Cell[] = [];
   let waterBlocked = false;
   let stored = 0;
-  for (const [i, target] of ordered.entries()) {
+  for (const [i, target] of ordered.slice(0, 3).entries()) {
     if (i > 0) {
       if (stored >= want || invCount(bot, pred) === 0) break;
       const sameWindow = opened.some((c) => {
@@ -662,7 +663,7 @@ export async function takeFromChestAt(
   await show.openGap();
   let chest: Awaited<ReturnType<Bot['openContainer']>>;
   try {
-    chest = await openWindowGuarded(bot, ctx, () => bot.openContainer(block));
+    chest = await openContainerBlock(bot, block, ctx);
   } catch (err) {
     if (err instanceof Aborted || err instanceof SkillBlocked) throw err;
     throw new SkillBlocked(`打不开 ${where}: ${zhErrorText((err as Error).message)}`);
@@ -780,6 +781,7 @@ export async function skillTake(bot: Bot, call: Extract<SkillCall, { skill: 'tak
   const ordered: Array<(typeof found)[number] & { entity?: BotEntity }> = [
     ...orderForTake(found, ctx, bot, item), ...carts,
   ];
+  if (!ordered.length) throw new SkillBlocked('候选箱子最近未能打开，内容未知；换箱或用 take.at 指定要重新核对的一口箱子');
   const notes: string[] = [];
   let waterBlocked = false;
   let got = 0;

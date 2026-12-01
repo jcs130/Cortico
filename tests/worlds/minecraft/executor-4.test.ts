@@ -2824,7 +2824,7 @@ it('collect 挖之前先把趁手的家伙拿到手上', async () => {
       const settled: boolean[] = [];
       const rig = litRig('anywhere', undefined, () => ({
         ok: true,
-        finish: (placed) => settled.push(placed),
+        finish: (placed) => { settled.push(placed); },
       }));
       rig.exec.submit([{ skill: 'find', target: 'diamond_ore', direction: 'east', distance: 24 }]);
       await waitUntil(() => rig.reports.length === 1, 15000);
@@ -2939,9 +2939,9 @@ it('collect 挖之前先把趁手的家伙拿到手上', async () => {
     const { exec, reports } = makeExecutorWith(bot, chests);
     exec.submit([{ skill: 'excavate', shape: 'line', anchors: [[1, 64, 0], [2, 64, 0]] }]);
     await waitUntil(() => reports.length === 1, 8000);
-    expect(reports[0].kind).toBe('done');
+    expect(reports[0].kind).toBe('partial');
     expect(reports[0].text).toContain('挖开了 1/2 块');
-    expect(reports[0].text).toContain('账本里的容器/工作站((1, 64, 0) 的箱子)');
+    expect(reports[0].text).toContain('保留的容器或工作站((1, 64, 0) 的箱子)');
     expect(bot.world.get('1,64,0')).toBe('chest'); // 箱子还站着
     expect(bot.world.has('2,64,0')).toBe(false);   // 旁边那格照挖
   });

@@ -13,6 +13,7 @@
  */
 import { createRequire } from 'node:module';
 import type { Bot } from 'mineflayer';
+import { assertConnectedStorageDigAllowed } from './connected-storage.ts';
 import type { Logger } from '../../core/types.ts';
 import type { MinecraftLog } from './log.ts';
 import { readEnchants, type ItemLike } from './item-facts.ts';
@@ -23,7 +24,7 @@ import { ShowPacer, type ShowTempo } from './show.ts';
 import { dropOwnedGoal } from './executor.ts';
 import { PLACE_REACH } from './cell-facts.ts';
 import { canReachDig } from './dig-sight.ts';
-import { borrowedScaffoldTracker } from './connected-services.ts';
+import { borrowedScaffoldTracker, installConnectedCraftTransactions } from './connected-services.ts';
 
 /** 单次点击等待服务端确认的上限。 */
 const CLICK_ACK_MS = 400;
@@ -152,7 +153,10 @@ export function installMineflayerFixes(
   installConfirmedPlace(bot as PatchedBot, diag, (n) => { tracing += n; });
   installConfirmedDig(bot as PatchedBot, log, diag);
   installDiggingLatchRelease(bot, diag);
-  installConfirmedCraft(bot, diag, trace, (n) => { tracing += n; }, showTempo);
+  const setTracing = (delta: number): void => { tracing += delta; };
+  if (!installConnectedCraftTransactions(bot, { diag, trace, setTracing, showTempo })) {
+    installConfirmedCraft(bot, diag, trace, setTracing, showTempo);
+  }
   installLightRelay(bot, log, diag);
   installDismountFix(bot, diag);
   installWallGap();
@@ -1058,6 +1062,12 @@ function installConfirmedDig(bot: PatchedBot, log: Logger, diag?: MinecraftLog):
     const at = `(${pos.x}, ${pos.y}, ${pos.z})`;
     const was = before ? zhName(before.name) : '那一格';
     const startedAt = Date.now();
+    try {
+      assertConnectedStorageDigAllowed(bot, before);
+    } catch (error) {
+      if (bot.pathfinder?.isMining?.() === true) bot.emit('diggingAborted', before);
+      throw error;
+    }
     digging = mine;
     try {
       await origDig(before, forceLook, digFace);

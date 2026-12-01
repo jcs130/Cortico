@@ -36,7 +36,7 @@
     "@codemirror/view": "^6.43.8",
     "express": "^4.21.2",
     "fflate": "0.8.3",
-    "mineflayer": "^4.37.1",
+    "mineflayer": "4.39.0",
     "mineflayer-pathfinder": "^2.4.5",
     "prismarine-viewer": "^1.33.0",
     "react": "^19.2.8",
