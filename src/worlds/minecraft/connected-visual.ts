@@ -11,7 +11,7 @@ type Review = { status: 'captured'; text: string; png: Uint8Array; readout?: { p
 interface VisualSdk {
   SPATIAL_QUERY_SCHEMA?: { properties: { bounds: object; cursor: object; sites: object } };
   observeSpatial?(bot: Bot, query: SpatialQuery): object;
-  observeCampLayout?(bot: Bot): object;
+  observeCampLayout?(bot: Bot, options?: { cleanupAvailable: boolean }): object;
   createBorrowedVisual?(options: { current(): Scene | null; acceptsImage(): boolean }): {
     capture(args: { forceImage: boolean; signal?: AbortSignal }): Promise<Review>;
     cancel(): void;
@@ -35,12 +35,14 @@ const reviewTool = {
 export function connectedVisualToolDecls(services?: Services): Declaration[] {
   const sdk = services?.sdk as VisualSdk | undefined;
   const query = sdk?.SPATIAL_QUERY_SCHEMA?.properties;
+  const canCapture = Boolean(services?.profile.viewerAssetsDir && sdk?.createBorrowedVisual);
   const declarations: Declaration[] = [];
   if (query && sdk?.observeSpatial) {
     declarations.push({
       name: 'mc_observe',
       description: '读取当前可见体素。'
-        + (sdk.observeCampLayout ? '整理营地先用 {mode:"camp"} 看可走地面、坑水危险、疑似杂块与需保留设施。' : '')
+        + (sdk.observeCampLayout ? '{mode:"camp"} 只看脚下附近的可见营地、坑水和设施；清场位置另查 sites。' : '')
+        + (sdk.observeCampLayout && canCapture ? '整片外观用 mc_review_view 从能总览的位置拍摄。' : '')
         + 'sites 核对具体方块、下面的支撑和净空。默认 voxels 用相对脚下的 bounds 看表面，续读用 next_safe_read。遮挡和未加载为未知。',
       parameters: {
         type: 'object',
@@ -56,7 +58,7 @@ export function connectedVisualToolDecls(services?: Services): Declaration[] {
       tags: ['read'],
     });
   }
-  if (services?.profile.viewerAssetsDir && sdk?.createBorrowedVisual) declarations.push(reviewTool);
+  if (canCapture) declarations.push(reviewTool);
   return declarations;
 }
 
@@ -88,7 +90,7 @@ export function createConnectedVisual(
               const bot = currentBot();
               if (!bot) return failed('当前游戏连接尚未就绪，无法读取营地布局。');
               try {
-                return JSON.stringify(sdk.observeCampLayout(bot));
+                return JSON.stringify(sdk.observeCampLayout(bot, { cleanupAvailable: false }));
               } catch (error) {
                 return failed(error instanceof Error ? error.message : String(error));
               }

@@ -19,6 +19,7 @@ interface SpecialistRequest {
   maxOutputTokens: number;
   maxTextChars: number;
   json?: boolean;
+  reportIncompleteReason?: boolean;
 }
 
 function isLocalNetworkAddress(host: string): boolean {
@@ -78,7 +79,13 @@ export function createSpecialistGateway(env: NodeJS.ProcessEnv, urlName: string,
     }
     const data = asRecord(await response.json());
     requestSignal.throwIfAborted();
-    if (data.status !== 'completed' || !Array.isArray(data.output)) throw new Error(label + '没有完成');
+    if (data.status !== 'completed' || !Array.isArray(data.output)) {
+      const reason = req.reportIncompleteReason && data.status === 'incomplete'
+        ? asRecord(data.incomplete_details).reason : null;
+      const detail = reason === 'max_output_tokens' ? '（已达到输出 token 上限）'
+        : reason === 'content_filter' ? '（内容过滤）' : '';
+      throw new Error(label + '没有完成' + detail);
+    }
     const paragraphs: string[] = [];
     for (const item of data.output.map(asRecord)) {
       if (item.type !== 'message' || item.role !== 'assistant' || !Array.isArray(item.content)) continue;

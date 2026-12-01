@@ -30,7 +30,7 @@ import { isGravityBlock, isSpawnAnchorBlock } from './policy.ts';
 import { PLAYER_SLOTS, precheckSteps, renderPrecheckNotes, type PrecheckDeps } from './precheck.ts';
 import { normalizeDimension } from './escape.ts';
 import type { PositionXYZ } from './blueprint.ts';
-import { stepCountThroughLayer, toWorld } from './blueprint-plan.ts';
+import { blueprintCompanionConflictNote, stepCountThroughLayer, toWorld } from './blueprint-plan.ts';
 import type { BowEvent } from './ranged.ts';
 import { FindObservationCache } from './search-observation.ts';
 import {
@@ -1537,8 +1537,15 @@ export class Executor {
  */
   submit(steps: SkillCall[], mode: QueueMode = 'replace', wrote?: unknown, onAdmission?: (id: number) => void): string {
     if (this.stopped) return '[mc_do 失败] World 未启动';
-    const id = this.opts.nextId();
     const at = Date.now();
+    // 同一批里前置清场也不能先做，已知矛盾要在整批受理前回报。
+    for (const step of steps) {
+      if (step.skill !== 'build' || !('blueprint' in step)) continue;
+      const site = this.opts.blueprints?.()?.get(step.blueprint);
+      const conflict = site && blueprintCompanionConflictNote(site.key, site.plan);
+      if (conflict) return `[${this.clock(at)}] 这一单我没接:${conflict.text}\n${conflict.details.join('\n')}`;
+    }
+    const id = this.opts.nextId();
     // 首步的相对锚点按受理位置冻结；后续步骤仍按各自执行时的位置解析。
     const p = this.opts.getBot()?.entity?.position;
     const frozen = p ? freezeFirstStep(steps, { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) }) : null;

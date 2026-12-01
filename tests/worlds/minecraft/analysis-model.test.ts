@@ -36,6 +36,7 @@ describe('isolated Minecraft analysis model', () => {
     vi.stubGlobal('fetch', request);
     const model = loadMinecraftAnalysisModel({
       ...settings, CORTICO_MINECRAFT_ANALYSIS_KEY_ENV: 'FIXTURE_API_KEY', FIXTURE_API_KEY: 'fixture-only',
+      CORTICO_MINECRAFT_ANALYSIS_REASONING: 'low',
     })!;
     const result = await model.reviewImage({ png, focus: '通道' });
     const [endpoint, options] = request.mock.calls[0];
@@ -43,7 +44,9 @@ describe('isolated Minecraft analysis model', () => {
     expect(options.redirect).toBe('error');
     expect(options.headers).toMatchObject({ Authorization: 'Bearer fixture-only' });
     const body = JSON.parse(String(options.body));
-    expect(body).toMatchObject({ model: 'vision-fixture', store: false, stream: false, max_output_tokens: 500 });
+    expect(body).toMatchObject({
+      model: 'vision-fixture', store: false, stream: false, max_output_tokens: 1_200, reasoning: { effort: 'low' },
+    });
     expect(body).not.toHaveProperty('previous_response_id');
     expect(body).not.toHaveProperty('tools');
     expect(body.input).toHaveLength(2);
@@ -69,6 +72,7 @@ describe('isolated Minecraft analysis model', () => {
     await expect(model.reviewBattle({ facts: '听见烈焰声，未直接看见怪物。' })).resolves.toEqual({ text: '保持出口可用' });
     const body = JSON.parse(String(request.mock.calls[0][1].body));
     expect(body.model).toBe('battle-fixture');
+    expect(body.max_output_tokens).toBe(1_000);
     expect(body.reasoning).toEqual({ effort: 'high' });
     expect(body.input[1].content).toEqual([{ type: 'input_text', text: expect.stringContaining('未直接看见怪物') }]);
     expect(body).not.toHaveProperty('tools');
@@ -101,8 +105,19 @@ describe('isolated Minecraft analysis model', () => {
     expect(request).toHaveBeenCalledTimes(1);
     request.mockResolvedValueOnce(new Response('fixture diagnostic contains a private token', { status: 503 }));
     await expect(model.reviewImage({ png })).rejects.toThrow(/^Minecraft 专项分析请求失败，HTTP 503$/);
-    request.mockResolvedValueOnce(Response.json({ status: 'incomplete', output: [{ type: 'message' }] }));
-    await expect(model.reviewImage({ png })).rejects.toThrow(/没有完成/);
-    expect(request).toHaveBeenCalledTimes(3);
+    request.mockResolvedValueOnce(Response.json({
+      status: 'incomplete', incomplete_details: { reason: 'private fixture detail' }, output: [],
+    }));
+    await expect(model.reviewImage({ png })).rejects.toThrow(/^Minecraft 专项分析没有完成$/);
+    const outOfTokens = () => Response.json({
+      status: 'incomplete',
+      incomplete_details: { reason: 'max_output_tokens', message: 'private fixture detail' },
+      output: [{ type: 'reasoning', status: 'incomplete' }],
+    });
+    request.mockResolvedValueOnce(outOfTokens());
+    await expect(model.reviewImage({ png })).rejects.toThrow(/^Minecraft 专项分析没有完成（已达到输出 token 上限）$/);
+    request.mockResolvedValueOnce(outOfTokens());
+    await expect(model.reviewBattle({ facts: '实际观察' })).rejects.toThrow(/^Minecraft 专项分析没有完成$/);
+    expect(request).toHaveBeenCalledTimes(5);
   });
 });

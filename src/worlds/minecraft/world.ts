@@ -1656,8 +1656,8 @@ export class BlueprintBook {
       return;
     }
     for (const cached of data.designs ?? []) {
-      // 原路再走一遍受理:registry 换了版本、格式改了口径,这里就是唯一的把关处
-      const accepted = acceptBlueprint(cached);
+      // 已保存的伴随格冲突保留版本和工地，施工前拦截。
+      const accepted = acceptBlueprint(cached, { restoreCached: true });
       if (!accepted.ok || !accepted.blueprint || !accepted.plan || !accepted.metrics) {
         this.warn('蓝图缓存里有一份现在过不了校验,没装回', {
           key: cached?.key, why: accepted.failures[0]?.reason,

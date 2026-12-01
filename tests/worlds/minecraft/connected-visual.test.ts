@@ -54,6 +54,20 @@ describe('connected Minecraft observations', () => {
     expect(f.sdk.observeSpatial).toHaveBeenCalledTimes(1);
   });
 
+  it('declares local camp coverage and asks the SDK to omit the unattached cleanup skill', async () => {
+    const f = fixture('assets');
+    const observeCampLayout = vi.fn(() => ({ scannedBounds: [-4, 60, -4, 4, 65, 4], unknownCells: 230 }));
+    const adapter = createConnectedVisual(
+      { ...f.services, sdk: { ...f.sdk, observeCampLayout } }, () => bot, () => null,
+    );
+    const observe = adapter.tools(true).find(t => t.name === 'mc_observe')!;
+    expect(observe.description).toContain('只看脚下附近');
+    expect(observe.description).toContain('mc_review_view');
+    const outcome = JSON.parse(await observe.handler({ mode: 'camp' }, ctx) as string);
+    expect(outcome).toMatchObject({ unknownCells: 230 });
+    expect(observeCampLayout).toHaveBeenCalledWith(bot, { cleanupAvailable: false });
+  });
+
   it('reads absolute sites without converting unknown into air or mixing it with volume cursors', async () => {
     const f = fixture();
     const observe = f.tool('mc_observe');

@@ -130,8 +130,22 @@ export interface BlueprintPlan {
   placeCells: number;
   /** 编译期发现的设计问题(孤立从部件、放不出的状态、图内撑不住的支撑) */
   failures: BlueprintStateFailure[];
+  /** 旧版缓存仍可读取。施工前必须先修正这些互斥的设计格。 */
+  companionConflicts?: BlueprintStateFailure[];
   /** 依赖图外现场的前提;不影响受理 */
   advisories: BlueprintAdvisory[];
+}
+
+export function blueprintCompanionConflictNote(key: string, plan: BlueprintPlan): {
+  text: string;
+  details: string[];
+} | null {
+  const conflicts = plan.companionConflicts;
+  if (!conflicts?.length) return null;
+  return {
+    text: `蓝图「${key}」有 ${conflicts.length} 个多格方块的伴随格冲突，需在 mc_blueprint 修正后再施工。`,
+    details: conflicts.slice(0, 3).map(({ path, state, reason }) => `${path} 当前设计为 ${state}。 ${reason}`),
+  };
 }
 
 type CellRole = 'air' | 'place' | 'secondary' | 'broken';
@@ -205,6 +219,7 @@ function reviewSupports(
 export function compileBlueprint(blueprint: NormalizedBlueprint): BlueprintPlan {
   const [sizeX, sizeY, sizeZ] = blueprint.size_xyz;
   const failures: BlueprintStateFailure[] = [];
+  const companionConflicts: BlueprintStateFailure[] = [];
   const roles: CellRole[][][] = [];
   const pendingChecks: Array<{ pos: PositionXYZ; state: string; mainPos: PositionXYZ }> = [];
 
@@ -229,6 +244,24 @@ export function compileBlueprint(blueprint: NormalizedBlueprint): BlueprintPlan 
         }
 
         const role = multiPartRole(state);
+        if (role.role === 'main') {
+          const [dx, dy, dz] = role.secondaryOffset;
+          const secondaryPos: PositionXYZ = [x + dx, y + dy, z + dz];
+          const secondaryState = stateAt(...secondaryPos);
+          if (secondaryState !== null && !isStructureVoidState(secondaryState)) {
+            const secondaryRole = multiPartRole(secondaryState);
+            const paired = secondaryRole.role === 'secondary'
+              && blockIdOf(secondaryState) === blockIdOf(state)
+              && secondaryRole.mainOffset[0] === -dx
+              && secondaryRole.mainOffset[1] === -dy
+              && secondaryRole.mainOffset[2] === -dz;
+            if (!paired) companionConflicts.push({
+              path: cellPath(...secondaryPos),
+              state: secondaryState,
+              reason: `多格方块 ${state} 放在局部坐标 (${[x, y, z].join(',')}) 时会占用伴随格 (${secondaryPos.join(',')})。请补正确的从部件、改用 structure_void 保留格，或移开冲突方块。`,
+            });
+          }
+        }
         if (role.role !== 'secondary') { row.push('place'); continue; }
 
         const [dx, dy, dz] = role.mainOffset;
@@ -346,7 +379,11 @@ export function compileBlueprint(blueprint: NormalizedBlueprint): BlueprintPlan 
     mainStep: stepOfCell.get(key(entry.mainPos[0], entry.mainPos[1], entry.mainPos[2])) ?? -1,
   }));
 
-  return { steps, checks, placeCells, failures, advisories: supports.advisories };
+  return {
+    steps, checks, placeCells, failures,
+    ...(companionConflicts.length > 0 && { companionConflicts }),
+    advisories: supports.advisories,
+  };
 }
 
 /** 局部坐标 + 锚点 → 世界坐标。锚点是蓝图 [0,0,0] 落在世界的哪一格。 */
@@ -390,6 +427,7 @@ interface BlueprintAcceptance {
 
 interface AcceptOptions {
   expectedSize?: SizeXYZ;
+  restoreCached?: boolean;
 }
 
 /**
@@ -443,7 +481,10 @@ export function acceptBlueprint(
   if (failures.length > 0) return empty(failures);
 
   const plan = compileBlueprint(normalized);
-  if (plan.failures.length > 0) return empty(plan.failures);
+  const planFailures = options.restoreCached
+    ? plan.failures
+    : [...plan.failures, ...(plan.companionConflicts ?? [])];
+  if (planFailures.length > 0) return empty(planFailures);
 
   return {
     ok: true,

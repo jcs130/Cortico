@@ -10,6 +10,7 @@ import { MinecraftWorld, BlueprintBook, encodeBlueprint, parseBlueprintArgs } fr
 import { MINECRAFT_DEFAULTS, type MinecraftConfigSection } from '../../../src/worlds/minecraft/config.ts';
 import type { BlueprintSubmissionDecoder } from '../../../src/worlds/minecraft/connected-services.ts';
 import { acceptBlueprint } from '../../../src/worlds/minecraft/blueprint-plan.ts';
+import { skillBuildBlueprint } from '../../../src/worlds/minecraft/skills-build.ts';
 import {
   Executor, describeSkill, parseScoutSteps, parseSteps,
   type BlueprintDesk, type TaskReport,
@@ -78,6 +79,15 @@ function twoLayerSubmission(over: Record<string, unknown> = {}): Record<string, 
     palette: ['minecraft:cobblestone', 'minecraft:oak_planks'],
     layers: [[[0]], [[1]]],
     ...over,
+  };
+}
+
+function conflictingDoorSubmission(): Record<string, unknown> {
+  return {
+    key: 'castle',
+    site_mode: 'new',
+    size_xyz: [1, 3, 1],
+    layers: [[['minecraft:stone']], [['minecraft:oak_door[half=lower]']], [['minecraft:cobblestone_wall']]],
   };
 }
 
@@ -743,6 +753,28 @@ describe('data/ 缓存与两层世界性', () => {
     expect(restored.binding('home-v2')).toMatchObject({ anchor: [-3, 70, 1], cursor: 0 });
   });
 
+  it('旧图的伴随格冲突保留原版本、锚点与进度，仍拒绝当作新图保存', async () => {
+    const r = rig();
+    const file = join(r.dir, 'minecraft-blueprints.json');
+    const book = new BlueprintBook(file);
+    const saved = acceptBlueprint(conflictingDoorSubmission(), { restoreCached: true });
+    const version = book.save({ key: 'castle', name: null }, {
+      blueprint: saved.blueprint!, plan: saved.plan!, metrics: saved.metrics!,
+    });
+    book.useRealm('realm-a', 'overworld');
+    book.bind('castle', [10, 64, 10], 1000);
+    book.progress('castle', 1);
+
+    const restored = new BlueprintBook(file);
+    restored.useRealm('realm-a', 'overworld');
+    const design = restored.get('castle');
+    expect(design).toMatchObject({ versionId: version.versionId, contentHash: version.contentHash });
+    expect(design?.plan.steps).toEqual(version.plan.steps);
+    expect(design?.plan.companionConflicts).toHaveLength(1);
+    expect(restored.binding('castle')).toMatchObject({ anchor: [10, 64, 10], cursor: 1 });
+    expect(await r.bp({ save: conflictingDoorSubmission() })).toContain('伴随格 (0,2,0)');
+  });
+
   it('「清除所有数据」清得掉缓存文件', async () => {
     const r = rig();
     await r.bp({ save: floorSubmission() });
@@ -1251,7 +1283,7 @@ function worldBot(opts: {
 }
 
 /** 内存版施工面:BlueprintBook 的最小替身,断言 bind/progress 有没有被写 */
-function fakeDesk(submissions: Array<Record<string, unknown>>): BlueprintDesk & {
+function fakeDesk(submissions: Array<Record<string, unknown>>, restoreCached = false): BlueprintDesk & {
   bound: Array<[string, number[]]>;
   surveyed: Array<[string, number[]]>;
   cursors: Array<[string, number]>;
@@ -1266,7 +1298,7 @@ function fakeDesk(submissions: Array<Record<string, unknown>>): BlueprintDesk & 
     startedAt: number | null;
   }>();
   for (const submission of submissions) {
-    const accepted = acceptBlueprint(submission);
+    const accepted = acceptBlueprint(submission, { restoreCached });
     if (!accepted.ok) throw new Error(`台架蓝图自己就过不了:${accepted.failures[0]?.reason}`);
     const key = String(submission.key);
     sites.set(key, {
@@ -1317,6 +1349,28 @@ function execOn(bot: unknown, desk?: BlueprintDesk) {
   });
   return { exec, reports };
 }
+
+it('拒绝清场后建冲突旧图的整批任务，单步执行也不会触碰世界', async () => {
+  const desk = fakeDesk([conflictingDoorSubmission()], true);
+  const bot = worldBot({ blocks: { '1,64,0': 'dirt' } });
+  const { exec, reports } = execOn(bot, desk);
+  const build = { skill: 'build' as const, blueprint: 'castle', at: [1, 64, 0] as [number, number, number], confirm: true };
+  const admitted = vi.fn();
+  const receipt = exec.submit([
+    { skill: 'excavate', shape: 'box', anchors: [[1, 64, 0], [1, 64, 0]] }, build,
+  ], 'now', undefined, admitted);
+  expect(receipt).toContain('伴随格 (0,2,0)');
+  expect(admitted).not.toHaveBeenCalled();
+  expect(exec.status()).toMatchObject({ running: null, waiting: [] });
+  expect(reports).toEqual([]);
+  await expect(skillBuildBlueprint(bot as never, build, {
+    blueprints: () => desk,
+  } as never)).rejects.toThrow('伴随格冲突');
+  expect(bot.dugAt).toEqual([]);
+  expect(bot.placedAt).toEqual([]);
+  expect(desk.bound).toEqual([]);
+  expect(bot.blockName('1,64,0')).toBe('dirt');
+});
 
 describe('excavation with physical sight', () => {
   it('clears an exposed target before reconsidering the nearer occluded target', async () => {
