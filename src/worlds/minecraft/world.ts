@@ -2473,14 +2473,18 @@ export const MINECRAFT_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
     name: 'mc_view_map',
     tags: ['read'],
     description:
-      'Look at a filled map you are carrying: returns the map picture (top = north/-z, right = east/+x) '
-      + 'plus its id, scale, how much of it is explored, its world centre when readable, and every icon on it '
-      + '(you, other players, banners, markers) with world coordinates. Read-only and instant. '
-      + 'Without id it shows the map in your main hand, then off hand, then the first one in your bag.',
+      'Read a carried Minecraft filled map without moving. Use list:true to choose a map id; '
+      + 'default is main hand, offhand, then inventory. The map image is north-up, east-right. '
+      + 'Use target:[x,z] in map pixels for a direction and distance if your position on the map is known. '
+      + 'Use image:false for text only.',
     parameters: {
       type: 'object',
       properties: {
-        id: { type: 'integer', description: '地图编号(回执里的 #N);不写 = 手上那张,手上没有就包里第一张' },
+        id: { type: 'integer', minimum: 0, maximum: 2147483647, description: '选中的地图编号' },
+        list: { type: 'boolean', description: '仅列出随身地图，不渲染画面' },
+        target: { type: 'array', minItems: 2, maxItems: 2,
+          items: { type: 'number', minimum: 0, maximum: 127.5 }, description: '图内像素 [x,z]，从左上角数' },
+        image: { type: 'boolean', description: '设为 false 时只返回文字读数' },
       },
       required: [],
     },
@@ -4194,6 +4198,7 @@ export class MinecraftWorld implements World {
         },
       } : undefined,
       prepareBot: services ? bot => prepareConnectedBot(bot, services.sdk, this.diag) : undefined,
+      trackMapPackets: services?.sdk.readHeldMap ? services.sdk.trackMaps : undefined,
       passiveWaterNavigation: waterNavigation,
       attachWaterNavigation: services?.sdk.installBorrowedWaterNavigation ? bot =>
         services.sdk.installBorrowedWaterNavigation!(bot, waterNavigation) : undefined,
@@ -4348,7 +4353,7 @@ export class MinecraftWorld implements World {
     }
   }
 
-  private nativeTools(): ToolDef[] {
+  private nativeTools(acceptsPng = false): ToolDef[] {
     const handlers: Record<string, ToolDef['handler']> = {
       // 路标表在受理这一刻取一次:at 写名字时按当刻登记解析
       mc_do: async (args) => this.enqueueTool('mc_do', args, (raw) => parseSteps(raw, this.markLookup())),
@@ -4359,7 +4364,7 @@ export class MinecraftWorld implements World {
       mc_blueprint: async (args) => this.toolLog('mc_blueprint', args, this.setBlueprint(args)),
       mc_check: async (args) => this.toolLog('mc_check', args, this.runCheck(args)),
       mc_bag: async (_args, ctx) => this.readOnce('mc_bag', ctx, () => this.bagReadout()),
-      mc_view_map: async (args) => this.viewMap(args),
+      mc_view_map: async (args) => this.viewMap(args, acceptsPng),
       mc_queue: async (_args, ctx) => this.readOnce('mc_queue', ctx, () => this.queueReadout()),
       mc_blocked: async (_args, ctx) => this.readOnce('mc_blocked', ctx, () => this.blockedReadout()),
       mc_stop: async () => {
@@ -4381,7 +4386,7 @@ export class MinecraftWorld implements World {
   }
 
   tools(acceptsPng = false): ToolDef[] {
-    const native = this.nativeTools();
+    const native = this.nativeTools(acceptsPng);
     const services = this.connectedServices;
     const sdk = services?.sdk;
     const serviceTools = (sdk && this.voice ? [sdk.SIMPLE_VOICE_CHAT_TOOL, sdk.MINECRAFT_CHAT_TOOL] : []).map((decl): ToolDef => ({
@@ -4776,14 +4781,39 @@ export class MinecraftWorld implements World {
    * mc_view_map:地图画面 + 文字读数。画面来自服务端推给包里地图的像素包(map-view.ts),
    * 中心坐标只有本机服务端的存档里有;读不到就只报图上坐标,不猜世界坐标。
    */
-  private viewMap(args: Record<string, unknown>): string | ToolOutcome {
-    const bot = this.bridge?.bot;
+  private viewMap(args: Record<string, unknown>, acceptsPng: boolean): string | ToolOutcome {
+    const bridge = this.bridge;
+    const bot = bridge?.bot;
     if (!bot) return this.toolLog('mc_view_map', args, '[mc_view_map] 还没连上服务器,看不了地图');
+    const sdk = this.connectedServices?.sdk;
+    const metadata = (id: number) => {
+      const hostedDir = this.hostedServerDir();
+      const identity = worldIdentityOf(hostedDir, targetAddress(this.linkTarget()));
+      return identity.local ? readMapDat(join(hostedDir, identity.key, 'data', `map_${id}.dat`)) : null;
+    };
+    const wantsImage = args.image === undefined || args.image === true;
+    if (sdk?.trackMaps && sdk.readHeldMap) {
+      const textOnly = !acceptsPng && wantsImage;
+      const result = sdk.readHeldMap(bot, textOnly ? { ...args, image: false } : args,
+        { inventorySynced: bridge.invSynced, metadata });
+      const detail = result.data.status === 'no_maps' && this.connectedServices?.knowledge?.queryMinecraftKnowledge
+        ? '\n可用 mc_knowledge 查看指南 guide/map_exploration。'
+        : textOnly && result.data.status === 'ready' ? '\n当前模型只收文字。' : '';
+      const text = this.toolLog('mc_view_map', args, result.text + detail);
+      if (result.data.status === 'invalid') return { text, failed: true };
+      return result.blobs?.length ? { text, blobs: result.blobs } : text;
+    }
+    if (args.target !== undefined) {
+      return this.toolLog('mc_view_map', args, '此连接仍使用旧地图读取器，可查看地图和图标。');
+    }
     const carried = [bot.heldItem, bot.inventory.slots[bot.getEquipmentDestSlot('off-hand')], ...bot.inventory.items()]
       .filter((it): it is NonNullable<typeof it> => it?.name === 'filled_map');
     const ids = [...new Set(carried.map((it) => readMapId(it as never)).filter((n): n is number => n !== null))];
     if (ids.length === 0) {
       return this.toolLog('mc_view_map', args, '手上和包里都没有开过的地图(filled_map);空地图 map 要先拿在手上用一下才会开图');
+    }
+    if (args.list === true) {
+      return this.toolLog('mc_view_map', args, `随身地图:${ids.map((n) => `#${n}`).join('、')}`);
     }
     const id = typeof args.id === 'number' ? args.id : ids[0];
     if (!ids.includes(id)) {
@@ -4793,9 +4823,7 @@ export class MinecraftWorld implements World {
     if (!m || !m.painted) {
       return this.toolLog('mc_view_map', args, `地图 #${id} 的整张画面还没收到:服务端只在登录后推一次整张,之后只推变了的部分;刚拿到手的图等一两秒再看`);
     }
-    const hostedDir = this.hostedServerDir();
-    const identity = worldIdentityOf(hostedDir, targetAddress(this.linkTarget()));
-    const dat = identity.local ? readMapDat(join(hostedDir, identity.key, 'data', `map_${id}.dat`)) : null;
+    const dat = metadata(id);
     const per = 2 ** m.scale;
     const world = (px: number, pz: number): string => (dat
       ? `,世界约 (${Math.round(dat.xCenter + (px - MAP_SIZE / 2) * per)}, ${Math.round(dat.zCenter + (pz - MAP_SIZE / 2) * per)})`
@@ -4812,6 +4840,7 @@ export class MinecraftWorld implements World {
     ];
     const text = lines.join('\n');
     this.toolLog('mc_view_map', args, text);
+    if (!acceptsPng || !wantsImage) return text;
     return {
       text,
       blobs: [{

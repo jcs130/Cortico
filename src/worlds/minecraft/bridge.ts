@@ -37,6 +37,7 @@ interface BridgeOptions extends LinkTarget {
     options: Omit<Parameters<ConnectedProtocolResolver>[0], 'requestedVersion' | 'host' | 'port' | 'signal'>;
   };
   prepareBot?: (bot: mineflayer.Bot) => void;
+  trackMapPackets?: (bot: mineflayer.Bot) => void;
   attachWaterNavigation?: (bot: mineflayer.Bot) => () => void;
   passiveWaterNavigation?: Parameters<typeof installTreadWater>[1];
   attachViewer?: (bot: mineflayer.Bot, signal: AbortSignal) => Promise<{close(): Promise<void>}>;
@@ -448,7 +449,7 @@ export class Bridge {
     this._invSynced = false;
     this.opts.prepareBot?.(bot);
     // 包里地图的整张画面服务端只在登录后第一刻推一次,早于 spawn;挂在 spawn 上就只剩增量
-    trackMaps(bot);
+    (this.opts.trackMapPackets ?? trackMaps)(bot);
     trackDamageSources(bot);
     /** 修补须通过插件注入，等待 Mineflayer 的 inject_allowed。 */
     bot.loadPlugin((b) => installMineflayerFixes(b, log, this.opts.diag, this.opts.showTempo));
