@@ -77,7 +77,7 @@ import { fmtDur } from './receipt.ts';
 import {
   FLEE_DEADLINE_MS, clearEscapeGoalOwner, digBackoffScene, dropGoal, escapeIntent, findEntity,
   fmtDist, gotoGoal, holdTreadWater, levelTravelGoal, onEscapeGoal, recoverWaterBank, releaseBody, renderRouteMenu,
-  routeNote, setOwnedGoal, type DistanceMetric, withRouteScene,
+  routeNote, setOwnedGoal, type DistanceMetric, WetTravelStall, withRouteScene,
 } from './travel.ts';
 import {
   MELEE_REACH, REFLEX_HURT_FALLBACK_RANGE, STRAFE_MS, aimAt, attackCooldownMs, bestWeapon,
@@ -497,6 +497,7 @@ async function runSkill(bot: Bot, call: SkillCall, ctx: SkillContext): Promise<s
         return renderRouteMenu(probes, target, { startDist, diag: routeContext.probeTarget?.(target) ?? null });
       }
       let bankNote: string | null = null;
+      let bankAttempted = false;
       const me = bot.entity.position;
       if (ctx.swimToBank && bodyInWater(bot) && Math.hypot(target.x - me.x, target.z - me.z) <= 12) {
         const feet = bot.blockAt(new Vec3(target.x, target.y, target.z));
@@ -504,6 +505,7 @@ async function runSkill(bot: Bot, call: SkillCall, ctx: SkillContext): Promise<s
         const support = bot.blockAt(new Vec3(target.x, target.y - 1, target.z));
         if (support?.boundingBox === 'block' && support.isWaterlogged !== true && feet && head
           && [feet, head].every(block => /^(air|cave_air|void_air)$/.test(block.name))) {
+          bankAttempted = true;
           const recovered = await tryWaterBank(bot, ctx);
           if (recovered?.outcome === 'arrived') bankNote = `先从水中登岸，在 ${cellText(feetOf(bot))} 站稳`;
         }
@@ -518,7 +520,23 @@ async function runSkill(bot: Bot, call: SkillCall, ctx: SkillContext): Promise<s
       const startedAt = Date.now();
       let actual: Cell;
       try {
-        await gotoGoal(bot, exactGoal ?? new goals.GoalNear(target.x, target.y, target.z, 1), ctx, recoverFooting);
+        const goal = exactGoal ?? new goals.GoalNear(target.x, target.y, target.z, 1);
+        try {
+          await gotoGoal(bot, goal, ctx, recoverFooting);
+        } catch (error) {
+          if (!(error instanceof WetTravelStall) || bankAttempted) throw error;
+          const head = bot.blockAt(new Vec3(target.x, target.y + 1, target.z));
+          if (head && WATER_BLOCKS.has(head.name)) {
+            throw new SkillBlocked(`${error.message}；水下目标可用 swim 指定脚格和预留氧气`);
+          }
+          const recovered = await tryWaterBank(bot, ctx);
+          if (recovered?.outcome !== 'arrived') {
+            if (!(recoverFooting && await recoverFooting())) {
+              throw new SkillBlocked(`${error.message}；${recovered?.reason ?? '未能确认干燥落脚'}`);
+            }
+          } else routeNotes.push(`先从水中登岸，在 ${cellText(feetOf(bot))} 站稳`);
+          await gotoGoal(bot, goal, ctx, recoverFooting);
+        }
         actual = feetOf(bot);
         if (exactGoal && !exactGoal.isEnd(actual as never)) {
           throw new SkillBlocked(`精确落脚未满足：目标 ${cellText(target)}，实测脚格 ${cellText(actual)}`);
@@ -528,6 +546,40 @@ async function runSkill(bot: Bot, call: SkillCall, ctx: SkillContext): Promise<s
         throw withRouteScene(bot, routeContext, err, target, [...digBackoffScene(ctx, startedAt), ...routeNotes]);
       }
       return `到了 ${cellText(actual)}${routeNotes.length ? `。\n${routeNotes.join('\n')}` : ''}`;
+    }
+    case 'swim': {
+      const dimension = normalizeDimension(dimensionOf(bot));
+      if (call.dimension && normalizeDimension(call.dimension) !== dimension) {
+        throw new SkillBlocked(`水路目标属于${zhDimension(call.dimension)}，当前在${zhDimension(dimension)}`);
+      }
+      if (!ctx.swimToTarget) throw new SkillBlocked('当前连接没有精确水路能力');
+      const target = resolveAt(bot, call.at);
+      const scope = ctx.navigationScope?.();
+      const entity = bot.entity;
+      const current = () => bot.entity === entity && ctx.navigationScope?.() === scope
+        && normalizeDimension(dimensionOf(bot)) === dimension;
+      const result = await ctx.swimToTarget(bot, {
+        at: [target.x, target.y, target.z],
+        reserveOxygen: call.reserveOxygen, maxDurationMs: call.maxDurationMs, dryRun: call.dryRun,
+        aborted: () => ctx.aborted() || !current(), taskId: ctx.taskId,
+      });
+      checkAbort(ctx);
+      if (!current() || result.outcome === 'aborted') {
+        throw new Aborted(ctx.abortedBy?.() ?? (!current() ? '水路执行期间身体或世界发生变化' : result.reason));
+      }
+      if (result.outcome === 'preview' && result.plan) {
+        if (!result.plan.complete) {
+          throw new SkillBlocked(`未试算出通往 ${cellText(target)} 的水路：${result.reason ?? '未确认完整路径'}`);
+        }
+        const { waypoints, estimatedMs } = result.plan;
+        const breathStops = waypoints.filter(point => point.breathe).length;
+        const duration = estimatedMs === null ? '' : `，预计 ${fmtDur(estimatedMs)}`;
+        return `已试算通往 ${cellText(target)} 的水路：${waypoints.length} 个路点，${breathStops} 处换气点${duration}。未移动。`;
+      }
+      if (result.outcome !== 'arrived' || !result.position) {
+        throw new SkillBlocked(`水路未到达 ${cellText(target)}：${result.reason ?? '未确认抵达'}；${surfaceStateText(bot)}`);
+      }
+      return `沿水路游到 ${cellText(feetOf(bot))}；${surfaceStateText(bot)}`;
     }
     case 'transit': return skillTransit(bot, call, ctx);
     case 'find': return skillFind(bot, call.target, call.direction, call.distance, ctx, call.until);
@@ -602,23 +654,30 @@ async function runSkill(bot: Bot, call: SkillCall, ctx: SkillContext): Promise<s
         const wasSubmerged = isHeadWet();
         let recovered = await tryWaterBank(bot, ctx);
         if (recovered?.outcome !== 'arrived') {
-          const breathe = Date.now() + 8_000;
-          while (isHeadWet() && Date.now() < breathe && !ctx.aborted()) {
+          const started = Date.now();
+          const breathe = started + 8_000;
+          let bestY = bot.entity.position.y;
+          let lastRiseAt = started;
+          while (isHeadWet() && Date.now() < breathe && Date.now() - lastRiseAt < 1_600 && !ctx.aborted()) {
             bot.setControlState('jump', true);
             await sleep(200);
+            if (bot.entity.position.y >= bestY + 0.3) {
+              bestY = bot.entity.position.y;
+              lastRiseAt = Date.now();
+            }
           }
           checkAbort(ctx);
           const surfaced = !isHeadWet();
-          if (surfaced) bot.setControlState('jump', false);
+          bot.setControlState('jump', false);
           head = surfaced ? '我浮上了水面'
-            : `按着上浮 8 秒还没出水,人在 ${cellText(feetOf(bot))}(氧气 ${bot.oxygenLevel ?? '?'}/20)`;
+            : `上浮 ${fmtDur(Date.now() - started)} 还没出水，人在 ${cellText(feetOf(bot))}(氧气 ${bot.oxygenLevel ?? '?'}/20)`;
           // 从低氧或未知读数恢复到可呼吸水面后，重新规划一次。
           if (wasSubmerged && surfaced) recovered = await tryWaterBank(bot, ctx);
         }
         if (recovered?.outcome !== 'arrived') {
           const land = findNearbyAirColumn(bot, 32, landSearchUp(bot));
           if (!land) {
-            throw new SkillBlocked(`${head},但 32 格内没找到可站立的岸;只换到气,还没有脱离液体`);
+            throw new SkillBlocked(`${head}，32 格内没找到可站立的岸；还没有脱离液体`);
           }
           try {
             await gotoGoal(bot, new goals.GoalBlock(land.x, land.y, land.z), ctx);
@@ -897,7 +956,7 @@ export function freezeFirstStep(
   const s0 = steps[0];
   let head: SkillCall = s0;
   switch (s0.skill) {
-    case 'goto': case 'transit': case 'tunnel':
+    case 'goto': case 'swim': case 'transit': case 'tunnel':
       head = { ...s0, at: fz(s0.at) };
       break;
     case 'fish':
@@ -1330,6 +1389,7 @@ interface ExecutorOptions {
   sendPlayerChat?: SkillContext['sendPlayerChat'];
   menuAction?: SkillContext['menuAction'];
   swimToBank?: SkillContext['swimToBank'];
+  swimToTarget?: SkillContext['swimToTarget'];
   readWaterStatus?: SkillContext['readWaterStatus'];
   readWaterlineSupport?: SkillContext['readWaterlineSupport'];
   wetApproachPosition?: SkillContext['wetApproachPosition'];
@@ -1495,6 +1555,8 @@ export class Executor {
       || this.frozen?.steps.some(countsAsGameplayWork) === true
       || this.queue.some(task => task.steps.some(countsAsGameplayWork));
   }
+
+  get bodyActive(): boolean { return this.task !== null; }
 
   get currentStep(): Readonly<SkillCall> | null {
     const task = this.task;
@@ -2661,6 +2723,7 @@ export class Executor {
       sendPlayerChat: this.opts.sendPlayerChat,
       menuAction: this.opts.menuAction,
       swimToBank: this.opts.swimToBank,
+      swimToTarget: this.opts.swimToTarget,
       readWaterStatus: this.opts.readWaterStatus,
       readWaterlineSupport: this.opts.readWaterlineSupport,
       wetApproachPosition: this.opts.wetApproachPosition,
@@ -3040,13 +3103,20 @@ export class Executor {
       } catch (err) {
         const aborted = err instanceof Aborted || ctx.aborted();
         if (aborted) {
-          // 顶替/叫停的汇报已由发起方发过;Aborted 不评估 expect
+          // A transport can invalidate its own skill before the executor observes a life change.
+          // When the executor already processed preemption it owns the cancellation report.
           const by = (err instanceof Aborted ? err.by : null) ?? ctx.abortedBy?.() ?? null;
           this.opts.diag?.write({
             lane: 'skill', event: 'aborted', taskId: id, durMs: Date.now() - startedAt,
             msg: `${describeSkill(call)}被打断${by ? `(${by})` : ''}`,
             data: { call, error: (err as Error).message, by },
           });
+          if (!ctx.aborted() && this.task === task) {
+            this.task = null;
+            this.reportCancelled(task, by ?? '执行环境失效', this.progressOf(task));
+            this.pump();
+            if (!this.task && this.queue.length === 0) this.opts.onDrain?.();
+          }
           return;
         }
         const blocked = err instanceof SkillBlocked ? err : null;
@@ -3281,6 +3351,7 @@ interface ReflexOptions {
   escapeActive?: () => boolean;
   /** The current surface step owns oxygen checks and swimming inputs. */
   waterRouteActive?: () => boolean;
+  cancelWaterControl?: (bot: Bot, reason: string) => void;
   /** 受击是否反击(关掉则反射不还手,打不打由主脑决定) */
   fightBack: () => boolean;
   /** 反击时生命低于此值改为脱离战斗 */
@@ -4323,7 +4394,7 @@ export class Reflexes {
    */
   private onEnvironmentHurt(bot: Bot, now: number): void {
     if (this.opts.antiLava()) void this.antiLava(bot);
-    if (headInWater(bot)) {
+    if (this.opts.readWaterStatus?.(bot, now).headWet ?? headInWater(bot)) {
       this.hurtUnderwaterAt = now;
       if (this.opts.antiDrown()) void this.antiDrown(bot);
     }
@@ -4678,21 +4749,27 @@ export class Reflexes {
       if (submergedMs < 2_000 && !hurtUnderwater) return;
       // 氧气读数是主判据;读数不可信或一直不跌时按水下时长兜底(20 口气原版 15 秒耗尽)
       const lowOxygen = oxygenFresh && oxygen <= 6;
-      if (!lowOxygen && !hurtUnderwater && (submergedMs < SUBMERGED_TRIGGER_MS || water?.progressingSwim)) return;
+      const blockedAscent = water?.passiveAscentBlocked === true && water.bodyWet === true && !water.progressingSwim;
+      if (!lowOxygen && !hurtUnderwater && !blockedAscent
+        && (submergedMs < SUBMERGED_TRIGGER_MS || water?.progressingSwim)) return;
       const why = hurtUnderwater
         ? `头在水下、周围没有敌人却在掉血(生命 ${Math.ceil(bot.health ?? 0)}/20,已沉 ${Math.round(submergedMs / 1000)}s)`
         : lowOxygen
         ? `快溺水了(氧气 ${oxygen}/20,已沉 ${Math.round(submergedMs / 1000)}s)`
+        : blockedAscent
+          ? '上浮没有进展，头仍在水下'
           : `头在水下已 ${Math.round(submergedMs / 1000)} 秒${oxygenFresh ? `,氧气读数 ${oxygen}/20`
             : water ? ',氧气读数尚未刷新' : ',氧气读数复活后没刷新'}`;
       this.opts.diag?.write({
         lane: 'reflex', event: 'drown-trigger',
         msg: `${why},开始上浮`,
         data: {
-          oxygen, rawOxygen, oxygenTrusted: oxygenFresh, byTimer: !lowOxygen,
+          oxygen, rawOxygen, oxygenTrusted: oxygenFresh, byTimer: !lowOxygen && !hurtUnderwater && !blockedAscent,
+          blockedAscent,
           position: bot.entity.position, submergedMs,
         },
       });
+      this.opts.cancelWaterControl?.(bot, why);
       this.drowning = true;
       this.drownLandingAttempted = false;
       this.drownExcluded.clear();

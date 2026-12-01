@@ -3917,6 +3917,7 @@ export class MinecraftWorld implements World {
       getBot: () => this.bridge?.bot ?? null,
       playerVisionOnly: this.cfg.playerVisionOnly,
       swimToBank: services?.sdk.swimBorrowedBodyToBank,
+      swimToTarget: services?.sdk.swimBorrowedBodyToTarget,
       readWaterStatus: services?.sdk.readBorrowedWaterStatus,
       readWaterlineSupport: services?.sdk.findBorrowedWaterlineSupport,
       wetApproachPosition: services?.sdk.readBorrowedWetApproachPosition,
@@ -4072,6 +4073,7 @@ export class MinecraftWorld implements World {
       findWaterReflexBankCell: services?.sdk.findWaterReflexBankCell,
       escapeActive: () => (this.executor?.escaping ?? false) || Date.now() < this.escapeHoldUntil,
       waterRouteActive: () => this.executor?.waterRouteActive ?? false,
+      cancelWaterControl: services?.sdk.cancelBorrowedWaterControl,
       fightBack: () => this.cfg.reflex.fightBack,
       fleeHealth: () => this.cfg.reflex.fleeHealth,
       reactCooldownSec: () => this.cfg.reflex.reactCooldownSec,
@@ -4085,6 +4087,10 @@ export class MinecraftWorld implements World {
     });
 
     this.appliedTarget = this.configuredTarget();
+    const waterNavigation = {
+      passiveAscent: () => this.cfg.reflex.antiDrown && !this.executor?.bodyActive && !this.combat?.active,
+      isEnvironmentOwner: () => Boolean(this.reflexes?.envActive || this.executor?.waterRouteActive),
+    };
     this.bridge = new Bridge({
       ...this.appliedTarget,
       viewerPort: this.cfg.viewerPort,
@@ -4101,11 +4107,9 @@ export class MinecraftWorld implements World {
         },
       } : undefined,
       prepareBot: services ? bot => prepareConnectedBot(bot, services.sdk, this.diag) : undefined,
+      passiveWaterNavigation: waterNavigation,
       attachWaterNavigation: services?.sdk.installBorrowedWaterNavigation ? bot =>
-        services.sdk.installBorrowedWaterNavigation!(bot, {
-          passiveAscent: () => this.cfg.reflex.antiDrown,
-          isEnvironmentOwner: () => Boolean(this.reflexes?.envActive || this.executor?.waterRouteActive),
-        }) : undefined,
+        services.sdk.installBorrowedWaterNavigation!(bot, waterNavigation) : undefined,
       attachViewer: services?.profile.viewerAssetsDir ? async (bot, signal) => {
         if (!this.servicesTargetMatches()) throw new Error('Viewer profile does not match the current connection');
         if (!viewerSdk) throw new Error('Minecraft connected viewer SDK could not be loaded');

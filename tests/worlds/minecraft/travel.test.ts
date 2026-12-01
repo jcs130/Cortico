@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { holdTreadWater, installTreadWater } from '../../../src/worlds/minecraft/travel.ts';
 import { V } from './executor-harness.ts';
 
@@ -7,7 +7,7 @@ import { V } from './executor-harness.ts';
  * 踩水台架:y ≤ 59 是石头,60–64 是水(五格深),人悬在 62.3,脚下与头都泡着。
  * 寻路器只留 isMoving 和它推给监听的路点;jump 最后一次写进去的值就是这一刻按没按。
  */
-function swimmer() {
+function swimmer(options?: Parameters<typeof installTreadWater>[1]) {
   const bot = new EventEmitter() as EventEmitter & Record<string, unknown>;
   let moving = false;
   const controls: Record<string, boolean> = {};
@@ -23,7 +23,7 @@ function swimmer() {
     },
     setControlState(k: string, v: boolean) { controls[k] = v; },
   });
-  installTreadWater(bot as never);
+  installTreadWater(bot as never, options);
   return {
     bot,
     jump: () => controls.jump ?? false,
@@ -34,26 +34,34 @@ function swimmer() {
 }
 
 describe('installTreadWater', () => {
-  it('泡在水里、寻路器没在走:按住跳,不往下沉', () => {
-    const r = swimmer();
-    r.tick();
-    expect(r.jump()).toBe(true);
+  it('idle ascent releases jump after one bounded stroke until a new entry', () => {
+    vi.useFakeTimers();
+    try {
+      const r = swimmer();
+      r.tick();
+      expect(r.jump()).toBe(true);
+      vi.advanceTimersByTime(1_600);
+      r.tick();
+      vi.advanceTimersByTime(3_000);
+      r.tick();
+      expect(r.jump()).toBe(false);
+    } finally { vi.useRealTimers(); }
   });
 
-  it('寻路器有目标但还在算路(没有路点):照样踩水', () => {
+  it('moves no passive key during path planning', () => {
     const r = swimmer();
     r.setMoving(true);
     r.path([]);
     r.tick();
-    expect(r.jump()).toBe(true);
+    expect(r.jump()).toBe(false);
   });
 
-  it('寻路器停下来挖这个路点要挖的方块:照样踩水,不沉到够不着', () => {
+  it('moves no passive key during an underwater dig leg', () => {
     const r = swimmer();
     r.setMoving(true);
     r.path([{ x: 11, y: 62, z: 10, toBreak: [{ x: 11, y: 63, z: 10 }], toPlace: [] }]);
     r.tick();
-    expect(r.jump()).toBe(true);
+    expect(r.jump()).toBe(false);
   });
 
   it('寻路器照着纯走动的路点往下走:让位并松开跳,下得去', () => {
@@ -71,6 +79,18 @@ describe('installTreadWater', () => {
     r.tick();
     expect(r.jump()).toBe(false);
     release();
+    r.tick();
+    expect(r.jump()).toBe(true);
+  });
+
+  it('a late passive tick leaves a newly acquired environment input alone', () => {
+    let rescueOwnsBody = false;
+    const r = swimmer({ passiveAscent: () => true, isEnvironmentOwner: () => rescueOwnsBody });
+    r.tick();
+    expect(r.jump()).toBe(true);
+    rescueOwnsBody = true;
+    r.setMoving(true);
+    r.path([{ y: 61 }]);
     r.tick();
     expect(r.jump()).toBe(true);
   });

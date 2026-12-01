@@ -1313,12 +1313,12 @@ describe('战逃与水面', () => {
   }
 
   // surface 只有实际出水才报告浮上水面，超时退出须报告仍在水中。
-  it('surface 按满 8 秒还在水里:照实说没出水,不谎报浮上了水面', async () => {
+  it('surface stops an ascent with no vertical progress and reports that the head is still submerged', async () => {
     const bot = diveBot({});
     const { exec, reports } = makeExecutorOn(bot);
     exec.submit([{ skill: 'surface' }]);
-    await waitUntil(() => reports.length === 1, 18_000);
-    expect(reports[0].text).toContain('按着上浮 8 秒还没出水');
+    await waitUntil(() => reports.length === 1, 2_500);
+    expect(reports[0].text).toContain('上浮 2s 还没出水');
     expect(reports[0].text).toContain('氧气 3/20');
     expect(reports[0].text).not.toContain('我浮上了水面');
     expect(bot.controls[bot.controls.length - 1]).toEqual(['jump', false]);
@@ -3870,7 +3870,10 @@ describe('Reflexes 防溺水:换气点、登岸通路与计时兜底', () => {
     return bot;
   }
 
-  function reflexesOn(bot: unknown, readWaterStatus?: ConstructorParameters<typeof Reflexes>[0]['readWaterStatus']) {
+  function reflexesOn(
+    bot: unknown, readWaterStatus?: ConstructorParameters<typeof Reflexes>[0]['readWaterStatus'],
+    cancelWaterControl?: ConstructorParameters<typeof Reflexes>[0]['cancelWaterControl'],
+  ) {
     const diag = new MinecraftLog();
     const reports: TaskReport[] = [];
     const { exec: environmentExec } = makeExecutorOn(bot);
@@ -3885,6 +3888,7 @@ describe('Reflexes 防溺水:换气点、登岸通路与计时兜底', () => {
       stopFallTask: () => null,
       resumeAfterFall: () => false,
       readWaterStatus,
+      cancelWaterControl,
       fightBack: () => false,
       fleeHealth: () => 8,
       reactCooldownSec: () => 8,
@@ -3989,14 +3993,33 @@ describe('Reflexes 防溺水:换气点、登岸通路与计时兜底', () => {
     const bot = waterBot(pocket, 20);
     const observed = { headWet: true, bodyWet: true, dryFooting: false, oxygen: 20,
       oxygenFresh: true, progressingSwim: true };
-    const { reflexes, diag } = reflexesOn(bot, () => observed);
+    const writes: string[] = [];
+    const cancel = () => { writes.push('cancel swim'); };
+    Object.assign(bot, { setControlState: (key: string, value: boolean) => { if (value) writes.push(key); } });
+    const { reflexes, diag } = reflexesOn(bot, () => observed, cancel);
     reflexes.start();
     vi.advanceTimersByTime(11_000);
     expect(reflexes.environmentOwnerKind).toBeNull();
     observed.oxygen = 4;
     vi.advanceTimersByTime(400);
     expect(reflexes.environmentOwnerKind).toBe('drown');
+    expect(writes.slice(0, 2)).toEqual(['cancel swim', 'jump']);
+    expect(writes.filter(write => write === 'cancel swim')).toHaveLength(1);
     expect(diag.after(0).find(row => row.event === 'drown-trigger')?.data).toMatchObject({ oxygen: 4, byTimer: false });
+    reflexes.stop();
+  });
+
+  it('tries the breathing route early when an idle ascent was blocked and immersion is verified', () => {
+    const bot = waterBot(pocket, 18);
+    const observed = { headWet: true as boolean | null, bodyWet: true, dryFooting: false,
+      oxygen: 18, oxygenFresh: true, progressingSwim: false, passiveAscentBlocked: true };
+    const { reflexes, diag } = reflexesOn(bot, () => observed);
+    reflexes.start();
+    vi.advanceTimersByTime(1_500);
+    expect(setGoals(bot)).toEqual([]);
+    vi.advanceTimersByTime(1_000);
+    expect(setGoals(bot)[0]).toMatchObject({ x: 0, y: 62, z: 1 });
+    expect(diag.after(0).find(row => row.event === 'drown-trigger')?.data).toMatchObject({ blockedAscent: true });
     reflexes.stop();
   });
 

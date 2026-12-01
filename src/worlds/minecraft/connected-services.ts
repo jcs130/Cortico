@@ -118,8 +118,18 @@ type WaterRecoveryPosition = { x: number; y: number; z: number };
 export type BorrowedWaterStatus = {
   headWet: boolean | null; bodyWet: boolean | null; dryFooting: boolean;
   oxygen: number | null; oxygenFresh: boolean; progressingSwim: boolean;
+  passiveAscentBlocked?: boolean;
 };
 export type BorrowedWaterReader = (bot: Bot, nowMs?: number) => BorrowedWaterStatus;
+export type BorrowedSwim = (bot: Bot, options: {
+  at: [number, number, number]; reserveOxygen: number; maxDurationMs: number; dryRun?: boolean;
+  aborted(): boolean; taskId?: number;
+}) => Promise<{
+  outcome: 'arrived' | 'blocked' | 'unavailable' | 'aborted' | 'preview';
+  reason: string | null;
+  position: WaterRecoveryPosition | null;
+  plan: { complete: boolean; waypoints: ReadonlyArray<{ breathe: boolean }>; estimatedMs: number | null } | null;
+}>;
 export type BorrowedWaterReflexCell = (
   bot: Bot, radius: number, maxUp: number, excluded: (cell: WaterRecoveryPosition) => boolean,
 ) => WaterRecoveryPosition | null;
@@ -201,6 +211,8 @@ interface ServicesSdk extends Partial<ConnectedStorageSdk> {
     passiveAscent(): boolean; isEnvironmentOwner(): boolean;
   }): () => void;
   swimBorrowedBodyToBank?: BorrowedWaterRecovery;
+  swimBorrowedBodyToTarget?: BorrowedSwim;
+  cancelBorrowedWaterControl?(bot: Bot, reason: string): void;
   unwedgeBorrowedBody?: BorrowedUnwedge;
   createBorrowedSimpleVoiceChat(options: {
     config(): NonNullable<ConnectedProfile['simpleVoiceChat']>;
