@@ -129,9 +129,21 @@ export function modelsRoot(): string {
   return resolve(deploymentRoot(), MODELS_DIRNAME);
 }
 
+/** 仓内 bot 代码包根：当前检出存在 `bots/` 时优先用当前检出，否则回退主仓库。 */
+export function resolvePackagesRoot(checkoutRoot: string, mainRoot: string | (() => string)): string {
+  const own = resolve(checkoutRoot, PACKAGES_DIRNAME);
+  if (existsSync(own)) return own;
+  return resolve(typeof mainRoot === 'function' ? mainRoot() : mainRoot, PACKAGES_DIRNAME);
+}
+
+/** 仓内 bot 代码包根目录。 */
+export function packagesRoot(): string {
+  return resolvePackagesRoot(repoRoot(), mainRepoRoot);
+}
+
 /** 仓内 bot 代码包目录；扩展包由扩展装载器另行定位。 */
 export function packageDir(bot: string): string {
-  return resolve(mainRepoRoot(), PACKAGES_DIRNAME, bot);
+  return resolve(packagesRoot(), bot);
 }
 
 /** 一份部署的 `deployment.json`。 */

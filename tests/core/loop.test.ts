@@ -304,6 +304,42 @@ describe('MainLoop standard Response execution', () => {
     } finally { await rig.cleanup(); }
   });
 
+  it('falls back to pre-handoff delivered evidence immediately after handoff clears outbound', async () => {
+    const since = '2026-07-17T10:00:00+08:00';
+    const seen: unknown[] = [];
+    let handoffDone = false;
+    const probe: ToolDef = {
+      ...makeTool('probe', ''),
+      handler: async (_args, ctx) => {
+        seen.push(ctx.latestDeliveredEvent?.('game', since));
+        return 'ok';
+      },
+    };
+    const rig = makeRig({
+      silent: true,
+      worlds: [makeFakeIO('test', [probe])],
+      onHandoff: async () => ({ tail: [] }),
+      hooks: {
+        onTurnEnded: () => { if (!handoffDone) { handoffDone = true; rig.loop.requestContextHandoff(); } },
+      },
+    });
+    const ev = rig.store.append({
+      source: 'game', type: 'game.snapshot', origin: 'external', text: 'snapshot before handoff',
+      contextDelivery: 'deliver', ts: '2026-07-17T10:02:00+08:00',
+    });
+    try {
+      rig.start();
+      rig.pushEvent('initialize');
+      await until(() => rig.llm.calls.length > 0);
+      rig.llm.script(textReply('done-1'), toolReply([{ name: 'probe' }]), textReply('done-2'));
+      rig.bus.push({ event: ev }, { trigger: 'flush' });
+      await until(() => handoffDone && rig.llm.calls.length >= 2);
+      rig.pushEvent('wakeup after handoff');
+      await until(() => seen.length === 1);
+      expect(seen[0]).toEqual({ cursor: ev.cursor, ts: ev.ts });
+    } finally { await rig.cleanup(); }
+  });
+
   it('repairs a generated tool rejection once without replaying an earlier action or retaining the hint', async () => {
     const act = vi.fn(() => 'original receipt');
     const ended = vi.fn<NonNullable<Persona['onTurnEnded']>>();

@@ -299,6 +299,8 @@ export class MainLoop {
   private toolDefs: ToolDef[] = [];
   private batchesHandled = 0;
   private roundsLastBatch = 0;
+  /** 按来源记录最近一次已真实投递给模型的外部事件（跨上下文交接保留，供工具证据查询回退）。 */
+  private readonly recentDeliveredBySource = new Map<string, FrameEventRef>();
   /** 跨唤醒批次单调递增的轮序号;每建一份工具 ctx 加一,透传给 ToolCallContext.round */
   private roundSeq = 0;
   private lastUsage: LLMUsage | null = null;
@@ -773,6 +775,7 @@ export class MainLoop {
       session.append(msg);
     }
     if (events.length > 0 && !inUser) this.appendEventFrame(events);
+    if (events.length > 0) this.noteDeliveredEventEvidence(events);
     const worldIds = new Set(this.d.worlds.all().map((world) => world.id));
     this.noteInput(session.records.slice(appendedFrom), delivered.map((e) => ({ source: worldIds.has(e.source) ? e.source : null, text: e.text })));
     this.noteHandled(delivered, generation);
@@ -921,6 +924,20 @@ export class MainLoop {
       frame: { events: frameEventRefs(events, header.length + 1) },
       ...(blobs.length > 0 ? { blobs } : {}),
     }));
+  }
+
+  private noteDeliveredEventEvidence(events: readonly EventEnvelope[]): void {
+    for (const event of events) {
+      const prev = this.recentDeliveredBySource.get(event.source);
+      const at = Date.parse(event.ts);
+      const prevAt = prev ? Date.parse(prev.ts) : -Infinity;
+      if (!prev || at > prevAt || (at === prevAt && event.cursor > prev.cursor)) {
+        this.recentDeliveredBySource.set(event.source, {
+          cursor: event.cursor, ts: event.ts, type: event.type, source: event.source,
+          start: 0, chars: event.text.length,
+        });
+      }
+    }
   }
 
   /**
@@ -1257,6 +1274,13 @@ export class MainLoop {
                 latest = ref;
                 latestAt = at;
               }
+            }
+          }
+          if (!latest) {
+            const fallback = this.recentDeliveredBySource.get(source);
+            if (fallback) {
+              const at = Date.parse(fallback.ts);
+              if (at > latestAt || (at === latestAt && fallback.cursor > -1)) latest = fallback;
             }
           }
           return latest && { cursor: latest.cursor, ts: latest.ts };

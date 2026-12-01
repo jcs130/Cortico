@@ -352,4 +352,25 @@ describe('Cormini 交接压不回软阈值时的前缀清单', () => {
     expect(tidy()).toHaveLength(0);
     expect(logged).toHaveLength(0);
   });
+
+  it('高阶段预算下 read_file 兜底与交接笔记分别封顶于 6500 字符与 4000 token', async () => {
+    const big = new Cormini({
+      memoryDir: wsDir,
+      context: () => ({ maxTokens: 112000, softRatio: 0.85, keepRatio: 0.25, firstTurn: false }),
+    });
+    const extInjected: string[] = [];
+    big.attach(makeFakeHarnessApi({
+      injectExternal: (text) => { extInjected.push(text); },
+    }));
+    const bigFile = 'line\n'.repeat(2500);
+    writeFileSync(join(wsDir, 'big.md'), bigFile, 'utf8');
+    const readTool = big.declareSessions()[0].tools().find((t) => t.name === 'read_file')!;
+    const out = await readTool.handler({ path: 'big.md' }, {} as never) as string;
+    expect(out.length).toBeLessThanOrEqual(6800);
+    expect(out).toContain('整份太长');
+
+    const hugeMsg = '这是一条超长的游戏事件记录用于测试交接笔记预算封顶。'.repeat(500);
+    await big.onHandoff(records([{ role: 'user', content: hugeMsg }]), { hardTokens: null });
+    expect(extInjected.join('').length).toBeLessThan(12000);
+  });
 });
