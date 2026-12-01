@@ -12,6 +12,7 @@
  *   否则要在 write_file 和 edit_file 里把正文各输出一遍,超过单次输出上限。
  */
 import { existsSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join, posix, relative, resolve, sep } from 'node:path';
 import type { ToolDef } from 'cortico/core/types.ts';
 import { BLOBS_DIR, LIST_DIR_CAP, globToRegExp, memHandle, type GitWorkspaceMemory } from './memory.ts';
@@ -66,6 +67,45 @@ function readHeadFallback(path: string, text: string, max: number): string {
   return `[${path} 共 ${total} 行、${text.length} 字符,整份太长,只交回${shown};用 offset 和 limit 读其余部分]\n${body}`;
 }
 
+function readBoundedPage(path: string, text: string, args: Record<string, unknown>, max: number): string {
+  const offset = intArg(args.offset);
+  const limit = intArg(args.limit);
+  if (args.cursor === undefined && offset === undefined && limit === undefined && text.length <= max) return text;
+  const { lines, total } = splitLines(text);
+  const label = path.slice(0, 180);
+  const revision = createHash('sha256').update(text).digest('hex');
+  let { start, end } = lineSpan(total, offset, limit);
+  let column = 0;
+  if (args.cursor !== undefined) {
+    if (args.offset !== undefined || args.limit !== undefined) return '[read failed] cursor 与 offset/limit 互斥。';
+    const parts = typeof args.cursor === 'string'
+      ? /^([a-f0-9]{64}):([1-9]\d{0,8}):(\d{1,9}):([1-9]\d{0,8})$/.exec(args.cursor) : null;
+    if (!parts) return '[read failed] 请使用上一页返回的 cursor。';
+    if (revision !== parts[1]) return '[read failed] 文件已修改，请从新的行区间重新读取。';
+    start = Number(parts[2]); column = Number(parts[3]); end = Number(parts[4]);
+    if (start > end || end > total || column > lines[start - 1].length) return '[read failed] cursor 超出原文件范围。';
+  }
+  if (total === 0) return `[${label} 是空文件]`;
+  if (start > total) return `[${label} 共 ${total} 行,没有第 ${start} 行]`;
+
+  const header = `[${label} 第 ${start} 行第 ${column + 1} 字符起,请求至第 ${end} 行,共 ${total} 行]\n`;
+  const body = [lines[start - 1].slice(column), ...lines.slice(start, end)].join('\n');
+  if (header.length + body.length <= max) {
+    return column === 0
+      ? `[${label} 第 ${start}-${end} 行,共 ${total} 行]\n${body}`
+      : header + body;
+  }
+  const available = max - header.length - 128;
+  const boundary = body.charCodeAt(available - 1);
+  const take = boundary >= 0xd800 && boundary <= 0xdbff ? available - 1 : available;
+  const prefix = body.slice(0, take);
+  const nextLines = prefix.split('\n');
+  const nextLine = start + nextLines.length - 1;
+  const nextColumn = (nextLines.length === 1 ? column : 0) + nextLines.at(-1)!.length;
+  const next = `${revision}:${nextLine}:${nextColumn}:${end}`;
+  return header + prefix + `\n[本页结束，剩余内容用 cursor ${next} 续读]`;
+}
+
 /** 工作区内的路径换成规范的相对路径(`/` 分隔,根是空串);逃逸抛错。 */
 function relOf(memory: GitWorkspaceMemory, path: string): string {
   return relative(memory.memoryDir, memory.insideWorkspace(path || '.')).split(sep).join('/');
@@ -114,6 +154,8 @@ export interface WorkspaceHost {
   writeGuard(op: 'write' | 'append' | 'rename' | 'delete', path: string, role: string): string | null;
   /** Fallback:不给行区间的 read_file 整份交回的字符上限。 */
   wholeReadFallbackChars(): number;
+  /** Optional model-facing budget applies to whole, ranged and virtual reads. */
+  boundedReadChars?(): number | null;
   /** 整份文件从 `from` 移到 `to` 的准入;返回理由就不动。 */
   moveGuard(from: string, to: string, role: string): string | null;
   readOverride(path: string): string | null;
@@ -297,12 +339,20 @@ export const WORKSPACE_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
 ];
 
 function readTool(host: WorkspaceHost): ToolDef {
+  const budget = host.boundedReadChars?.() ?? null;
+  const parameters = budget === null ? READ_FILE.parameters : {
+    ...READ_FILE.parameters,
+    properties: {
+      ...READ_FILE.parameters.properties as Record<string, unknown>,
+      cursor: { type: 'string', description: 'Continuation from the last page. Use with path, without offset or limit.' },
+    },
+  };
   return {
-    ...READ_FILE,
+    ...READ_FILE, parameters,
     handler: async (args) => {
       const path = String(args.path ?? '');
       const virtual = host.readOverride(path);
-      if (virtual !== null) return virtual;
+      if (virtual !== null) return budget === null ? virtual : readBoundedPage(path, virtual, args, budget);
       // blobs/ 下是二进制:不回正文,回执附上句柄,渲染层决定她看到的是分片还是那一行
       const rel = path.replace(/\\/g, '/').replace(/^\.\//, '');
       if (rel.startsWith(BLOBS_DIR)) {
@@ -316,6 +366,7 @@ function readTool(host: WorkspaceHost): ToolDef {
       } catch {
         return `[not found] ${path}`;
       }
+      if (budget !== null) return readBoundedPage(path, text, args, budget);
       const offset = intArg(args.offset);
       const limit = intArg(args.limit);
       if (offset === undefined && limit === undefined) {

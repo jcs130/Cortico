@@ -40,6 +40,7 @@ import type {
 } from 'cortico/core/types.ts';
 import type { Language } from 'cortico/core/language.ts';
 import { DeadlineError, estimateTokens, withDeadline, readTextFile } from 'cortico/core/util.ts';
+import type { ToolGenerationRejection } from 'cortico/core/generation.ts';
 import { CORMINI_TOOL_DECLS, Cormini, HANDOFF_DIR, MAIN, type CorminiOptions } from '../../cormini/persona/persona.ts';
 import { AUTHOR_SELF, type WorkspaceGit } from '../../cormini/persona/workspaceGit.ts';
 import { personaWebUiDecl } from './webUiSurface.ts';
@@ -56,6 +57,8 @@ const DREAM = 'dream';
 const DREAM_ROUNDS = 20;
 /** 梦整理失败后的退避;只重试一次(见 dreamWithRetry) */
 const DREAM_RETRY_MS = 30_000;
+const DREAM_BATCH_INTERVAL_MS = 10 * 60_000;
+const DREAM_BATCH_STATE = 'cortiv.pendingDreamBatch';
 /** 认知外包受理 session 声明 id(World 请托的后台构思) */
 export const COGNITION = 'cognition';
 /**
@@ -244,6 +247,23 @@ function dreamSnapshotSource(snapshot: readonly ContextRecord[]) {
   return { fromAt, toAt, fromCursor, toCursor };
 }
 
+type DreamSource = ReturnType<typeof dreamSnapshotSource>;
+type DreamArchiveBatch = {
+  first: string;
+  last: string;
+  count: number;
+  source: DreamSource;
+};
+
+function mergeDreamSources(earliest: DreamSource, latest: DreamSource): DreamSource {
+  return {
+    fromAt: earliest.fromAt ?? latest.fromAt,
+    toAt: latest.toAt ?? earliest.toAt,
+    fromCursor: earliest.fromCursor ?? latest.fromCursor,
+    toCursor: latest.toCursor ?? earliest.toCursor,
+  };
+}
+
 /**
  * 把出线态快照裁到最后一个**配平**的位置。
  *
@@ -366,6 +386,7 @@ export interface CortiVOptions extends CorminiOptions {
    * 关掉,下一次请求时 World host 上的句柄就不存在了。不给 = 恒开。
    */
   cognitionEnabled?: () => boolean;
+  boundedContext?: boolean;
 }
 
 export class CortiV extends Cormini {
@@ -385,6 +406,12 @@ export class CortiV extends Cormini {
   private readonly enrollWindows = new Map<string, number>();
   /** 梦单实例排队链:上一场梦没醒,下一场快照排队等 */
   private dreamChain: Promise<void> = Promise.resolve();
+  private dreamPending: DreamArchiveBatch | null = null;
+  private lastDreamCursor: number | null = null;
+  private nextDreamAt = 0;
+  private dreamRunning = false;
+  private dreamPaused = false;
+  private dreamTimer: ReturnType<typeof setTimeout> | undefined;
   /** `<工作区相对路径>` → 本场每一次写入的时刻。只用来报频次(见 noteWrite) */
   private readonly writeStamps = new Map<string, number[]>();
   /** 上次梦整理重试后仍失败；在下一次交接中告知。 */
@@ -393,17 +420,33 @@ export class CortiV extends Cormini {
   private commitChain: Promise<void> = Promise.resolve();
   /** 认知外包全局开关(现读);不给 = 恒开 */
   private readonly cognitionEnabled: () => boolean;
+  private readonly boundedContext: boolean;
 
   constructor(opts: CortiVOptions) {
     super(opts);
     this.identityContacts = new IdentityContacts(this.memoryDir);
     this.cognitionEnabled = opts.cognitionEnabled ?? ((): boolean => true);
+    this.boundedContext = opts.boundedContext ?? false;
+  }
+
+  override startRhythm(): void {
+    super.startRhythm();
+    this.dreamPaused = false;
+    this.armDreamBatch();
+  }
+
+  override stopRhythm(): void {
+    super.stopRhythm();
+    this.dreamPaused = true;
+    if (this.dreamTimer) clearTimeout(this.dreamTimer);
+    this.dreamTimer = undefined;
   }
 
   /**
    * 摘要指纹按 session 生存。onOpening 的 restarted 分支恢复指纹；new/cleared 分支清空内存与持久化指纹。
    */
   override onOpening(ctx: { reason: SessionOpeningReason }): void {
+    if (this.boundedContext) this.openDreamBatch(ctx.reason);
     if (ctx.reason === 'restarted') {
       this.restoreRecalledSummary();
     } else {
@@ -456,8 +499,12 @@ export class CortiV extends Cormini {
   }
 
   declareSessions(): SessionDecl[] {
+    const main = super.declareSessions();
+    if (this.boundedContext) for (const session of main) {
+      if (session.id === MAIN) session.eventDelivery = 'user';
+    }
     return [
-      ...super.declareSessions(),
+      ...main,
       {
         id: DREAM,
         label: '梦(交接后台整理)',
@@ -477,6 +524,18 @@ export class CortiV extends Cormini {
         tools: () => this.tools(),
       },
     ];
+  }
+
+  protected override boundedReadChars(): number | null {
+    return this.boundedContext ? 6_800 : null;
+  }
+
+  get onToolGenerationRejected(): ((failure: ToolGenerationRejection) => string | null) | undefined {
+    if (!this.boundedContext) return undefined;
+    return (failure) => {
+      if (failure.kind === 'undeclared') return '使用当前请求提供的工具继续，不要把历史记录里的事件当成工具调用。';
+      return `工具 ${failure.toolName} 的参数未通过校验。请按当前工具定义补齐或纠正参数。`;
+    };
   }
 
   /** 同时只受理一个构思请求，不排队；失败或超时返回 error，成功返回 fork 最终文本。 */
@@ -1017,8 +1076,10 @@ export class CortiV extends Cormini {
     this.recalledSummary.clear();
     this.persistRecalled();
     this.enrollNudged.clear();
-    if (snapshot.some((m) => !hasRole(m, 'system'))) this.scheduleDream(snapshot);
-    return super.onHandoff(snapshot, ctx);
+    if (!this.boundedContext && snapshot.some((m) => !hasRole(m, 'system'))) this.scheduleDream(snapshot);
+    const result = await super.onHandoff(snapshot, ctx);
+    if (this.boundedContext && this.lastHandoffFile) this.enqueueDreamArchive(snapshot, this.lastHandoffFile);
+    return result;
   }
 
   /** 主播口径:入参是拟播内容,观众听没听到看回执;另加后台整理那两句。 */
@@ -1030,9 +1091,12 @@ export class CortiV extends Cormini {
     lines[empty] = '对外交流的工具不要输出空内容,空台词一个字也播不出去。';
     lines[empty - 1] = '自然接续当前话题或动作,不必口头表示意识到暂停、清空或交接。旧台词和折叠后的片段不作句式或长短的范本。';
     // 后台整理重试后仍失败时，告知该段未整理完成，不再承诺会收到短笺。
-    const unfinished = this.dreamUnfinished
-      ? '上一次的后台整理没跑成,重试也没成,那一段没有短笺。'
-      : '';
+    let unfinished = '';
+    if (this.dreamUnfinished) {
+      unfinished = this.boundedContext
+        ? '上一次后台整理未完成，仍可按需查阅交接档案。'
+        : '上一次的后台整理没跑成,重试也没成,那一段没有短笺。';
+    }
     lines.splice(empty, 0, `后台整理的旧会话短笺完成后可按需读 ${RECENT_FILE}，以原记录日期理解。` + unfinished);
     return lines;
   }
@@ -1065,6 +1129,96 @@ export class CortiV extends Cormini {
     this.dreamChain = this.dreamChain.then(run, run);
   }
 
+  private openDreamBatch(reason: SessionOpeningReason): void {
+    const core = this.core;
+    if (!core) return;
+    if (this.dreamTimer) clearTimeout(this.dreamTimer);
+    this.dreamTimer = undefined;
+    const state = core.personaState();
+    const saved = reason === 'restarted' ? state[DREAM_BATCH_STATE] as {
+      pending?: DreamArchiveBatch | null; lastCursor?: number | null; nextAt?: number;
+    } | undefined : undefined;
+    this.dreamPending = saved?.pending ?? null;
+    this.lastDreamCursor = saved?.lastCursor ?? null;
+    this.nextDreamAt = saved?.nextAt ?? 0;
+    if (reason === 'restarted') this.armDreamBatch();
+    else if (DREAM_BATCH_STATE in state) {
+      delete state[DREAM_BATCH_STATE];
+      core.savePersonaState();
+    }
+  }
+
+  private saveDreamBatch(): void {
+    const core = this.core;
+    if (!core) return;
+    core.personaState()[DREAM_BATCH_STATE] = {
+      pending: this.dreamPending, lastCursor: this.lastDreamCursor, nextAt: this.nextDreamAt,
+    };
+    core.savePersonaState();
+  }
+
+  private enqueueDreamArchive(snapshot: readonly ContextRecord[], archive: string): void {
+    const core = this.core;
+    if (!core || this.dreamPending?.last === archive) return;
+    const source = dreamSnapshotSource(snapshot);
+    const meaningfulEvent = snapshot.some(entry => entry.context.frame?.events.some(ref =>
+      ref.source !== 'persona' && !ref.tags?.includes('snapshot') && ref.cursor > (this.lastDreamCursor ?? -1),
+    ));
+    const actionTools = core.toolsTagged('act');
+    const hasAction = snapshot.some(entry => entry.item.type === 'function_call' && actionTools.has(entry.item.name));
+    if (source.toCursor !== null && source.toCursor <= (this.lastDreamCursor ?? -1)) return;
+    if (!meaningfulEvent && !hasAction) return;
+    if (source.fromCursor !== null && this.lastDreamCursor !== null && source.fromCursor <= this.lastDreamCursor) {
+      source.fromCursor = this.lastDreamCursor + 1;
+      source.fromAt = null;
+    }
+    if (source.toCursor !== null) this.lastDreamCursor = source.toCursor;
+    const old = this.dreamPending;
+    this.dreamPending = old
+      ? { first: old.first, last: archive, count: old.count + 1, source: mergeDreamSources(old.source, source) }
+      : { first: archive, last: archive, count: 1, source };
+    this.saveDreamBatch();
+    this.armDreamBatch();
+  }
+
+  private armDreamBatch(): void {
+    if (this.dreamPaused || this.dreamRunning || !this.dreamPending || this.dreamTimer) return;
+    this.dreamTimer = setTimeout(() => {
+      this.dreamTimer = undefined;
+      void this.runDreamBatch();
+    }, Math.max(0, this.nextDreamAt - Date.now()));
+    this.dreamTimer.unref();
+  }
+
+  private async runDreamBatch(): Promise<void> {
+    const batch = this.dreamPending;
+    if (!batch || this.dreamRunning || !this.core) return;
+    this.dreamRunning = true;
+    this.dreamPending = null;
+    this.nextDreamAt = Date.now() + DREAM_BATCH_INTERVAL_MS;
+    try {
+      this.saveDreamBatch();
+      const paths = [...new Set([batch.first, batch.last])];
+      const excerpts = paths.map(path => {
+        try {
+          const text = readTextFile(this.memory.insideWorkspace(path));
+          return `[${path}]\n${clip(text, 6500)}`;
+        } catch {
+          return `[${path}] 当前没有读到档案。`;
+        }
+      });
+      const heading = `本批 ${batch.count} 份交接档案，从 ${batch.first} 到 ${batch.last}。以下为首尾摘录，中间或截断部分可按路径续读。`;
+      await this.runDreamTranscript(batch.source, [heading, ...excerpts].join('\n\n'));
+      this.dreamUnfinished = false;
+    } catch (error) {
+      this.dreamUnfinished = true;
+      this.core?.log.warn('后台整理阶段未完成，交接档案可继续查阅', { err: error, from: batch.first, to: batch.last });
+    } finally {
+      this.dreamRunning = false;
+      this.armDreamBatch();
+    }
+  }
+
   private async dreamWithRetry(snapshot: ContextRecord[]): Promise<void> {
     try {
       await this.runDream(snapshot);
@@ -1092,11 +1246,14 @@ export class CortiV extends Cormini {
   }
 
   private async runDream(snapshot: ContextRecord[]): Promise<void> {
-    const core = this.core;
-    if (!core) return;
     const transcript = renderDreamTranscript(snapshot);
     if (!transcript.trim()) return;
-    const source = dreamSnapshotSource(snapshot);
+    await this.runDreamTranscript(dreamSnapshotSource(snapshot), transcript);
+  }
+
+  private async runDreamTranscript(source: DreamSource, transcript: string): Promise<void> {
+    const core = this.core;
+    if (!core) return;
     const before = this.readRecent();
     const surfaced = await core.spawnFork({
       id: DREAM,

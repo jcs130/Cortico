@@ -3102,6 +3102,33 @@ describe('mc_goal:目标操作与 diff 回执', () => {
     };
   }
 
+  it('只保存已修改目标，重启后按服务器、账号和角色读回', async () => {
+    const entries = new Map<string, MinecraftGoal[]>();
+    const store = {
+      load: vi.fn((scope) => structuredClone(entries.get(JSON.stringify(scope)) ?? [])
+        .map(goal => ({ ...goal, recoveredAt: Date.now() }))),
+      save: vi.fn((scope, goals: MinecraftGoal[]) => entries.set(JSON.stringify(scope), structuredClone(goals))),
+    };
+    const make = (port: number, username = 'test-player', botName = 'test-bot') => {
+      const world = new MinecraftWorld({ cfg: cfg({ port, username }), botName });
+      stub(world, { goalCheckpoints: store });
+      const tools = Object.fromEntries(world.tools().map(tool => [tool.name, tool]));
+      const ctx = { role: 'test', log: console as never } as never;
+      return (args: Record<string, unknown> = {}) => tools.mc_goal.handler(args, ctx) as Promise<string>;
+    };
+    const first = make(1);
+    expect(await first({ add: { plan: [{ do: '验收', judgment: '现场确认桥已经建好' }], text: '搭一座桥' } }))
+      .toContain('目标已保存');
+    await first();
+    expect(store.save).toHaveBeenCalledOnce();
+    const recovered = await make(1)();
+    expect(recovered).toContain('搭一座桥');
+    expect(recovered).toContain('机械条件重新现读，未重放动作');
+    expect(await make(2)()).not.toContain('搭一座桥');
+    expect(await make(1, 'other-player')()).not.toContain('搭一座桥');
+    expect(await make(1, 'test-player', 'other-bot')()).not.toContain('搭一座桥');
+  });
+
   it('add:落在最小的空格上,回执只说这一次发生了什么', async () => {
     const { goal } = rig();
     const first = await goal({ add: { plan: [{ do: '验收', judgment: '现场确认目标完成' }], text: '盖新家' } });

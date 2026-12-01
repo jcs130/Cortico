@@ -207,6 +207,30 @@ const STALL_ALERT_THRESHOLD = 5;
 /** 不能注册为工具的名称；模型返回的同名调用不写入 session。 */
 export const RESERVED_FRAME_NAMES = new Set<string>([EXTERNAL_EVENT_FRAME]);
 
+/** Project persisted synthetic pairs to user messages when a session changes delivery mode. */
+function userEventFrames(records: readonly ContextRecord[]): ContextRecord[] {
+  const projected: ContextRecord[] = [];
+  for (let index = 0; index < records.length; index++) {
+    const entry = records[index];
+    const call = entry.item;
+    const result = records[index + 1];
+    const output = result?.item;
+    if (call.type !== 'function_call' || call.name !== EXTERNAL_EVENT_FRAME
+      || output?.type !== 'function_call_output' || output.call_id !== call.call_id
+      || call.call_id !== `evf_${result.context.frame?.events.at(-1)?.cursor}`
+      || !result.context.frame?.events.length) {
+      projected.push(entry);
+      continue;
+    }
+    projected.push(record({
+      type: 'message', id: `msg_${output.call_id}`, status: 'completed',
+      role: 'user', content: [{ type: 'input_text', text: textOf(result) }],
+    }, { ...result.context, ts: result.context.ts ?? entry.context.ts }));
+    index++;
+  }
+  return projected;
+}
+
 /** 事件正文的位置元数据；各事件 text 用换行拼接，base 是事件块在整条正文中的起点。 */
 function frameEventRefs(events: EventEnvelope[], base: number): FrameEventRef[] {
   let start = base;
@@ -568,7 +592,8 @@ export class MainLoop {
    * 继承快照的 fork 保留相同的请求前缀；开头为空时仅复制原上下文。
    */
   outboundMessages(): ContextRecord[] {
-    const msgs = this.d.session.records;
+    const stored = this.d.session.records;
+    const msgs = this.eventDelivery() === 'user' ? userEventFrames(stored) : stored;
     const head = this.sessionHead();
     if (head.length === 0) return [...msgs];
     let at = 0;
@@ -1395,13 +1420,17 @@ export class MainLoop {
             try {
               const hint = persona.onToolGenerationRejected?.(rejection)?.trim();
               if (hint && hint.length <= 4096) {
-                const props = schemas.find(schema => schema.name === rejection.toolName)?.parameters.properties;
+                const parameters = schemas.find(schema => schema.name === rejection.toolName)?.parameters;
+                const props = parameters?.properties;
                 const property = rejection.field && props && typeof props === 'object' && Object.hasOwn(props, rejection.field)
                   ? (props as Record<string, { type?: unknown }>)[rejection.field] : undefined;
                 const type = property?.type;
                 const fieldHint = typeof type === 'string' && ['boolean','string','integer','number','object','array'].includes(type)
                   ? ' 参数 ' + rejection.field + ' 的 JSON 类型为 ' + type + '。' : '';
-                repairContext = message('developer', hint + fieldHint, { ephemeral: true, toolGenerationRepair: true });
+                const required = rejection.kind === 'arguments_schema' && !rejection.field && Array.isArray(parameters?.required)
+                  ? parameters.required.filter((name): name is string => typeof name === 'string').slice(0, 16) : [];
+                const requiredHint = required.length ? ' 当前定义必填参数：' + required.join('、') + '。' : '';
+                repairContext = message('developer', hint + fieldHint + requiredHint, { ephemeral: true, toolGenerationRepair: true });
               }
             } catch (error) {
               log.warn('onToolGenerationRejected钩子异常', { err: error });

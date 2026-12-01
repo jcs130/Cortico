@@ -4,7 +4,8 @@
  * 配方只认服务端给的那一份;吃喝与换装都等服务端回话再报。
  */
 import type { Bot } from 'mineflayer';
-import { SkillBlocked, checkAbort, sleep, type SkillContext } from './skill-context.ts';
+import { Aborted, SkillBlocked, checkAbort, sleep, type SkillContext } from './skill-context.ts';
+import { connectedInventoryReadConfirmed, craftConnectedRecipe } from './connected-services.ts';
 import { type ArmorSlot, type SkillCall } from './skills.ts';
 import { zhName } from './names.ts';
 import { gridText, zhErrorText } from './receipt.ts';
@@ -187,24 +188,40 @@ export async function skillCraft(
     }),
   });
   let viewerResult: string | undefined;
+  let blockedRound: string | undefined;
+  let confirmedTargetGain = 0;
   try {
     for (let n = 0; n < times; n++) {
       checkAbort(ctx);
       const beforeOne = targetId === null ? null : invCountById(bot, targetId);
       try {
-        await bot.craft(recipe as never, 1, recipe.requiresTable ? table ?? undefined : undefined);
+        await craftConnectedRecipe(bot, recipe as never, recipe.requiresTable ? table ?? undefined : undefined, ctx);
       } catch (err) {
+        if (err instanceof Aborted) throw err;
+        checkAbort(ctx);
         const msg = zhErrorText((err as Error).message);
         const next = call.grid && (err as NodeJS.ErrnoException).code === 'CRAFT_RESULT_MISSING'
           ? ['想做原版物品，可用 craft 的 item 指定产物英文 ID 和目标数量，让配方表选材料。自定义配方请先核对本服摆法。']
           : [];
-        throw new SkillBlocked(
+        const failure = new SkillBlocked(
           n === 0 ? `合成 ${label}: ${msg}` : `合成 ${label} 做到第 ${n + 1} 次时: ${msg}。${doneSoFar()}`,
           next, 'server',
         );
+        const inventoryReady = connectedInventoryReadConfirmed(bot);
+        if (!inventoryReady && confirmedTargetGain > 0) {
+          throw new SkillBlocked(failure.message, [...next, `此前轮次已确认入包 ${label}×${confirmedTargetGain}`], 'server');
+        }
+        const earlierConfirmed = confirmedTargetGain > 0
+          || (n > 0 && inventoryReady && invGains(before, bot).length > 0);
+        if (!earlierConfirmed) throw failure;
+        blockedRound = failure.message;
+        break;
       }
       if (targetId !== null && beforeOne !== null) {
         const got = await awaitCraftGain(bot, targetId, beforeOne, ctx);
+        if (connectedInventoryReadConfirmed(bot)) {
+          confirmedTargetGain = Math.max(confirmedTargetGain, invCountById(bot, targetId) - targetBefore);
+        }
         if (got === 0) lateRounds.push(n + 1);
         ctx.diag?.write({
           lane: 'craft', event: got === 0 ? 'no-gain' : 'gain', taskId: ctx.taskId,
@@ -217,9 +234,10 @@ export async function skillCraft(
     }
 
     // 名字没净增时看同名换新(放大地图的产物还是地图);有名字净增就不另报
-    const named = invGains(before, bot);
-    const gains = named.length > 0 || targetId !== null ? named : invVariantGains(variantsBefore, bot);
-    const targetGain = targetId === null ? 0 : invCountById(bot, targetId) - targetBefore;
+    const confirmed = connectedInventoryReadConfirmed(bot);
+    const targetGain = targetId === null ? 0 : confirmed ? invCountById(bot, targetId) - targetBefore : confirmedTargetGain;
+    const named = confirmed ? invGains(before, bot) : targetGain > 0 ? [`${label}×${targetGain}`] : [];
+    const gains = named.length > 0 || targetId !== null || !confirmed ? named : invVariantGains(variantsBefore, bot);
     ctx.diag?.write({
       lane: 'craft', event: 'verify', taskId: ctx.taskId,
       msg: gains.length > 0 ? `净增 ${gains.join('、')}` : '一样都没多出来',
@@ -240,8 +258,10 @@ export async function skillCraft(
       );
     }
     viewerResult = targetId === null ? `库存净增 ${gains.join('、')}` : `${label}×${targetGain}`;
+    if (blockedRound) ctx.partial?.(blockedRound);
     // 合成出来的手持工具和武器立即拿上;运输用的方块不动。
-    const held = targetId !== null ? await equipIfHandheld(bot, nameOfId(bot, targetId)) : false;
+    const held = confirmed && !blockedRound && targetId !== null
+      ? await equipIfHandheld(bot, nameOfId(bot, targetId)) : false;
     return `${made.length > 0 ? `${made.join('、')};` : ''}合成出来:${gains.join('、')}` +
       (targetId !== null && targetGain < call.count ? `(要 ${call.count} 个,只多出 ${targetGain} 个)${late}` : '') +
       (held ? ',已经拿在手上' : '');

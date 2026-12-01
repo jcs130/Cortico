@@ -117,6 +117,11 @@ export async function generate(request: Request, options: GenerateOptions, origi
     };
     let quotes: readonly PriceSnapshot[] = [];
     const started = Date.now();
+    const preparationStarted = performance.now();
+    let sentAt: number | null = null;
+    let headersAt: number | null = null;
+    let contentAt: number | null = null;
+    let stoppedAt: number | null = null;
     const controller = new AbortController();
     const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
     const streaming = Boolean(options.onEvent);
@@ -141,7 +146,10 @@ export async function generate(request: Request, options: GenerateOptions, origi
     const forward = (event: StreamEvent): void => {
       observed = true;
       if (carriesContent(event)) touchContent();
-      if ('delta' in event && typeof event.delta === 'string') characters += event.delta.length;
+      if ('delta' in event && typeof event.delta === 'string') {
+        if (event.delta.length) contentAt ??= performance.now();
+        characters += event.delta.length;
+      }
       if (irreversible(event)) committed = true;
       if (!options.signal?.aborted) options.onEvent?.(event);
       if (characters > outputMax) {
@@ -155,9 +163,12 @@ export async function generate(request: Request, options: GenerateOptions, origi
       if (options.signal?.aborted) throw abortError(options.signal);
       attempt.startedAt = new Date().toISOString();
       quotes = structuredClone(options.quote?.({ startedAt: attempt.startedAt, requestedServiceTier: attempt.requestedServiceTier ?? null }) ?? []);
+      const body = requestJson(transport.body);
       sent = true;
+      sentAt = performance.now();
       // a redirect fails the attempt: the key headers a vendor uses besides Authorization would follow it to the new address
-      const response = await fetch(transport.url, { method: 'POST', body: requestJson(transport.body), headers, signal, redirect: 'error' });
+      const response = await fetch(transport.url, { method: 'POST', body, headers, signal, redirect: 'error' });
+      headersAt = performance.now();
       attempt.status = response.status;
       attempt.requestId = response.headers.get('x-request-id');
       if (!response.ok) {
@@ -204,6 +215,7 @@ export async function generate(request: Request, options: GenerateOptions, origi
       return { response: partial, origin, attempts };
     } catch (error) {
       finishedAt = Date.now();
+      stoppedAt = performance.now();
       if (streaming) {
         partial = assembly.snapshot();
         attempt.meters = assembly.meters();
@@ -225,6 +237,14 @@ export async function generate(request: Request, options: GenerateOptions, origi
       }, values => diagnostics.push(...values))) break;
       transport.log.warn('Provider attempt failed; retrying', { ordinal, err: errorText(error) });
     } finally {
+      const endedAt = stoppedAt ?? performance.now();
+      if (sentAt !== null) attempt.timing = {
+        preparationMs: Math.round(sentAt - preparationStarted),
+        headersMs: headersAt === null ? null : Math.round(headersAt - sentAt),
+        firstContentMs: contentAt === null || headersAt === null ? null : Math.round(contentAt - headersAt),
+        tailMs: contentAt === null ? null : Math.round(endedAt - contentAt),
+        upstreamQueueMs: null, upstreamPrefillMs: null,
+      };
       clearTimeout(timer);
       if (contentTimer) clearTimeout(contentTimer);
       if (reader) { try { await reader.cancel(); } catch { /* The failed transport may already be closed. */ } reader.releaseLock(); }

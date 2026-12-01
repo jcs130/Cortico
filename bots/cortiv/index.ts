@@ -81,6 +81,7 @@ export interface CortiVConfig extends CoreConfig {
 function build(loaded: LoadedConfig<CortiVConfig>, worlds: World[]): BotParts<CortiVConfig> {
   const cfg = loaded.config;
   const gamePerformance = performanceFeed(worlds, () => cfg.worlds.minecraft?.performanceActivity?.enabled === true);
+  const boundedContext = process.env.CORTICO_CORMY_CONTEXT_BUDGET === '1';
 
   // CortiV(可缇Corti):直播 memory 系统(观众档案首见唤起/软边界速记/交接后并行梦)
   // 是类自身的行为,不走构造开关。
@@ -96,6 +97,7 @@ function build(loaded: LoadedConfig<CortiVConfig>, worlds: World[]): BotParts<Co
     orientationOverrideFile: resolve(loaded.rootDir, 'prompts', 'ORIENTATION.md'),
     // 首轮对话是部署者自己写的,与 ORIENTATION 覆盖同住 prompts/;代码包不带。
     firstTurnDir: resolve(loaded.rootDir, 'prompts'),
+    boundedContext,
     // 现读:WebUI 上关掉,下一次 World 来请托时句柄就已经不在了(不用重启)。
     cognitionEnabled: () => cfg.cognition.enabled,
     tickDelayMs: () =>

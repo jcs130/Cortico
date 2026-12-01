@@ -24,7 +24,7 @@ import { nowIso, SYSTEM_TIMEZONE, readTextFile } from '../../core/util.ts';
 import { Bridge } from './bridge.ts';
 import { serverLoginSetup } from './server-login.ts';
 import { randomUUID } from 'node:crypto';
-import { connectedBlueprintSubmission, loadConnectedServices, loadConnectedViewerSdk, prepareConnectedBot,
+import { connectedBlueprintSubmission, connectedInventoryReadConfirmed, loadConnectedServices, loadConnectedViewerSdk, prepareConnectedBot,
   type BlueprintSubmissionDecoder, type IdleReadinessPolicy, type VoiceBlob } from './connected-services.ts';
 import { createConnectedVisual } from './connected-visual.ts';
 import { backgroundMinecraftAnalysisEnabled, MINECRAFT_ANALYSIS_TOOL, MinecraftAnalysisJobs, type MinecraftAnalysisWork } from './analysis-jobs.ts';
@@ -37,7 +37,8 @@ import { isTravelStep, type PerformanceActivity } from './performance-activity.t
 import { observedBlockAt } from './player-observation.ts';
 import { MAX_BLUEPRINT_PREVIEW_VOLUME, previewBlueprint } from './analysis-blueprint.ts';
 import { createConnectedWorker } from './connected-worker.ts';
-import { SkillBlocked } from './skill-context.ts';
+import { Aborted, SkillBlocked, sleep, type BlueprintPlacementIntent, type BlueprintRetryPort } from './skill-context.ts';
+import { worldStateAt } from './skills-build.ts';
 import {
   REPEATED_QUERY_RECEIPT, RoundOnceGate, roundTokenOf,
 } from './round.ts';
@@ -47,13 +48,13 @@ import {
 } from './readouts.ts';
 import type { SiteZone } from './pathfinder-perf.ts';
 import {
-  AXIS_ORDER, forEachCell, isAirState, isStructureVoidState, validateBlueprintLabel,
+  AXIS_ORDER, blockIdOf, forEachCell, isAirState, isStructureVoidState, normalizeBlockName, validateBlueprintLabel,
   type BlueprintLabel, type NormalizedBlueprint, type PositionXYZ, type SizeXYZ, type VoxelMetrics,
 } from './blueprint.ts';
 import {
-  acceptBlueprint, billForSteps, blueprintProgress, renderBlueprintAdvisories,
+  acceptBlueprint, billForSteps, blueprintProgress, blueprintStepStateMatches, remainingPlacementBillSteps, renderBlueprintAdvisories,
   BLUEPRINT_MAX_OUTPUT_CHARS,
-  type BlueprintBillLine, type BlueprintPlan,
+  type BlueprintBillLine, type BlueprintPlan, type BlueprintStep,
 } from './blueprint-plan.ts';
 import {
   BlueprintResourceLedger, blueprintContentHash, createBlueprintJobId, createBlueprintVersion,
@@ -153,6 +154,25 @@ const DROP_DESPAWN_MS = 5 * 60 * 1000;
 const IDLE_DAWN_STABLE_MS = 15_000;
 /** 槽位交换会连续发多次 updateSlot；只在整笔交换安静下来后核对 reserve。 */
 const BLUEPRINT_INVENTORY_SETTLE_MS = 500;
+const BLUEPRINT_PLACEMENT_SETTLE_MS = 1_500;
+
+interface BlueprintResourceReading {
+  scope: string;
+  bot: Bot;
+  remainingSteps: Set<number>;
+  placements: Record<number, PositionXYZ[]>;
+}
+
+interface BlueprintOwnedConsumption {
+  bot: Bot;
+  life: number;
+  scope: string;
+  intent: BlueprintPlacementIntent;
+  item: string;
+  step: BlueprintStep;
+  maxAfter: number;
+  ambiguous?: boolean;
+}
 const DROP_DESPAWN_MIN = 5;
 /** 重生点搬得比这远(或换了维度)才唤醒她:同一张床重睡、几格内的微调不值得打断 */
 const SPAWN_FAR_BLOCKS = 256;
@@ -539,6 +559,7 @@ const GOAL_SLOTS = 5;
 /** 一条目标。`slot` 是她认的号(#1..#5);撤掉之后那个号空出来,下一次 add 补上 */
 export interface MinecraftGoal {
   slot: number;
+  recoveredAt?: number;
   text: string;
   /** 可选的追踪分类；自由文本，常见值如收集、击杀、捕获、探索、建造、种植。 */
   kind?: string | null;
@@ -558,6 +579,14 @@ export interface MinecraftGoal {
 
 export interface GoalTable {
   list: MinecraftGoal[];
+}
+
+interface GoalCheckpointScope { realm: string; account: string; agent: string }
+
+interface GoalCheckpointPort {
+  load(scope: GoalCheckpointScope): MinecraftGoal[];
+  save(scope: GoalCheckpointScope, goals: readonly MinecraftGoal[]): void;
+  clear(): void;
 }
 
 /** 登记时刻。现实时刻是主口径(跨场次可对账),游戏内天数只够当一句现场描述 */
@@ -740,6 +769,9 @@ function renderGoalQuery(list: readonly MinecraftGoal[], now: number, note?: Blu
       const head = `${goalLine(g, note)} —— ${goalAge(g, now)}`;
       return [
         head,
+        ...(g.recoveredAt === undefined ? [] : [
+          `  意图恢复自 ${new Date(g.recoveredAt).toISOString()}；历史判断保留，机械条件重新现读，未重放动作。`,
+        ]),
         ...g.plan.steps.map((step, index) => {
           const state = step.state === 'verified' ? '机械旁证符合'
             : step.state === 'judged' ? '已判断' : '待完成';
@@ -2540,6 +2572,9 @@ export class MinecraftWorld implements World {
     ...GOAL_TABLE_DECL,
     status: (t: GoalTable) => goalTableStatus(t, (k) => this.blueprints.noteOf(k)),
   });
+  private goalCheckpoints?: GoalCheckpointPort;
+  private blueprintRetries?: BlueprintRetryPort;
+  private readonly goalCheckpointScopes = new WeakMap<GoalTable, string>();
   /**
    * 当前世界的路标表(句柄每次现取,换世界后自动指向新命名空间)。
    * 死亡回执、行军代价、快照位置行的相对化,与受理刻的危险区陈述都读这一份。
@@ -2549,6 +2584,10 @@ export class MinecraftWorld implements World {
   private readonly blueprints: BlueprintBook;
   /** 已装载可执行版本的剩余耗材保留账；草稿不进账。 */
   private readonly blueprintResources: BlueprintResourceLedger;
+  private readonly blueprintResourceReadings = new Map<string, BlueprintResourceReading>();
+  private readonly blueprintOwnedConsumptions: BlueprintOwnedConsumption[] = [];
+  private readonly blueprintInventoryWriteDetach = new Map<Bot, () => void>();
+  private readonly blueprintPlacementLives = new WeakMap<Bot, number>();
   /**
    * 蓝图那张视图在骨架里的取数句柄。每次 syncRealm 都碰它一下 —— 骨架是"用到才
    * 建记录",而换世界公告只说得出**记录存在过**的那些命名空间;不碰它,一个只
@@ -2566,6 +2605,7 @@ export class MinecraftWorld implements World {
   private blueprintInventoryTimer: ReturnType<typeof setTimeout> | null = null;
   /** permit 存续时由完成回调统一观察库存，避免 updateSlot 与结算重复扣账。 */
   private blueprintPlacementHolds = 0;
+  private blueprintPlacementBot: Bot | null = null;
   /** 已经从旧命名空间「下桌」、还没公告出去的那几句 */
   private realmCleared: string[] = [];
   private lastSpectateAt = 0;
@@ -3750,7 +3790,10 @@ export class MinecraftWorld implements World {
       },
       'minecraft-pwsr': {
         stat: () => this.pwsr.stat(),
-        clear: () => this.pwsr.clear(),
+        clear: () => {
+          this.goalCheckpoints?.clear();
+          return this.pwsr.clear();
+        },
       },
     };
     return minecraftStorageDecls(language).map((d) => ({ ...d, ...impl[d.key]! }));
@@ -3771,6 +3814,13 @@ export class MinecraftWorld implements World {
       })
       : undefined;
     this.connectedServices = services;
+    const { GoalCheckpointBook, BlueprintRetryBook } = (services?.sdk as {
+      GoalCheckpointBook?: new (directory: string | null) => GoalCheckpointPort;
+      BlueprintRetryBook?: new () => BlueprintRetryPort;
+    } | undefined) ?? {};
+    this.goalCheckpoints = GoalCheckpointBook && this.dataDir
+      ? new GoalCheckpointBook(join(this.dataDir, 'minecraft-goals')) : undefined;
+    this.blueprintRetries = BlueprintRetryBook ? new BlueprintRetryBook() : undefined;
     if (services) this.startGameChat(host);
     this.connectedVisual = createConnectedVisual(services, () => this.connectedObservationBot(), () => {
       const bot = this.connectedObservationBot();
@@ -3908,7 +3958,7 @@ export class MinecraftWorld implements World {
         get: () => this.policy.get(),
         defaults: () => this.policyDefaults(),
       },
-      permitResourcePlacement: (item) => this.permitBlueprintResourcePlacement(item),
+      permitResourcePlacement: (item, intent) => this.permitBlueprintResourcePlacement(item, intent),
       previewResourcePlacement: (item) => this.previewBlueprintResourcePlacement(item),
       probeRoutes: (target, goal) => this.bridge?.probeRoutes(target, goal) ?? null,
       probeTarget: (target) => this.bridge?.probeTarget(target) ?? null,
@@ -4173,6 +4223,9 @@ export class MinecraftWorld implements World {
     this.voice = undefined;
     this.connectedServices = undefined;
     this.blueprintPlacementHolds = 0;
+    this.blueprintPlacementBot = null;
+    for (const detach of this.blueprintInventoryWriteDetach.values()) detach();
+    this.blueprintResourceReadings.clear();
     /* 先停止 bridge 与两份客户端，再停止 MC 服务器，避免退出期间安排重连或重启。 */
     const bridgeStop = Promise.allSettled([bridge?.stop() ?? Promise.resolve()]);
     await bridgeStop;
@@ -4776,7 +4829,18 @@ export class MinecraftWorld implements World {
     const after = op.kind === 'done' ? [] : this.coordinateGoalPlans();
     const notices = [...before, ...after];
     if (notices.length > 0) receipt += `\n[目标旁证] ${notices.join('；')}`;
-    if (writeState() !== writeBefore) this.markGoalWrite();
+    if (writeState() !== writeBefore) {
+      this.markGoalWrite();
+      if (this.goalCheckpoints && op.kind !== 'query') {
+        try {
+          this.goalCheckpoints.save(this.goalCheckpointScope(), table.list);
+          receipt = receipt.replace(PWSR_OVERNIGHT_NOTE, '(目标已保存,重连后可查询;世界旁证会重新核对。)');
+        } catch (error) {
+          this.host?.log.warn('目标恢复记录保存失败', { err: String(error) });
+          receipt += '\n[目标] 本次写入只保留在会话，跨重连恢复记录未保存。';
+        }
+      }
+    }
     return receipt;
   }
 
@@ -5113,38 +5177,213 @@ export class MinecraftWorld implements World {
    * reserve 只取当前 realm 已开工版本的剩余 IR。
    * 开工要求存在施工绑定且 startedAt 非空；draft 和只 survey 的绑定不参与。
    */
-  private syncBlueprintResources(): void {
+  private syncBlueprintResources(projectConsumption: Readonly<Record<string, number>> = {}): void {
+    const settled = this.settleBlueprintOwnedConsumptions(this.stockNow().carried);
+    const consumption = { ...projectConsumption };
+    for (const [item, count] of Object.entries(settled)) consumption[item] = (consumption[item] ?? 0) + count;
     const changed = this.blueprintResources.sync(this.blueprints.list().flatMap((design) => {
       const bound = this.blueprints.binding(design.key);
       if (!bound || bound.startedAt === null) return [];
+      const remaining = this.blueprintRemainingBill(design.key);
       return [{
         key: design.key,
         versionId: design.versionId,
-        remaining: design.plan.steps.slice(bound.cursor),
+        remaining,
       }];
     }));
-    const observed = this.blueprintResources.observe(this.stockNow().carried);
+    const observed = this.blueprintResources.observe(this.stockNow().carried, Date.now(), consumption);
     this.recordBlueprintResourceObservation(observed, changed);
   }
 
+  private blueprintResourceScope(key: string, versionId: string, anchor: PositionXYZ): string {
+    const bot = this.bridge?.bot;
+    const world = bot && this.connectedServices?.sdk.readWorldIdentity?.(bot);
+    return JSON.stringify([this.realmKey(), world?.key, world?.revision, normalizeDimension(bot?.game?.dimension), key, versionId, anchor]);
+  }
+
+  private blueprintRemainingBill(key: string): BlueprintStep[] {
+    const design = this.blueprints.get(key);
+    if (!design) return [];
+    const bound = this.blueprints.binding(key);
+    const reading = this.blueprintResourceReadings.get(key);
+    const fresh = !!reading && reading.bot === this.bridge?.bot && !!bound
+      && reading.scope === this.blueprintResourceScope(key, design.versionId, bound.anchor);
+    return fresh
+      ? remainingPlacementBillSteps(design.plan.steps.filter((step) => reading.remainingSteps.has(step.index)), reading.placements)
+      : design.plan.steps.slice(bound?.cursor ?? 0);
+  }
+
+  private observeBlueprintRemaining(key: string, versionId: string, anchor: PositionXYZ,
+    remainingSteps: readonly number[], placements: Readonly<Record<number, readonly PositionXYZ[]>>): void {
+    const bot = this.bridge?.bot;
+    const design = this.blueprints.get(key);
+    const bound = this.blueprints.binding(key);
+    if (!bot || design?.versionId !== versionId || !bound || bound.startedAt === null
+      || bound.anchor.some((n, index) => n !== anchor[index])) return;
+    this.blueprintResourceReadings.set(key, { bot,
+      scope: this.blueprintResourceScope(key, versionId, anchor), remainingSteps: new Set(remainingSteps),
+      placements: Object.fromEntries(Object.entries(placements).map(([index, cells]) => [index, cells.map((cell) => [...cell])])),
+    });
+    this.syncBlueprintResources();
+  }
+
+  private proveBlueprintPlacement(bot: Bot, item: string, intent: BlueprintPlacementIntent): BlueprintOwnedConsumption | null {
+    const design = this.blueprints.get(intent.key);
+    const bound = this.blueprints.binding(intent.key);
+    if (intent.aborted() || design?.versionId !== intent.versionId || !bound || bound.startedAt === null
+      || bound.anchor.some((n, index) => n !== intent.anchor[index])) return null;
+    const local = intent.at.map((n, index) => n - bound.anchor[index]);
+    const step = design.plan.steps.find((candidate) =>
+      local.every((n, index) => Number.isInteger(n) && n >= candidate.from[index] && n <= candidate.to[index])
+      && (candidate.method.kind === 'place'
+        ? candidate.item === item : candidate.method.baseItem?.includes(item)));
+    if (!step) return null;
+    const raw = worldStateAt(bot, { x: intent.at[0], y: intent.at[1], z: intent.at[2] });
+    if (raw === null || blueprintStepStateMatches(step, raw)
+      || (step.method.kind === 'place' && blockIdOf(normalizeBlockName(raw)) === blockIdOf(step.state))
+      || (step.method.kind === 'use' && blockIdOf(normalizeBlockName(raw)) === `minecraft:${item}`)) return null;
+    return { bot, life: this.blueprintPlacementLives.get(bot) ?? 0,
+      intent: { ...intent, anchor: [...intent.anchor], at: [...intent.at] }, item, step,
+      scope: this.blueprintResourceScope(intent.key, intent.versionId, intent.anchor),
+      maxAfter: (this.stockNow().carried[item] ?? 0) - 1 };
+  }
+
+  private blueprintConsumptionCurrent(fact: BlueprintOwnedConsumption): boolean {
+    const design = this.blueprints.get(fact.intent.key);
+    const bound = this.blueprints.binding(fact.intent.key);
+    return this.bridge?.bot === fact.bot && fact.life === (this.blueprintPlacementLives.get(fact.bot) ?? 0)
+      && design?.versionId === fact.intent.versionId && !!bound
+      && bound.startedAt !== null && bound.anchor.every((n, index) => n === fact.intent.anchor[index])
+      && fact.scope === this.blueprintResourceScope(fact.intent.key, fact.intent.versionId, fact.intent.anchor);
+  }
+
+  private completeBlueprintPlacement(fact: BlueprintOwnedConsumption): void {
+    const reading = this.blueprintResourceReadings.get(fact.intent.key);
+    if (!reading || reading.bot !== fact.bot || reading.scope !== fact.scope || fact.step.method.kind !== 'place') return;
+    const actual = worldStateAt(fact.bot, { x: fact.intent.at[0], y: fact.intent.at[1], z: fact.intent.at[2] });
+    if (actual === null || !this.blueprintPlacedStateMatches(fact, actual)) return;
+    const local = fact.intent.at.map((n, index) => n - fact.intent.anchor[index]);
+    const cells = reading.placements[fact.step.index];
+    if (cells) reading.placements[fact.step.index] = cells.filter((cell) => !cell.every((n, index) => n === local[index]));
+  }
+
+  private blueprintPlacedStateMatches(fact: BlueprintOwnedConsumption, actual: string): boolean {
+    const id = blockIdOf(normalizeBlockName(actual));
+    // 正式放置以编译后的目标块核验，物品名只用于库存；原地加工的基材另有明确物品契约。
+    return id === (fact.step.method.kind === 'place' ? blockIdOf(fact.step.state) : `minecraft:${fact.item}`);
+  }
+
+  /** 迟到库存只在没有后续改写的同连接内可归属到那次放置；不猜测两笔交错的扣料。 */
+  private observeBlueprintInventoryWrites(bot: Bot): void {
+    if (this.blueprintInventoryWriteDetach.has(bot)) return;
+    const client = bot._client;
+    if (typeof client?.write !== 'function') return;
+    const original = client.write;
+    const world = this;
+    const observed: typeof client.write = function (this: typeof client, name, packet) {
+      const data = packet && typeof packet === 'object' ? packet as Record<string, unknown> : {};
+      const changesInventory = ['window_click', 'block_place', 'use_item', 'creative_inventory_action'].includes(name)
+        || (name === 'block_dig' && [3, 4, 5].includes(Number(data.status)))
+        || (name === 'use_entity' && [0, 2].includes(Number(data.mouse)));
+      if (changesInventory && world.bridge?.bot === bot
+        && world.blueprintOwnedConsumptions.some((fact) => fact.bot === bot)) {
+        world.observeBlueprintResources();
+        const unresolved = world.blueprintOwnedConsumptions.filter((fact) => fact.bot === bot);
+        for (const fact of unresolved) {
+          fact.ambiguous = true;
+          world.blueprintOwnedConsumptions.splice(world.blueprintOwnedConsumptions.indexOf(fact), 1);
+        }
+        if (unresolved.length > 0) world.diag.write({ lane: 'tool', event: 'blueprint-material-unconfirmed',
+          msg: '正式施工目标已回读，库存扣料未同步前发生另一笔库存改写；未将后续数量变化认作原施工消耗',
+          data: { packet: name, targets: unresolved.map((fact) => ({ key: fact.intent.key,
+            versionId: fact.intent.versionId, at: fact.intent.at, item: fact.item })) } });
+      }
+      return original.call(this, name, packet);
+    };
+    client.write = observed;
+    const changedLife = (): void => {
+      this.blueprintPlacementLives.set(bot, (this.blueprintPlacementLives.get(bot) ?? 0) + 1);
+      for (const fact of [...this.blueprintOwnedConsumptions]) {
+        if (fact.bot === bot) this.blueprintOwnedConsumptions.splice(this.blueprintOwnedConsumptions.indexOf(fact), 1);
+      }
+      for (const [key, reading] of this.blueprintResourceReadings) {
+        if (reading.bot === bot) this.blueprintResourceReadings.delete(key);
+      }
+    };
+    bot.on?.('death', changedLife);
+    bot.on?.('respawn', changedLife);
+    const detach = (): void => {
+      if (client.write === observed) client.write = original;
+      bot.removeListener?.('death', changedLife);
+      bot.removeListener?.('respawn', changedLife);
+      this.blueprintInventoryWriteDetach.delete(bot);
+      for (const fact of [...this.blueprintOwnedConsumptions]) {
+        if (fact.bot === bot) this.blueprintOwnedConsumptions.splice(this.blueprintOwnedConsumptions.indexOf(fact), 1);
+      }
+    };
+    this.blueprintInventoryWriteDetach.set(bot, detach);
+    client.once?.('end', detach);
+  }
+
   /** 执行器每次普通放置都取得一次 permit；库存差额在 permit 收尾时统一结算。 */
-  private permitBlueprintResourcePlacement(item: string): ResourcePlacementPermit {
+  private permitBlueprintResourcePlacement(item: string, intent?: BlueprintPlacementIntent): ResourcePlacementPermit {
     const bot = this.bridge?.bot;
     if (!bot) return { ok: false, reason: '当前没连上服务器,无法核对蓝图材料 reserve' };
+    if (intent && !connectedInventoryReadConfirmed(bot)) {
+      return { ok: false, reason: '背包还没有同步，等读到服务端槽位后再使用工程材料' };
+    }
+    if (this.blueprintPlacementBot !== bot) {
+      this.blueprintPlacementBot = bot;
+      this.blueprintPlacementHolds = 0;
+    }
     // Executor 串行执行放置；上一块未结算时不发第二张 permit，覆盖预算不会被并发超领。
     if (this.blueprintPlacementHolds > 0) return { ok: false, reason: '上一块材料还在结算,这次放置稍后再试' };
     this.settleBlueprintInventoryNow();
-    const decision = this.blueprintResources.placementDecision(item, this.stockNow().carried);
+    this.observeBlueprintResources();
+    if (this.blueprintOwnedConsumptions.some((pending) => pending.bot === bot && pending.item === item)) {
+      return { ok: false, reason: `${item} 的上一块正式施工已回读，但材料扣减仍待同步；不能把同一份扣料用于第二块` };
+    }
+    const fact = intent ? this.proveBlueprintPlacement(bot, item, intent) : null;
+    if (intent && !fact) return { ok: false, reason: '蓝图施工身份、绑定位置或目标物品已变化，不能使用这份工程材料许可' };
+    const decision = this.blueprintResources.placementDecision(item, this.stockNow().carried, Date.now(),
+      fact ? { key: fact.intent.key, versionId: fact.intent.versionId } : undefined);
     if (!decision.ok) return decision;
+    if (fact) this.observeBlueprintInventoryWrites(bot);
     this.blueprintPlacementHolds++;
     let finished = false;
     return {
       ok: true,
-      finish: () => {
+      finish: async (placed) => {
         if (finished) return;
         finished = true;
-        this.blueprintPlacementHolds = Math.max(0, this.blueprintPlacementHolds - 1);
-        if (this.blueprintPlacementHolds === 0 && this.bridge?.bot === bot) this.observeBlueprintResources();
+        try {
+          if (!placed || !fact) return;
+          if (!this.blueprintConsumptionCurrent(fact)) throw new Aborted('施工连接或版本已变化');
+          if (!this.blueprintPlacedStateMatches(fact, worldStateAt(bot, { x: intent!.at[0], y: intent!.at[1], z: intent!.at[2] }) ?? '')) {
+            throw new SkillBlocked('正式施工目标尚未回读到该物品，没有扣减工程材料账');
+          }
+          this.completeBlueprintPlacement(fact);
+          if (bot.game.gameMode === 'creative') {
+            this.syncBlueprintResources();
+            return;
+          }
+          this.blueprintOwnedConsumptions.push(fact);
+          this.syncBlueprintResources();
+          const deadline = Date.now() + BLUEPRINT_PLACEMENT_SETTLE_MS;
+          while (true) {
+            if (!this.blueprintConsumptionCurrent(fact)) throw new Aborted('施工连接或版本已变化');
+            if (fact.ambiguous) throw new SkillBlocked('目标方块已确认，但扣料尚未同步前有另一笔库存改写；无法确认本步材料消耗');
+            this.observeBlueprintResources();
+            if (!this.blueprintOwnedConsumptions.includes(fact)) return;
+            if (intent!.aborted()) throw new Aborted('材料结算时任务已取消');
+            if (Date.now() >= deadline) break;
+            await sleep(50);
+          }
+          throw new SkillBlocked('目标方块已确认，但材料数量尚未扣减；本步材料仍待服务端同步，没有记成临时借料');
+        } finally {
+          if (this.blueprintPlacementBot === bot) this.blueprintPlacementHolds = Math.max(0, this.blueprintPlacementHolds - 1);
+          if (this.blueprintPlacementHolds === 0 && this.bridge?.bot === bot) this.observeBlueprintResources();
+        }
       },
     };
   }
@@ -5170,8 +5409,30 @@ export class MinecraftWorld implements World {
 
   /** 库存每次变动都把“盈余 → 保留料”的边界与临时预算结清。 */
   private observeBlueprintResources(): void {
-    const result = this.blueprintResources.observe(this.stockNow().carried);
+    const stock = this.stockNow().carried;
+    const projectConsumption = this.settleBlueprintOwnedConsumptions(stock);
+    if (Object.keys(projectConsumption).length > 0) {
+      this.syncBlueprintResources(projectConsumption);
+      return;
+    }
+    const result = this.blueprintResources.observe(stock);
     this.recordBlueprintResourceObservation(result, false);
+  }
+
+  private settleBlueprintOwnedConsumptions(stock: Readonly<Record<string, number>>): Record<string, number> {
+    const projectConsumption: Record<string, number> = {};
+    for (const fact of [...this.blueprintOwnedConsumptions]) {
+      if (!this.blueprintConsumptionCurrent(fact)) {
+        this.blueprintOwnedConsumptions.splice(this.blueprintOwnedConsumptions.indexOf(fact), 1);
+        continue;
+      }
+      if (!connectedInventoryReadConfirmed(fact.bot)) continue;
+      if ((stock[fact.item] ?? 0) > fact.maxAfter) continue;
+      this.blueprintOwnedConsumptions.splice(this.blueprintOwnedConsumptions.indexOf(fact), 1);
+      this.completeBlueprintPlacement(fact);
+      projectConsumption[fact.item] = (projectConsumption[fact.item] ?? 0) + 1;
+    }
+    return projectConsumption;
   }
 
   /** 合并一次槽位事务的中间态，避免游标暂存被误判成材料借出或库存跨线。 */
@@ -5253,6 +5514,7 @@ export class MinecraftWorld implements World {
         const bound = this.blueprints.binding(key);
         return {
           key: design.key,
+          versionId: design.versionId,
           name: design.name,
           blueprint: design.blueprint,
           plan: design.plan,
@@ -5268,8 +5530,21 @@ export class MinecraftWorld implements World {
       survey: (key, anchor, result) => this.blueprints.survey(key, anchor, result),
       progress: (key, cursor) => {
         this.blueprints.progress(key, cursor);
+        const design = this.blueprints.get(key);
+        const bound = this.blueprints.binding(key);
+        const reading = this.blueprintResourceReadings.get(key);
+        if (reading && reading.bot === this.bridge?.bot && design && bound
+          && reading.scope === this.blueprintResourceScope(key, design.versionId, bound.anchor)) {
+          for (const index of reading.remainingSteps) if (index < cursor) reading.remainingSteps.delete(index);
+        }
         this.syncBlueprintResources();
       },
+      observeRemaining: (key, versionId, anchor, remaining, placements) =>
+        this.observeBlueprintRemaining(key, versionId, anchor, remaining, placements),
+      remainingBill: (key) => this.blueprintRemainingBill(key),
+      retryResourceState: () => [this.blueprintResources.reserve(), this.blueprintResources.activeOverride(),
+        !!this.bridge?.bot && connectedInventoryReadConfirmed(this.bridge.bot)],
+      retries: this.blueprintRetries,
       stored: () => this.stockNow().stored,
     };
   }
@@ -6047,6 +6322,17 @@ export class MinecraftWorld implements World {
     // 骨架的「下桌」那几句里有一句要问蓝图表旧世界那边还剩什么
     this.blueprints.useRealm(key, normalizeDimension(this.bridge?.bot?.game?.dimension));
     const cleared = this.pwsr.switchTo(key);
+    if (this.goalCheckpoints) {
+      const table = this.goals();
+      const scope = this.goalCheckpointScope();
+      const identity = JSON.stringify(scope);
+      if (this.goalCheckpointScopes.get(table) !== identity) {
+        this.goalCheckpointScopes.set(table, identity);
+        table.list = [];
+        try { table.list = this.goalCheckpoints.load(scope); }
+        catch (error) { this.host?.log.warn('目标恢复记录读取失败，保留原文件', { err: String(error) }); }
+      }
+    }
     // 碰一下新命名空间里的蓝图视图:记录先存在,下一次换世界才说得出这边有什么下桌
     this.blueprintView();
     this.syncBlueprintResources();
@@ -6057,6 +6343,14 @@ export class MinecraftWorld implements World {
   private goalTable(): GoalTable {
     this.syncRealm();
     return this.goals();
+  }
+
+  private goalCheckpointScope(): GoalCheckpointScope {
+    return {
+      realm: this.realmKey(),
+      account: `offline:${this.linkTarget().username}`,
+      agent: this.botName,
+    };
   }
 
   /**

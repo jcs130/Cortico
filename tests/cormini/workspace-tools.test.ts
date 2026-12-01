@@ -68,6 +68,32 @@ describe('read_file:整份或行区间', () => {
     expect(await run('read_file', { path: 'nope.md', offset: 1 })).toBe('[not found] nope.md');
   });
 
+  it('pages an oversized requested line without losing Unicode text and rejects a stale cursor', async () => {
+    class BoundedCormini extends Cormini {
+      protected override boundedReadChars(): number { return 6800; }
+    }
+    p = new BoundedCormini({ memoryDir: dir });
+    const line = '猫🐈'.repeat(5000);
+    put('long.md', 'before\n' + line + '\nafter\n');
+    let args: Record<string, unknown> = { path: 'long.md', offset: 2, limit: 1 };
+    let recovered = '';
+    let firstCursor: string | undefined;
+    for (let page = 0; page < 4; page++) {
+      const out = await run('read_file', args);
+      expect(out.length).toBeLessThanOrEqual(6800);
+      const body = out.slice(out.indexOf('\n') + 1);
+      const continuation = /\n\[本页结束，剩余内容用 cursor ([a-f0-9:]+) 续读\]$/.exec(body);
+      recovered += continuation ? body.slice(0, continuation.index) : body;
+      if (!continuation) break;
+      firstCursor ??= continuation[1];
+      args = { path: 'long.md', cursor: continuation[1] };
+    }
+    expect(recovered).toBe(line);
+    expect(firstCursor).toBeDefined();
+    put('long.md', line + 'new revision');
+    expect(await run('read_file', { path: 'long.md', cursor: firstCursor })).toContain('文件已修改');
+  });
+
   describe('超过上下文余量的整份读取只交回开头(fallback)', () => {
     /** 上限 = (1 - softRatio) × maxTokens = 500 字符 */
     const cap = 500;

@@ -30,7 +30,7 @@ import { invCount, invSnapshot } from './inventory.ts';
 import { matchMaterialName } from './chests.ts';
 import { type BlockFace, type Cell } from './geometry.ts';
 import {
-  billForSteps, blueprintCompanionConflictNote, blueprintProgress, blueprintStepStateMatches, diffBlueprint,
+  billForSteps, blueprintCompanionConflictNote, blueprintProgress, blueprintStepStateMatches, diffBlueprint, remainingPlacementBillSteps,
   renderBlueprintAdvisories, stepCountThroughLayer, stepToBuildCall, summarizeReadback, toWorld,
   type BlueprintCheckCell, type BlueprintConflict, type BlueprintDiff, type BlueprintStep,
   type ItemTally, type ReadbackEntry,
@@ -320,13 +320,13 @@ export async function skillBuild(bot: Bot, call: PlaceCall, ctx: SkillContext): 
         if (s.face === null || s.face === 'up') {
           // 挪不开的脚下格才跳起来垫;贴的永远是脚下那一块的上面,指名了别的面时这条路不适用
           if (!(await ensureHolding(bot, call.material))) { halt = `${label}用完了`; break; }
-          const permit = permitPlacement(ctx, bot.heldItem?.name ?? item.name);
+          const permit = permitPlacement(ctx, bot.heldItem?.name ?? item.name, false, c);
           if (!permit.ok) { halt = permit.reason; break; }
           let landed = false;
           try {
             landed = await jumpPlaceBelow(bot, ctx, call.material);
           } finally {
-            permit.finish(landed);
+            await permit.finish(landed);
           }
           if (landed) {
             remaining.delete(key);
@@ -345,14 +345,14 @@ export async function skillBuild(bot: Bot, call: PlaceCall, ctx: SkillContext): 
       if (materialCollides(bot, call.material) && hitboxBlocks(bot, c)
         && !(await stepOffCell(bot, ctx, c))) { tried.add(key); continue; }
       if (!(await ensureHolding(bot, call.material))) { halt = `${label}用完了`; break; }
-      const permit = permitPlacement(ctx, bot.heldItem?.name ?? item.name);
+      const permit = permitPlacement(ctx, bot.heldItem?.name ?? item.name, false, c);
       if (!permit.ok) { halt = permit.reason; break; }
       tried.add(key);
       let landed: BlockFace | null = null;
       try {
         landed = await placeIntoCell(bot, c, call.material, ctx, s.face ?? undefined);
       } finally {
-        permit.finish(landed !== null);
+        await permit.finish(landed !== null);
       }
       if (landed) {
         remaining.delete(key);
@@ -694,11 +694,13 @@ export async function runBlueprintStep(
   step: BlueprintStep,
   anchor: PositionXYZ,
   ctx: SkillContext,
+  site?: BlueprintSite,
 ): Promise<string | null> {
   const innerCtx: SkillContext = {
     ...ctx,
     progress: undefined,
     batch: undefined,
+    blueprintPlacement: site?.versionId ? { key: site.key, versionId: site.versionId, anchor } : undefined,
   };
   if (step.method.kind === 'place') {
     let gap: string | null = null;
@@ -923,7 +925,7 @@ export async function skillBuildBlueprint(
 
   // ── 试算:不动工,只把账摊开 ────────────────────────────────────────────
   if (call.dryRun) {
-    const todo = diff.remaining.filter((s) => s.index < limit);
+    const todo = remainingPlacementBillSteps(diff.remaining.filter((s) => s.index < limit), diff.placements);
     const carried = carriedTally(bot);
     const stored = desk.stored();
     const bill = billForSteps(todo, { carried, stored });
@@ -1055,6 +1057,8 @@ export async function skillBuildBlueprint(
 
   // ── 开工 ────────────────────────────────────────────────────────────────
   if (firstStart) desk.bind(site.key, anchor);
+  if (site.versionId) desk.observeRemaining?.(site.key, site.versionId, anchor,
+    diff.remaining.map(step => step.index), diff.placements);
   const roadmark = firstStart
     ? '我已经把开工位置写入施工绑定；现在我要用 mc_map 的 set 给这处工地登记名字和锚点，免得之后忘了在哪。'
     : '';
@@ -1077,6 +1081,22 @@ export async function skillBuildBlueprint(
     ].filter(Boolean).join('\n');
   }
 
+  const retries = desk.retries;
+  const versionId = site.versionId;
+  const retryScene = () => versionId ? retries?.capture(bot, {
+    scope: ctx.navigationScope?.(),
+    key: site.key,
+    versionId,
+    anchor,
+    limit,
+    mode: JSON.stringify([Boolean(call.confirm), Boolean(call.skipConflicts), ctx.policy?.get(), desk.retryResourceState?.()]),
+    steps: todo.slice(0, BLUEPRINT_FAIL_STREAK),
+    stock: carriedTally(bot),
+  }) ?? null : null;
+  const before = cleared === 0 ? retryScene() : null;
+  const previous = retries?.previous(bot, before);
+  if (previous) throw new SkillBlocked('蓝图这段的现场和材料都没有变化；等条件变化再试。', [previous]);
+
   let placed = 0;
   /** 这一趟做成的是哪几步(索引);回执要点名,不然 placed 与 cursor 两个数读起来自相矛盾 */
   const placedSteps: number[] = [];
@@ -1089,7 +1109,7 @@ export async function skillBuildBlueprint(
     checkAbort(ctx);
     let why: string | null = null;
     try {
-      const gap = await runBlueprintStep(bot, step, anchor, ctx);
+      const gap = await runBlueprintStep(bot, step, anchor, ctx, site);
       if (gap !== null) why = `只放上一部分:${gap}`;
       else verifyBlueprintStepChecks(bot, step, anchor, site.plan.checks);
     } catch (err) {
@@ -1162,10 +1182,14 @@ export async function skillBuildBlueprint(
 
   // 回收放在回读之后:回读量的是施工结果,垫脚不该混进那一笔
   const reclaimed = await reclaimSiteScaffold(bot, ctx, box, ledgerBefore);
+  if (before && placed === 0 && failures.length > 0) {
+    retries?.remember(bot, before, retryScene(), failures[0]!.text);
+  }
 
   const progress = blueprintProgress(site.plan.steps, cursor);
   const stillMissing = blueprintBillText(
-    site.plan.steps.filter((s) => !done.has(s.index)),
+    desk.remainingBill?.(site.key)
+      ?? remainingPlacementBillSteps(site.plan.steps.filter((s) => !done.has(s.index)), diff.placements),
     carriedTally(bot), desk.stored(),
   );
   const left = total - cursor;

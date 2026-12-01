@@ -53,6 +53,14 @@ export interface ProviderAttempt {
   origin: ItemOrigin;
   startedAt: string;
   elapsedMs: number;
+  timing?: {
+    preparationMs: number;
+    headersMs: number | null;
+    firstContentMs: number | null;
+    tailMs: number | null;
+    upstreamQueueMs: number | null;
+    upstreamPrefillMs: number | null;
+  };
   requestId: string | null;
   responseId: string | null;
   outcome: 'completed' | 'incomplete' | 'failed' | 'aborted' | 'discarded';

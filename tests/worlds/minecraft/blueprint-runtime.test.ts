@@ -866,7 +866,7 @@ describe('data/ 缓存与两层世界性', () => {
       ok: false, reason: '上一块材料还在结算,这次放置稍后再试',
     });
     stock.glass = 4;
-    surplus.finish(true);
+    await surplus.finish(true);
     expect(m.permitBlueprintResourcePlacement('glass')).toMatchObject({ ok: false });
 
     await r.bp({
@@ -875,7 +875,7 @@ describe('data/ 缓存与两层世界性', () => {
     const emergency = m.permitBlueprintResourcePlacement('glass');
     expect(emergency.ok).toBe(true);
     stock.glass = 3;
-    emergency.finish(true);
+    await emergency.finish(true);
 
     expect(m.blueprintResources.activeOverride()).toBeNull();
     expect(m.blueprintResources.restockMarkers().at(-1)).toMatchObject({
@@ -883,6 +883,45 @@ describe('data/ 缓存与两层世界性', () => {
     });
     expect(m.permitBlueprintResourcePlacement('glass')).toMatchObject({ ok: false });
     expect(retune).toHaveBeenCalled();
+  });
+
+  it('正式施工可使用自己的预留，逐格回读扣料，仍留足另一座工地的材料', async () => {
+    const r = rig();
+    const world = r.m as any;
+    const stock = { glass: 64 };
+    const blocks = new Map<string, string>();
+    world.bridge = { retune: vi.fn(), bot: {
+      inventory: { items: () => [{ name: 'glass', count: stock.glass }] },
+      game: { dimension: 'overworld', gameMode: 'survival' },
+      blockAt: (pos: Vec3) => ({ name: blocks.get(`${pos.x},${pos.y},${pos.z}`) ?? 'air' }),
+    } };
+    const floorOf = (key: string, x: number, z: number) => floorSubmission({
+      key, size_xyz: [x, 1, z], palette: ['minecraft:glass'],
+      layers: [Array.from({ length: z }, () => Array(x).fill(0))],
+    });
+    await r.bp({ save: floorOf('platform', 8, 8) });
+    await r.bp({ save: floorOf('shed', 5, 3) });
+    startBlueprint(r.m, 'platform', [0, 64, 0]);
+    startBlueprint(r.m, 'shed', [20, 64, 0]);
+    const versionId = world.blueprints.get('platform').versionId;
+    const anchor = [0, 64, 0];
+    const step = world.blueprints.get('platform').plan.steps[0];
+    const cells = Array.from({ length: 64 }, (_, i) => [i % 8, 0, Math.floor(i / 8)]);
+    world.observeBlueprintRemaining('platform', versionId, anchor, [step.index], { [step.index]: cells });
+    expect(world.blueprintResources.reserve()).toEqual({ glass: 79 });
+    expect(world.permitBlueprintResourcePlacement('glass')).toMatchObject({ ok: false });
+    const intent = { key: 'platform', versionId, anchor, at: anchor, aborted: () => false };
+    expect(world.permitBlueprintResourcePlacement('glass', { ...intent, at: [20, 64, 0] }).ok).toBe(false);
+    expect(world.permitBlueprintResourcePlacement('glass', { ...intent, versionId: 'wrong-version' }).ok).toBe(false);
+    const permit = world.permitBlueprintResourcePlacement('glass', intent);
+    expect(permit.ok).toBe(true);
+    blocks.set('0,64,0', 'glass');
+    stock.glass = 63;
+    await permit.finish(true);
+    expect(world.blueprintResources.reserve()).toEqual({ glass: 78 });
+    expect(world.blueprintResources.restockMarkers()).toEqual([]);
+    stock.glass = 15;
+    expect(world.permitBlueprintResourcePlacement('glass', { ...intent, at: [1, 64, 0] }).ok).toBe(false);
   });
 
   it('蓝图同步撞上库存跨线:同一拍完成借料记账、诊断与候选重调', async () => {

@@ -14,7 +14,7 @@ import type { Direction } from './terrain.ts';
 import type { SkillCall } from './skills.ts';
 import type { PolicyDefaults, PolicySettings } from './policy.ts';
 import type { NormalizedBlueprint, PositionXYZ } from './blueprint.ts';
-import type { BlueprintPlan, ItemTally } from './blueprint-plan.ts';
+import type { BlueprintPlan, BlueprintStep, ItemTally } from './blueprint-plan.ts';
 import type { BowShotResult, RangedTarget } from './ranged.ts';
 import type { ShowTempo } from './show.ts';
 import type { FindObservationCache, SearchScope } from './search-observation.ts';
@@ -75,6 +75,7 @@ export class SkillNoop extends SkillBlocked {}
  */
 export interface BlueprintSite {
   key: string;
+  versionId?: string;
   name: string | null;
   blueprint: NormalizedBlueprint;
   plan: BlueprintPlan;
@@ -98,6 +99,26 @@ export interface BlueprintSurvey {
   samples: string[];
 }
 
+interface BlueprintRetryEvidence {
+  key: string;
+  scene: string;
+}
+
+export interface BlueprintRetryPort {
+  capture(bot: Bot, scene: {
+    scope?: string | null;
+    key: string;
+    versionId: string;
+    anchor: PositionXYZ;
+    limit: number;
+    mode: string;
+    steps: readonly Pick<BlueprintStep, 'index' | 'from' | 'to'>[];
+    stock: Readonly<Record<string, number>>;
+  }): BlueprintRetryEvidence | null;
+  previous(bot: Bot, evidence: BlueprintRetryEvidence | null): string | null;
+  remember(bot: Bot, before: BlueprintRetryEvidence, after: BlueprintRetryEvidence | null, reason: string): void;
+}
+
 /**
  * 蓝图施工面。装载表与缓存归 World 持有(world.ts 的 BlueprintBook),执行器只经
  * 这个口取用 —— 与 `spawnAnchor` 同一种接法:World 是唯一写入口,技能只读,
@@ -114,6 +135,11 @@ export interface BlueprintDesk {
   survey(key: string, anchor: PositionXYZ, result: BlueprintSurvey): void;
   /** 进度游标回写 */
   progress(key: string, cursor: number): void;
+  observeRemaining?(key: string, versionId: string, anchor: PositionXYZ,
+    remainingSteps: readonly number[], placements: Readonly<Record<number, readonly PositionXYZ[]>>): void;
+  remainingBill?(key: string): readonly BlueprintStep[];
+  retryResourceState?(): unknown;
+  retries?: BlueprintRetryPort;
   /** 三分账单的「在箱」一栏(容器账本合计;口径是「上次看见」) */
   stored(): ItemTally;
 }
@@ -147,10 +173,18 @@ export function dangerNoteText(names: readonly string[], what: string): string |
 }
 
 export type ResourcePlacementPermit =
-  | { ok: true; finish(placed: boolean): void }
+  | { ok: true; finish(placed: boolean): void | Promise<void> }
   | { ok: false; reason: string };
 
-export type ResourcePlacementGate = (item: string) => ResourcePlacementPermit;
+export interface BlueprintPlacementIntent {
+  key: string;
+  versionId: string;
+  anchor: PositionXYZ;
+  at: PositionXYZ;
+  aborted: () => boolean;
+}
+
+export type ResourcePlacementGate = (item: string, intent?: BlueprintPlacementIntent) => ResourcePlacementPermit;
 
 /** 试算用的只读判据:不占串行闸、不扣账,因此也没有 finish */
 export type ResourcePlacementPreview = (item: string) => { ok: boolean; reason?: string };
@@ -194,6 +228,7 @@ export interface SkillContext {
   };
   /** 普通放置的材料许可；成功与否必须在同一 permit 上结算。 */
   permitResourcePlacement?: ResourcePlacementGate;
+  blueprintPlacement?: Omit<BlueprintPlacementIntent, 'at' | 'aborted'>;
   /** 试算的材料判据;不取 permit,免得预览文案说出结算期的话 */
   previewResourcePlacement?: ResourcePlacementPreview;
   /**

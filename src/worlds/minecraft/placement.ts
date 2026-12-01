@@ -227,14 +227,17 @@ export type PermittedStock =
   | { item: InvItem; permit: Extract<ResourcePlacementPermit, { ok: true }> }
   | { why: string };
 
-export function permitPlacement(ctx: SkillContext, item: string, preview = false): ResourcePlacementPermit {
+export function permitPlacement(ctx: SkillContext, item: string, preview = false, target?: Cell): ResourcePlacementPermit {
   // 试算不动世界:走只读判据,不取 permit —— 取了会在放置结算期把"上一块材料还在
   // 结算,这次放置稍后再试"塞进预览文案,而预览本来就不放任何东西
   if (preview) {
     const decision = ctx.previewResourcePlacement?.(item) ?? { ok: true };
     return decision.ok ? { ok: true, finish: () => {} } : { ok: false, reason: decision.reason ?? '' };
   }
-  return ctx.permitResourcePlacement?.(item) ?? { ok: true, finish: () => {} };
+  const intent = target && ctx.blueprintPlacement
+    ? { ...ctx.blueprintPlacement, at: [target.x, target.y, target.z] as PositionXYZ, aborted: ctx.aborted }
+    : undefined;
+  return ctx.permitResourcePlacement?.(item, intent) ?? { ok: true, finish: () => {} };
 }
 
 /** 按策略优先级选择有库存且获放置许可的第一种材料。 */
@@ -316,7 +319,7 @@ export class Upkeep {
       await this.bot.equip(stock.item, 'hand');
       placed = (await placeIntoCell(this.bot, cell, stock.item.name, this.ctx)) !== null;
     } finally {
-      stock.permit.finish(placed);
+      await stock.permit.finish(placed);
     }
     if (!placed) {
       this.missed.set('footing', placeReferenceFace(this.bot, cell) === null
@@ -351,7 +354,7 @@ export class Upkeep {
       if (support) proof?.confirm(support);
     } finally {
       proof?.close();
-      stock.permit.finish(placed);
+      await stock.permit.finish(placed);
     }
     if (!placed) {
       this.missed.set('climb', padFailure(this.bot));
@@ -402,7 +405,7 @@ export class Upkeep {
         if (on) break;
       }
     } finally {
-      stock.permit.finish(on !== null);
+      await stock.permit.finish(on !== null);
     }
     if (!on) {
       this.lastLightMiss = feet;
@@ -843,7 +846,7 @@ export async function padAdjacent(bot: Bot, ctx: SkillContext, block: string, st
     }
     return false;
   } finally {
-    stock.permit.finish(placed);
+    await stock.permit.finish(placed);
   }
 }
 

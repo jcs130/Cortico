@@ -881,6 +881,7 @@ export class Cormini implements Persona {
         writeGuard: (op, path, role) => this.writeGuard(op, path, role),
         moveGuard: (from, to, role) => this.moveGuard(from, to, role),
         wholeReadFallbackChars: () => this.wholeReadFallbackChars(),
+        boundedReadChars: () => this.boundedReadChars(),
         readOverride: (path) => this.readOverride(path),
         prefixResidentFiles: () => this.prefixResidentFiles(),
       }),
@@ -910,6 +911,8 @@ export class Cormini implements Persona {
     const { maxTokens, softRatio } = this.context();
     return Math.floor(maxTokens * (1 - softRatio));
   }
+
+  protected boundedReadChars(): number | null { return null; }
 
   /** 整份文件从 `from` 移到 `to` 的准入:缺省是源可改名、目标可写;要同时看两头的变体覆写它(如按层计数)。 */
   protected moveGuard(from: string, to: string, role: string): string | null {
