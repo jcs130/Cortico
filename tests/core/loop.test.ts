@@ -249,6 +249,61 @@ describe('MainLoop standard Response execution', () => {
     meters: { ...unknownMeters(), input: 10, output: 2, total: 12 },
   });
 
+  it.each(['tool', 'user'] as const)('looks up only delivered evidence from the current %s request', async eventDelivery => {
+    const since = '2026-07-17T10:00:00+08:00';
+    const evidence = vi.fn();
+    let queueEvidence: () => EventEnvelope;
+    const probe: ToolDef = {
+      ...makeTool('probe', ''),
+      handler: async (args, ctx) => {
+        if (args.queue) ctx.queueExternalEvents?.([queueEvidence()]);
+        evidence({
+          game: ctx.latestDeliveredEvent?.('game', since),
+          chat: ctx.latestDeliveredEvent?.('chat', since),
+          absent: ctx.latestDeliveredEvent?.('missing', since),
+          stale: ctx.latestDeliveredEvent?.('game', '2026-07-17T10:06:00+08:00'),
+          invalid: ctx.latestDeliveredEvent?.('game', 'invalid'),
+        });
+        return 'probed';
+      },
+    };
+    const rig = makeRig({ silent: true, eventDelivery, worlds: [makeFakeIO('test', [probe])] });
+    const append = (source: string, minute: number, text: string, contextDelivery: 'deliver' | 'archive-only' = 'deliver') =>
+      rig.store.append({ source, type: source + '.message', origin: 'external', text, contextDelivery,
+        ts: `2026-07-17T10:0${minute}:00+08:00` });
+    const identity = ({ cursor, ts }: EventEnvelope) => ({ cursor, ts });
+    let queued: EventEnvelope | undefined;
+    queueEvidence = () => queued = append('game', 6, 'queued-during-tool');
+    try {
+      rig.start();
+      rig.pushEvent('initialize');
+      await until(() => rig.llm.calls.length > 0);
+      const first = append('game', 1, 'earlier-timestamp');
+      const latest = append('game', 3, 'latest-delivered-game');
+      const late = append('game', 2, 'older-timestamp-higher-cursor');
+      const chat = append('chat', 4, 'newer-delivered-chat');
+      append('game', 5, 'archive-only-never-delivered', 'archive-only');
+      rig.llm.script(
+        toolReply([{ name: 'probe', args: { queue: true } }]),
+        toolReply([{ name: 'probe' }]),
+        textReply(''),
+      );
+      for (const event of [first, latest, late])
+        rig.bus.push({ event }, { trigger: 'piggyback' });
+      rig.bus.push({ event: chat }, { trigger: 'flush' });
+      await until(() => evidence.mock.calls.length === 2);
+      expect(evidence.mock.calls).toEqual([
+        [{ game: identity(latest), chat: identity(chat), absent: undefined, stale: undefined, invalid: undefined }],
+        [{ game: identity(queued!), chat: identity(chat), absent: undefined, stale: identity(queued!), invalid: undefined }],
+      ]);
+      const relevant = rig.llm.calls.filter(call => call.messages.some(message => message.content.includes(latest.text)));
+      expect(relevant.length).toBeGreaterThanOrEqual(2);
+      expect(relevant[0].messages.some(message => message.content.includes('queued-during-tool'))).toBe(false);
+      expect(relevant[1].messages.some(message => message.content.includes('queued-during-tool'))).toBe(true);
+      expect(relevant.some(call => call.messages.some(message => message.content.includes('archive-only-never-delivered')))).toBe(false);
+    } finally { await rig.cleanup(); }
+  });
+
   it('repairs a generated tool rejection once without replaying an earlier action or retaining the hint', async () => {
     const act = vi.fn(() => 'original receipt');
     const ended = vi.fn<NonNullable<Persona['onTurnEnded']>>();

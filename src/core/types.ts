@@ -237,6 +237,8 @@ export interface ToolCallContext {
    * 仅主循环提供；其他调用方可省略。
    */
   queueExternalEvents?: (events: EventEnvelope[]) => void;
+  /** 查本次模型输入已投递的指定来源事件。未进入此次输入的排队、归档事件不可作为凭据。 */
+  latestDeliveredEvent?: (source: string, since: string) => { cursor: number; ts: string } | undefined;
   /** session 内的 tool_call id，用于关联输出流和后续结果事件。直接调用工具时可省略。 */
   callId?: string;
   /**

@@ -1233,12 +1233,34 @@ export class MainLoop {
       };
       this.currentRound = flight;
       this.enterPhase('model', { round });
+      const outbound = this.outboundMessages();
+      if (repairContext) {
+        outbound.push(repairContext);
+        repairContext = undefined;
+      }
       const ctx: ToolCallContext = {
         role: decl.id,
         log,
         round: roundNo,
         // interruptible 工具在 runToolHandler 里再合并本轮的 interrupt 信号。
         signal: this.shutdown.signal,
+        latestDeliveredEvent: (source, since) => {
+          const cutoff = Date.parse(since);
+          if (!Number.isFinite(cutoff)) return undefined;
+          let latest: FrameEventRef | undefined;
+          let latestAt = cutoff;
+          for (const { context } of outbound) {
+            for (const ref of context.frame?.events ?? []) {
+              if (ref.source !== source) continue;
+              const at = Date.parse(ref.ts);
+              if (at > latestAt || (at === latestAt && (!latest || ref.cursor > latest.cursor))) {
+                latest = ref;
+                latestAt = at;
+              }
+            }
+          }
+          return latest && { cursor: latest.cursor, ts: latest.ts };
+        },
         queueExternalEvents: (events) => {
           if (this.active(generation)) queuedEvents.push(...events);
         },
@@ -1295,11 +1317,6 @@ export class MainLoop {
       let assistant: ContextRecord[];
       let incomplete: IncompleteTurnContext | undefined;
       let meters: TokenMeters | null = null;
-      const outbound = this.outboundMessages();
-      if (repairContext) {
-        outbound.push(repairContext);
-        repairContext = undefined;
-      }
       const sources = this.inputSources();
       const usage = { prefixHash: prefixFingerprint(outbound), sources };
       try {
