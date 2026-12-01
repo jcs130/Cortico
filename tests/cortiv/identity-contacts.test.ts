@@ -108,5 +108,15 @@ describe('scoped identity contacts', () => {
     expect(lookup).toContain('Synthetic Bilibili file.');
     expect(lookup).toContain('人工核验');
     expect(lookup).not.toContain('Unrelated source');
+
+    const file = join(dir, 'viewers', 'bilibili', '123456.md');
+    const longProfile = ['Synthetic Bilibili file.', ...Array(200).fill('old entry '.repeat(12)), 'Latest scoped entry.'].join('\n');
+    writeFileSync(file, longProfile);
+    const bounded = String(await tool!.handler({ source: 'bilibili', id: '123456' }, { role: 'main', log: nullLogger() }));
+    expect(bounded.length).toBeLessThanOrEqual(6500);
+    expect(bounded).toContain('人工核验');
+    expect(bounded).toContain('Synthetic Bilibili file.');
+    expect(bounded).toContain('Latest scoped entry.');
+    expect(bounded).not.toContain('Unrelated source');
   });
 });

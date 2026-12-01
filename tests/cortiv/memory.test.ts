@@ -449,6 +449,40 @@ describe('CortiV recall_viewer:按 id 或名字取整份档案', () => {
     expect(out).toContain('2026-08-01 第一次来');
   });
 
+  it.each([{ id: '314544096' }, { name: '抬杠王' }])('长档案保留档案头和最近交互，可指定行续读 %j', async args => {
+    const middle = Array.from({ length: 120 }, (_, i) => `第 ${i + 1} 条旧记录 ${'旧'.repeat(125)}`);
+    const file = join(dir, 'viewers/bilibili/314544096.md');
+    const full = ['抬杠王(314544096) — 常客', '', ...middle, '最新一条：刚刚一起钓鱼🐟'].join('\n');
+    writeFileSync(file, full, 'utf8');
+    const out = await recall(args);
+    expect(out.length).toBeLessThanOrEqual(6500);
+    expect(out).toContain('抬杠王(314544096) — 常客');
+    expect(out).toContain('最新一条：刚刚一起钓鱼🐟');
+    expect(out).not.toContain('第 50 条旧记录');
+    const continuation = JSON.parse(out.match(/read_file\((\{[^\n]+\})\)/)?.[1] ?? '{}');
+    expect(continuation).toMatchObject({ path: 'viewers/bilibili/314544096.md', offset: expect.any(Number), limit: 20 });
+    const tool = p.declareSessions()[0].tools().find(entry => entry.name === 'read_file')!;
+    const history = await tool.handler(continuation, { role: 'main', log: console as never });
+    expect(String(history)).toContain(full.split('\n')[continuation.offset - 1]);
+    expect(readFileSync(file, 'utf8')).toBe(full);
+  });
+
+  it('一个超长单行也受预算约束，保留首尾和行号', async () => {
+    writeFileSync(join(dir, 'viewers/bilibili/314544096.md'), `抬杠王档案 ${'🐟'.repeat(9000)}最后记录`, 'utf8');
+    const out = await recall({ id: '314544096' });
+    expect(out.length).toBeLessThanOrEqual(6500);
+    expect(out).toContain('抬杠王档案');
+    expect(out).toContain('第 1 行过长');
+    expect(out).not.toContain('read_file(');
+    expect(out).toMatch(/最后记录$/u);
+    expect(out).not.toMatch(/[\uD800-\uDFFF]/u);
+  });
+
+  it('找不到的超长查询不会撑大回执', async () => {
+    expect((await recall({ name: '无'.repeat(16000) })).length).toBeLessThanOrEqual(6500);
+    expect((await recall({ id: '9'.repeat(16000) })).length).toBeLessThanOrEqual(6500);
+  });
+
   it('本场改了名的人:按新名字找得到那份首行还是旧名的档案', async () => {
     p.onDelivery({ events: [ev({ senderKey: '314544096', meta: { uname: '抬杠王改名了' } })] });
     const out = await recall({ name: '改名了' });
