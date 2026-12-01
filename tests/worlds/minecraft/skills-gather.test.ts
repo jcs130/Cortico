@@ -1,3 +1,4 @@
+import { createRequire } from 'node:module';
 import { describe, expect, it } from 'vitest';
 import { Vec3 } from 'vec3';
 import { visibleBlocks } from '../../../src/worlds/minecraft/skills-gather.ts';
@@ -32,5 +33,31 @@ describe('find 与 collect 共用的可见候选', () => {
     const { bot, exposed } = denseOreBot();
     const seen = visibleBlocks(bot as never, [1], 48);
     expect(seen.map((v) => v.toString())).toEqual([exposed.toString()]);
+  });
+
+  it('只在采集射线没有障碍物时纳入近处的成熟小麦', () => {
+    const req = createRequire(createRequire(import.meta.url).resolve('mineflayer/package.json'));
+    const registry = req('prismarine-registry')('1.21.11');
+    const World = req('prismarine-world')(registry);
+    const Chunk = req('prismarine-chunk')(registry);
+    const world = new World(null).sync;
+    world.setColumn(0, 0, new Chunk({ minY: -64, worldHeight: 384 }));
+    const wheat = new Vec3(3, 64, 0);
+    const barrier = new Vec3(2, 64, 0);
+    world.setBlockStateId(wheat, registry.blocksByName.wheat.maxStateId);
+    world.setBlockStateId(barrier, registry.blocksByName.cobblestone.defaultState);
+    const bot = {
+      entity: { position: new Vec3(0.5, 64, 0.5), eyeHeight: 1.62 },
+      findBlocks: () => [wheat],
+      blockAt: (position: Vec3) => world.getBlock(position),
+      canSeeBlock: () => false, // 无碰撞形状的小麦不会被原生射线命中
+      canDigBlock: () => true, // 原生距离预检不足以判断隔墙采集
+      world,
+    };
+    expect(bot.blockAt(wheat).boundingBox).toBe('empty');
+    const ids = [registry.blocksByName.wheat.id];
+    expect(visibleBlocks(bot as never, ids, 5)).toEqual([]);
+    world.setBlockStateId(barrier, registry.blocksByName.air.defaultState);
+    expect(visibleBlocks(bot as never, ids, 5)).toEqual([wheat]);
   });
 });

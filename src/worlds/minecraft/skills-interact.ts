@@ -40,6 +40,7 @@ import { nearestBoat } from './placement.ts';
 import { itemMatchesPick } from './item-pick.ts';
 import { cellTarget, type BowShotResult } from './ranged.ts';
 import { rangedBlockedText } from './melee.ts';
+import { connectedInventoryReadConfirmed } from './connected-services.ts';
 
 const { goals } = pathfinderPkg;
 
@@ -666,8 +667,10 @@ export async function useOnce(bot: Bot, call: Extract<SkillCall, { skill: 'use' 
     // 运输矿车、漏斗矿车右键开出的是箱子类窗口:读一遍内容再关,东西要用 take 取
     const win = bot.currentWindow;
     const boxNote = win && /^minecraft:(generic_9x\d|hopper)$/.test(String(win.type))
-      ? `。开出了它的箱子窗口,里面:${contentsText(containerStacks(win as never, bot.registry as never).items)};`
-        + '窗口已关,要取东西用 take'
+      ? connectedInventoryReadConfirmed(bot)
+        ? `。开出了它的箱子窗口,里面:${contentsText(containerStacks(win as never, bot.registry as never).items)};`
+          + '窗口已关,要取东西用 take'
+        : '。窗口已关，容器内容尚未同步'
       : '';
     if (boxNote) bot.closeWindow(win!);
     const note = useInvNote(beforeInv, bot);
@@ -802,7 +805,9 @@ export async function useOnce(bot: Bot, call: Extract<SkillCall, { skill: 'use' 
     // 容器窗口关闭前，将实际读到的内容写入容器账本。
     let seen = '';
     if (bot.currentWindow) {
-      seen = rememberWindow(bot, ctx, cell, target.name, bot.currentWindow);
+      seen = connectedInventoryReadConfirmed(bot)
+        ? rememberWindow(bot, ctx, cell, target.name, bot.currentWindow)
+        : '。窗口已关，容器内容尚未同步';
       bot.closeWindow(bot.currentWindow);
     }
     // 床只在主世界能睡:下界与末地点它当场爆炸。不拦她(打龙就是拿这个当伤害手段),

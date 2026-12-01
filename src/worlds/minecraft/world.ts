@@ -4037,7 +4037,7 @@ export class MinecraftWorld implements World {
       ...this.appliedTarget,
       viewerPort: this.cfg.viewerPort,
       serverLogin,
-      prepareBot: services ? bot => prepareConnectedBot(bot, services.sdk) : undefined,
+      prepareBot: services ? bot => prepareConnectedBot(bot, services.sdk, this.diag) : undefined,
       attachWaterNavigation: services?.sdk.installBorrowedWaterNavigation ? bot =>
         services.sdk.installBorrowedWaterNavigation!(bot, {
           passiveAscent: () => this.cfg.reflex.antiDrown,
