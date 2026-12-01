@@ -93,6 +93,7 @@ export type SkillCall = StepBounds & (
   | { skill: 'find'; target: string; distance: number; direction?: Direction; until?: string[] }
   | { skill: 'flee'; distance: number }
   | { skill: 'surface' }
+  | { skill: 'swim'; at: Anchor; dimension?: string; reserveOxygen: number; maxDurationMs: number; dryRun?: boolean }
   | { skill: 'collect'; block: string; count: number; buried?: boolean; mature?: boolean; tool?: string }
   | { skill: 'fish'; at?: Anchor }
   | { skill: 'build'; on: PlaceOnFace[]; material: string; dryRun?: boolean }
@@ -1088,6 +1089,18 @@ const SKILLS: readonly SkillSpec[] = [
     fields: [],
   },
   {
+    name: 'swim',
+    doc: '{"skill":"swim","at":[100,45,-20],"reserveOxygen":8} 沿已加载水路游到指定脚格，可潜水。保留氧气，水路受阻会回报原因。dryRun 只试算，脱离水体用 surface。',
+    fields: [
+      { key: 'at', kind: 'anchor', required: true,
+        error: `swim 要完整 [x,y,z](目标脚格;${RELATIVE_HINT})或当前维度的 mc_map 路标名` },
+      { key: 'dimension', kind: 'string', doc: '可选的当前维度前置条件' },
+      { key: 'reserveOxygen', kind: 'int', lo: 6, hi: 16, def: 6, doc: '必须保留的氧气格数' },
+      { key: 'maxDurationMs', kind: 'int', lo: 1000, hi: 90000, def: 45000, unit: '毫秒' },
+      { key: 'dryRun', kind: 'flag' },
+    ],
+  },
+  {
     name: 'collect',
     doc: `{"skill":"collect","block":"oak_log","count":3}  采集方块,只挖看得见的——埋在石头里的看不见,得先挖开或者找暴露的。
                                                  加 "buried":true = 看得见但走不过去时,允许挖条路过去(最多 4 次)。
@@ -1873,6 +1886,7 @@ export function parseSteps(
 function asScoutStep(step: SkillCall): SkillCall {
   switch (step.skill) {
     case 'goto':
+    case 'swim':
     case 'build':
     case 'excavate':
     case 'tunnel':

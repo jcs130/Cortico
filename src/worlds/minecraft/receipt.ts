@@ -79,6 +79,7 @@ export function describeSkill(c: SkillCall, heldItem?: string | null): string {
       : `在周围 ${c.distance} 格内找${zhThing(c.target)}`;
     case 'flee': return `远离敌对生物(拉开 ${c.distance} 格)`;
     case 'surface': return '脱离水体或向上到露天';
+    case 'swim': return `${c.dryRun ? '试算水路到' : '沿水路游到'} ${anchorsText([c.at])}`;
     case 'collect': return `采集 ${c.count} 个${zhName(c.block)}${c.buried ? '(可挖过去)' : ''}${tool}`;
     case 'fish': return `钓一竿${c.at ? `(在 ${anchorsText([c.at])})` : ''}`;
     case 'build': {

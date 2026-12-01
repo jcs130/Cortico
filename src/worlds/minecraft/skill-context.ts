@@ -194,6 +194,7 @@ export interface SkillContext {
   menuAction?: import('./connected-services.ts').ConnectedMenuPort;
   sendPlayerChat?: (text: string) => string;
   swimToBank?: import('./connected-services.ts').BorrowedWaterRecovery;
+  swimToTarget?: import('./connected-services.ts').BorrowedSwim;
   readWaterStatus?: import('./connected-services.ts').BorrowedWaterReader;
   readWaterlineSupport?: import('./connected-services.ts').BorrowedWaterlineSupportReader;
   wetApproachPosition?: import('./connected-services.ts').BorrowedWetApproachReader;

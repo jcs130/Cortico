@@ -9,7 +9,7 @@ import { Vec3 } from 'vec3';
 import {
   Aborted, SkillBlocked, checkAbort, sleep, type RouteProbe, type SkillContext, type TargetDiag,
 } from './skill-context.ts';
-import { DIRECTION_ZH, WATER_BLOCKS, bearing, bodyInWater, headInWater } from './terrain.ts';
+import { DIRECTION_ZH, WATER_BLOCKS, bearing, bodyInWater } from './terrain.ts';
 import { cellText, dimensionOf, feetOf } from './cell-facts.ts';
 import { MinecraftLog } from './log.ts';
 import { zhName } from './names.ts';
@@ -98,15 +98,7 @@ export async function approachWithWaterRecovery(
   checkCurrent();
 }
 
-/**
- * 踩水:人泡在水里、脚下没托住(或头已经没进水里)时按住跳,除非寻路器正照着路点走。
- * 原版不按跳就往下沉。寻路器松开所有键的三种时候人都会沉:到站 fullStop、还在算路、
- * 停下来挖或放这个路点要动的方块(水下挖头顶的方块,一沉就够不着了)。
- * 以下情况不踩:坐着船;在挖脚下的方块;这一步的目标在水下(holdTreadWater)。
- *
- * 寻路器走水路时上游一律按跳,往下的路点永远下不去;下一个路点比脚低时这里把跳松开。
- * 这个监听要装在寻路器之后,同一个物理刻里后跑的那一个说了算。
- */
+/** An underwater target can keep its depth while a skill stops to interact. */
 const treadHolds = new WeakMap<object, Map<symbol, Cell>>();
 
 /**
@@ -129,37 +121,62 @@ function targetSubmerged(bot: Bot): boolean {
   return false;
 }
 
-export function installTreadWater(bot: Bot): void {
+export function installTreadWater(bot: Bot, options?: {
+  passiveAscent(): boolean; isEnvironmentOwner(): boolean;
+}): () => void {
   let path: Array<{ y: number; toBreak?: unknown[]; toPlace?: unknown[] }> = [];
   let treading = false;
-  bot.on('path_update', (r: { path: typeof path }) => { path = r.path; });
-  bot.on('goal_reached', () => { path = []; });
-  bot.on('path_reset', () => { path = []; });
-  bot.on('physicsTick', () => {
+  let ascentUntil = 0;
+  const update = (r: { path: typeof path }) => { path = r.path; };
+  const clear = () => { path = []; };
+  const stopAscent = () => {
+    if (treading && !options?.isEnvironmentOwner()) bot.setControlState('jump', false);
+    treading = false;
+  };
+  const tick = () => {
     if (!bot.entity) return;
-    const wet = bodyInWater(bot);
+    const head = bot.blockAt(bot.entity.position.offset(0, 1, 0));
+    const headWet = head != null && WATER_BLOCKS.has(head.name);
+    const wet = headWet || bodyInWater(bot);
+    const moving = bot.pathfinder?.isMoving() || Boolean(bot.pathfinder?.goal);
     const next = path[0];
-    const walking = bot.pathfinder?.isMoving() && next !== undefined
-      && !(next.toBreak?.length || next.toPlace?.length);
-    if (wet && walking) {
+    if (options?.isEnvironmentOwner()) {
       treading = false;
-      if (next.y < Math.floor(bot.entity.position.y)) bot.setControlState('jump', false);
       return;
     }
-    const below = bot.blockAt(bot.entity.position.offset(0, -0.5, 0));
-    const afloat = wet && (headInWater(bot) || below?.boundingBox !== 'block');
+    if (!wet || bot.entity.onGround) ascentUntil = 0;
+    if (moving) {
+      const descending = next && !next.toBreak?.length && !next.toPlace?.length
+        && next.y < Math.floor(bot.entity.position.y);
+      // The pathfinder requests jump on every wet movement tick, including descending waypoints.
+      if (wet && descending) bot.setControlState('jump', false);
+      treading = false;
+      return;
+    }
     const riding = (bot as unknown as { vehicle: unknown }).vehicle != null;
-    const dig = bot.targetDigBlock;
-    const digBelow = dig != null && dig.position.y < Math.floor(bot.entity.position.y);
-    const want = afloat && !riding && !digBelow && !targetSubmerged(bot);
-    if (want) {
+    if (!headWet || bot.entity.onGround || riding || bot.targetDigBlock || targetSubmerged(bot)
+      || options?.passiveAscent() === false) {
+      stopAscent();
+      return;
+    }
+    const now = Date.now();
+    if (ascentUntil === 0) ascentUntil = now + 1_500;
+    if (now < ascentUntil) {
       bot.setControlState('jump', true);
       treading = true;
-    } else if (treading) {
-      bot.setControlState('jump', false);
-      treading = false;
-    }
-  });
+    } else stopAscent();
+  };
+  bot.on('path_update', update);
+  bot.on('goal_reached', clear);
+  bot.on('path_reset', clear);
+  bot.on('physicsTick', tick);
+  return () => {
+    stopAscent();
+    bot.off('path_update', update);
+    bot.off('goal_reached', clear);
+    bot.off('path_reset', clear);
+    bot.off('physicsTick', tick);
+  };
 }
 
 /** 单次寻路上限；超时按不可达处理。 */
@@ -176,6 +193,9 @@ export const GOTO_WORK_STALL_MS = 25_000;
 export const GOTO_STALL_EPS = 1;
 /** 净位移超过此格数也视为进展，允许绕路；按净位移而非累计路程判断。 */
 export const GOTO_STALL_MOVE = 8;
+/** A verified wet path uses a short stall window before attempting bank recovery. */
+const WET_STALL_MS = 2_400;
+const WET_STALL_MOVE = 0.65;
 /**
  * 这一段里净位移没超过这么多 = 人根本没挪过窝,不是"绕远路没更近"。
  *
@@ -535,6 +555,10 @@ export class Wedged extends Error {
   constructor(readonly stall: Stall) { super('钉在原地'); }
 }
 
+export class WetTravelStall extends SkillBlocked {
+  constructor() { super('水路没有推进，已停止这段寻路'); }
+}
+
 /**
  * 寻路卡住时释放控制键，再跳跃、后退和侧移解卡。
  * 必须先撤寻路目标，避免寻路器逐 tick 覆盖控制键。
@@ -602,6 +626,7 @@ export async function gotoGoal(
 export async function gotoGoalOnce(bot: Bot, goal: InstanceType<typeof goals.Goal>, ctx: SkillContext): Promise<void> {
   let done = false;
   let timedOut = false;
+  let wetStall = false;
   let stalled: Stall | null = null;
   /** 钉住的那一档抛 `Wedged` 交给外层解卡;绕远路那一档照实受阻 */
   const stallError = (s: Stall): Error => (s.wedged ? new Wedged(s) : stallBlocked(bot, s));
@@ -623,6 +648,7 @@ export async function gotoGoalOnce(bot: Bot, goal: InstanceType<typeof goals.Goa
     // 上一次看到"正在挖/搭"的时刻:两段挖之间 isMining 会闪断一拍,
     // 不留观察期的话攒了一阵的账龄会把 10s 闸当场引爆
     let lastWorkAt = 0;
+    let wetStart: { x: number; z: number; best: number; at: number } | null = null;
     while (!done) {
       // 中止由发起方撤销目标；watchdog 仅处理 deadline 与原地打转。
       if (ctx.aborted()) return;
@@ -638,6 +664,19 @@ export async function gotoGoalOnce(bot: Bot, goal: InstanceType<typeof goals.Goa
       // 挖穿一格、搭一段路的时候人本来就该站着不动:钟走慢档,不按 10 秒计——
       // 但不能停走(见 GOTO_WORK_STALL_MS:挖-放振荡全程都算"在干活")
       const working = Boolean(bot.pathfinder?.isMining?.() || bot.pathfinder?.isBuilding?.());
+      const wet = !working && !ctx.escape.waterRoute && Boolean(ctx.swimToBank) && now - lastWorkAt > 4_000
+        && bot.pathfinder.goal === goal
+        && wetApproachPosition(bot, ctx) !== null;
+      if (!wet) wetStart = null;
+      else if (!wetStart || Math.hypot(here.x - wetStart.x, here.z - wetStart.z) >= WET_STALL_MOVE
+        || dist <= wetStart.best - WET_STALL_MOVE) {
+        wetStart = { x: here.x, z: here.z, best: dist, at: now };
+      } else if (now - wetStart.at >= WET_STALL_MS) {
+        wetStall = true;
+        writeStallProbe(bot, ctx, goal, 'wet-stall');
+        dropGoal(bot, 'task', '水路零推进', ctx.diag);
+        return;
+      }
       // 还在挪窝就不算卡住:绕远路时直线距离可以一直不降,人却一路在走
       const moved = Math.hypot(here.x - bestPos.x, here.y - bestPos.y, here.z - bestPos.z);
       wander = Math.max(wander, moved);
@@ -675,9 +714,9 @@ export async function gotoGoalOnce(bot: Bot, goal: InstanceType<typeof goals.Goa
         // A* 在 thinkTimeout 内没算到目标时,寻路器手里有一段朝目标最好的路且正照着走,
         // goto 却当场 reject。等这一段走完,从新位置再算下一段;零推进和总时限归上面的看门狗
         if ((err as Error).name !== 'Timeout') throw err;
-        while (!stalled && !timedOut && !ctx.aborted()
+        while (!stalled && !wetStall && !timedOut && !ctx.aborted()
           && bot.pathfinder.goal === goal && bot.pathfinder.isMoving()) await sleep(200);
-        if (stalled || timedOut || ctx.aborted() || bot.pathfinder.goal !== goal) throw err;
+        if (stalled || wetStall || timedOut || ctx.aborted() || bot.pathfinder.goal !== goal) throw err;
       }
     }
   } catch (err) {
@@ -694,6 +733,7 @@ export async function gotoGoalOnce(bot: Bot, goal: InstanceType<typeof goals.Goa
             + '服务端未确认;已取消这段路径',
       );
     }
+    if (wetStall) throw new WetTravelStall();
     if (stalled) throw stallError(stalled);
     if (timedOut) throw new SkillBlocked(`走不过去: 走了 ${Math.round(GOTO_DEADLINE_MS / 1000)} 秒还没到`);
     throw new SkillBlocked(`走不过去: ${zhErrorText((err as Error).message)}`);
@@ -710,6 +750,7 @@ export async function gotoGoalOnce(bot: Bot, goal: InstanceType<typeof goals.Goa
     );
   }
   // 撤目标之后 goto 也可能是 resolve 而不是 reject,两条路都要认这份卡住
+  if (wetStall) throw new WetTravelStall();
   if (stalled) throw stallError(stalled);
   // 半砖等位置需同时检查 floored 坐标及其上方一格，与寻路库判据一致。
   // isEnd 类型声明为 Move，但实现只读取 x/y/z。
@@ -723,7 +764,7 @@ export async function gotoGoalOnce(bot: Bot, goal: InstanceType<typeof goals.Goa
 
 /** 看门狗跳闸时记录控制、寻路与持有权的结构化快照；只进诊断日志，不进回执。 */
 export function writeStallProbe(
-  bot: Bot, ctx: SkillContext, goal: InstanceType<typeof goals.Goal>, trip: 'stall' | 'timeout',
+  bot: Bot, ctx: SkillContext, goal: InstanceType<typeof goals.Goal>, trip: 'stall' | 'timeout' | 'wet-stall',
 ): void {
   const diag = ctx.diag;
   if (!diag) return;
