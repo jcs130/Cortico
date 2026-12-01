@@ -11,8 +11,8 @@ import { hasRole, textOf } from 'cortico/protocol/open-responses/context-helpers
  *    一个窗口只说一次,交接清空上文后再出现重念,热重启不重念;脱敏期(无 senderKey)
  *    整条静默降级。没档案且互动过门槛的,每个交接窗口报一次 id(至多三个窗口)
  *    ——senderKey 不进归一化正文,这是梦拿到立档主键的唯一通路。
- *  - 主动取档 `recall_viewer`:按 id 交回整份档案;按名字对本场见过的人与档案首行。
- *    唤起只带首行、弹幕正文不带 id,这是她拿到整份印象的路。
+ *  - 主动取档 `recall_viewer`:按 id 或名字取档;长档案只显示开头和最近记录。
+ *    唤起只带首行、弹幕正文不带 id,这是主动查询档案的入口。
  *  - 前缀卫生:前缀树里 viewers/ 折叠为计数(handoffs/ 的折叠与交接笔记本身在 Cormini);list_files 指定目录时全量。
  *  - 笔记写入后尝试提交工作区 Git 历史；提交失败时文件写入仍保留。
  *    `git_log`/`git_show` 让她自己读得到这份历史,覆写缩水时回执点名丢的小节。
@@ -82,6 +82,7 @@ const LIMITED_VIEWER_RECALL_TOKENS = 2445;
 const ENROLL_NUDGE_WINDOWS = 3;
 /** recall_viewer 按名字多命中时列出的条数上限 */
 const RECALL_LIST_MAX = 12;
+const RECALL_VIEWER_MAX_CHARS = 6500;
 const CONTACT_RECALL_LIMIT = 3;
 /** 摘要指纹跨热重启保存；全新 session 开场时清空。 */
 const VIEWER_RECALL_STATE_KEY = 'cortiv.viewerRecallDigests';
@@ -294,7 +295,8 @@ const RECALL_VIEWER_DECL: Omit<ToolDef, 'handler'> = {
   description:
     'Look someone up in your viewer files by numeric id or by name. '
     + 'The [memory] line you get when a person first shows up is only the first line of their file; '
-    + 'this returns the whole file when the id is given or the name matches exactly one file. '
+    + 'this returns the profile when the id is given or the name matches exactly one file. '
+    + 'Long files show the opening and latest records, with a read_file line range for the intervening history. '
     + 'A name search also covers people seen this session who have no file yet and gives their id. '
     + 'The optional source restricts viewer files. Exact queries can also find operator-confirmed historical identities.',
   tags: ['read'],
@@ -665,7 +667,7 @@ export class CortiV extends Cormini {
   /**
    * 按 id 或名字取档。唤起只带档案首行,弹幕正文不带 id——交接清空上文后她手里往往
    * 只剩一个名字。名字对两处:本场见过的人(viewerNames)与每份档案的首行(约定写着
-   * 「昵称(id)」)。id 命中或名字唯一命中一份档案时整份交回,直播里省一个来回。
+   * 「昵称(id)」)。长档案保留头部和近期记录，可按行查历史。
    */
   private recallTool(): ToolDef {
     return {
@@ -680,20 +682,54 @@ export class CortiV extends Cormini {
     if (!id && !name) return '[缺参数] 给 id 或 name 其中一个。';
     const identity = this.identityContacts.lookup(id || name, source, Boolean(id));
     const filesAndIdentity = (detail: string) => [identity, detail].filter(Boolean).join('\n\n');
+    const budget = RECALL_VIEWER_MAX_CHARS - (identity ? identity.length + 2 : 0);
     const profiles = this.viewerProfiles(source);
     const seenAs = (source: string, key: string): string => {
       const n = this.viewerNames.get(`${source}/${key}`);
       return n ? `(本场叫「${n}」)` : '';
     };
-    const whole = (p: ViewerProfile): string => `${p.path}${seenAs(p.source, p.key)}\n${p.content.trimEnd()}`;
+    const preview = (p: ViewerProfile, available: number): string => {
+      const heading = `${p.path}${seenAs(p.source, p.key).slice(0, 160)}`;
+      const body = p.content.trimEnd();
+      const full = `${heading}\n${body}`;
+      if (full.length <= available) return full;
+
+      const room = available - heading.length - JSON.stringify(p.path).length - 180;
+      if (room <= 0) return heading.slice(0, available);
+      const headEnd = Math.min(1200, Math.floor(room / 3));
+      const headBreak = body.lastIndexOf('\n', headEnd);
+      const head = body.slice(0, headBreak < 0 ? headEnd : headBreak).replace(/[\uD800-\uDBFF]$/u, '');
+      const tailStart = body.length - (room - head.length);
+      const tailBreak = body.indexOf('\n', tailStart);
+      const start = tailBreak < 0 ? tailStart : tailBreak + 1;
+      const tail = body.slice(start).replace(/^[\uDC00-\uDFFF]/u, '');
+      const offset = head.split('\n').length + Number(headBreak >= 0);
+      const last = body.slice(0, start).split('\n').length;
+      let limit = 0;
+      let length = 0;
+      for (const line of body.split('\n').slice(offset - 1, Math.min(last, offset + 19))) {
+        if (length + line.length + 12 > 4200) break;
+        length += line.length + 12;
+        limit++;
+      }
+      const continuation = limit > 0
+        ? `分段用 read_file(${JSON.stringify({ path: p.path, offset, limit })})。`
+        : `第 ${offset} 行过长，请在工作区原文件查看该行。`;
+      return `${heading}\n${head}\n…历史折叠（第 ${offset}–${last} 行，含跨界的部分行）。${continuation}\n${tail}`;
+    };
     if (id) {
       const hits = profiles.filter((p) => p.key === id);
-      if (hits.length > 0) return filesAndIdentity(hits.map(whole).join('\n\n'));
+      if (hits.length > 0) {
+        const shown = hits.slice(0, RECALL_LIST_MAX);
+        const more = hits.length > shown.length ? `\n…另有 ${hits.length - shown.length} 份同编号档案，请按来源或名字核对。` : '';
+        const share = Math.floor((budget - more.length + 2) / shown.length) - 2;
+        return filesAndIdentity(shown.map(p => preview(p, share)).join('\n\n') + more);
+      }
       const seen = [...this.viewerNames].find(([k]) => source ? k === `${source}/${id}` : k.endsWith(`/${id}`));
-      if (identity) return filesAndIdentity(seen ? `本场见过当前来源中的 id ${id}。` : '');
+      if (identity) return filesAndIdentity(seen ? `本场见过当前来源中的 id ${id.slice(0, 200)}。` : '');
       return seen
-        ? `id ${id} 还没有档案;本场见过,叫「${seen[1]}」。`
-        : `没有 id ${id} 的档案,本场也没见过这个 id。`;
+        ? `id ${id.slice(0, 200)} 还没有档案;本场见过,叫「${seen[1].slice(0, 200)}」。`
+        : `没有 id ${id.slice(0, 200)} 的档案,本场也没见过这个 id。`;
     }
     // 名字对本场名字表与档案首行两处;本场改了名的人首行还是旧名,靠名字表对回那份档案。
     const needle = name.toLowerCase();
@@ -709,16 +745,16 @@ export class CortiV extends Cormini {
       .map(([k, n]) => `- id ${k.slice(k.indexOf('/') + 1)}「${n}」本场见过,还没有档案。`);
     if (files.length === 0 && live.length === 0) {
       if (identity) return identity;
-      return `没找到叫「${name}」的人:本场没见过这个名字,档案首行里也没有。名字可能改过——他这一场说过话的话,[memory] 行里给过 id。`;
+      return `没找到叫「${name.slice(0, 200)}」的人:本场没见过这个名字,档案首行里也没有。名字可能改过——他这一场说过话的话,[memory] 行里给过 id。`;
     }
-    if (files.length === 1 && live.length === 0) return filesAndIdentity(whole(files[0]));
+    if (files.length === 1 && live.length === 0) return filesAndIdentity(preview(files[0], budget));
     const items = [
       ...files.map((p) => `- ${p.path}${seenAs(p.source, p.key)} — ${p.summary}`),
       ...live,
     ];
-    const lines = [`找到 ${items.length} 个:`, ...items.slice(0, RECALL_LIST_MAX)];
+    const lines = [`找到 ${items.length} 个:`, ...items.slice(0, RECALL_LIST_MAX).map(item => item.length <= 440 ? item : `${item.slice(0, 439)}…`)];
     if (items.length > RECALL_LIST_MAX) lines.push(`…还有 ${items.length - RECALL_LIST_MAX} 个没列;名字给得更完整一点。`);
-    if (files.length > 0) lines.push('要整份档案,用 id 再调一次。');
+    if (files.length > 0) lines.push('要查一人的档案,用 id 再调一次。');
     return filesAndIdentity(lines.join('\n'));
   }
 

@@ -37,7 +37,7 @@ Memory 使用工作区文件，由 [Persona](persona/persona.ts) 管理。
 |---|---|
 | 观众档案 | `viewers/<来源>/<数字ID>.md`，首行为摘要。同一 `senderKey` 在当前上下文窗口首次出现时，档案首行与外部事件同批注入。交接清除已唤起记录，热重启保留；没有稳定身份键的事件不触发档案召回。后台整理追加档案时同时更新首行摘要。 |
 | 工作区工具 | 基类提供 `read_file`（支持行区间；兜底：不给区间时超过 `(1 - softRatio) × maxTokens` 字符只交回开头）、`write_file`、`edit_file`、`append_file`、`delete_file`、`move_file`（移动文件或文件夹；兜底：还能把一段行剪到另一份文件）、`list_files`、`glob_files`（两者都带大小和修改日期）、`grep_files`；另外提供 `git_log`、`git_show`、`recall_viewer`。文件修改成功后尝试提交工作区 Git，使用 Persona 署名；提交失败保留已写文件并报告错误。 |
-| 主动召回 | `recall_viewer` 按 id 读取完整档案；按名字查询当前已知观众与档案首行，唯一匹配时返回全文，无档案时返回已知 id。自动召回只提供首行；事件正文不附加身份 id。 |
+| 主动召回 | `recall_viewer` 按 id 或名字查档，可指定来源。长档案保留头部和最近记录，折叠历史给出适合续读的行区间。人工核验的通讯录以及没有档案的已知 id 仍可查询。自动召回只提供首行，事件正文不附加身份 id。 |
 | 目录列表 | 前缀将 `viewers/` 与 `handoffs/` 显示为文件计数。`list_files` 指定目录时列出全部条目；默认列表的各子目录最多展示十项并统计其余条目。前缀提示使用 `recall_viewer` 读取档案。 |
 | 上下文阈值 | 批末估算 token 超过 `context.maxTokens * context.softRatio` 时，首次注入记录提醒；提醒后再次在批末超过阈值才请求交接。交接后复位提醒状态。Core 另按模型 token 上限执行强制交接。 |
 | 后台整理 | 交接把快照排入串行 `dream` 队列，继续执行基类交接。基类写交接笔记并返回空 tail。后台使用相同档位模型，更新观众档案和场次笔记。正文保存在工作区和 fork 记录，旧快照的时间、游标通过 `memory.reference` 日志记录。整理完成时没有新对话投递。 |
