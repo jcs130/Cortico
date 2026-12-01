@@ -689,6 +689,8 @@ export interface TaskReport {
   /** cancelled 表示被叫停、顶替或停机取消，未经过正常 finish 的任务终态。 */
   kind: 'done' | 'partial' | 'blocked' | 'superseded' | 'reflex' | 'cancelled';
   text: string;
+  /** First native failure in a blocked batch, for compact recovery cues. */
+  blockingReason?: string;
   /** 这条汇报说的是哪个任务;反射不属于任何任务,没有 */
   taskId?: number;
   /** 这条汇报已经讲明了掉血的来由;World 据此不再复述一遍掉血播报 */
@@ -3149,6 +3151,7 @@ export class Executor {
       text: `${headline ?? ''}${span()}${label()}:${listOf(blockedSteps.map(renderBlocked))}${halfDone}${doneSoFar}${nothingToDo}${scene}`
         + `${bagDue ? bagNow(bot) : ''}`,
       taskId: id,
+      blockingReason: task.stepLog.find((step) => step.outcome === 'fail')?.why ?? undefined,
     });
   }
 
