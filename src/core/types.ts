@@ -1253,6 +1253,8 @@ export interface CoreConfig {
   language?: Language;
   /** 以端点名为键的共享模型服务配置。 */
   providers: Record<string, LLMProviderEntry>;
+  /** Optional deployment allowlist of shared endpoint names; read at startup. */
+  providerCatalog?: string[];
   /** providers 中的端点名；新模型调用读取当前值。 */
   activeProvider: string;
   /** provider 配置格式版本，保存配置时写入。 */

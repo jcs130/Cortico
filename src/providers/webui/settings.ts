@@ -128,6 +128,7 @@ export class ProviderSettings {
   }
 
   save(name: string, entry: LLMProviderEntry, language: Language = 'zh'): void {
+    if (this.config.providerCatalog && !this.config.providerCatalog.includes(name)) throw new Error(text(language).unknownInstance);
     const module = this.module(entry.kind);
     const prior = this.config.providers[name];
     if (prior && prior.kind !== entry.kind && this.modules.some((m) => m.id === prior.kind))

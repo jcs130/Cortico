@@ -102,6 +102,29 @@ function writeGlobalProvider(providersDir: string, name: string, json: unknown):
 }
 
 describe('共享端点表', () => {
+  it('only loads a deployment-scoped endpoint catalog before parsing shared directories', () => {
+    const { deployDir } = makeDirs();
+    const providersDir = join(deployDir, 'shared');
+    writeGlobalProvider(providersDir, 'local', { kind: 'openai-responses-compat', baseUrl: 'https://local.test' });
+    writeGlobalProvider(providersDir, 'legacy', { kind: 'old', baseUrl: 'https://legacy.test' });
+    writeFileSync(join(providersDir, 'legacy', 'config.json'), 'invalid JSON', 'utf8');
+    const file = join(deployDir, 'config.json');
+    const load = () => loadDeployment<TestConfig>({ defaults: providerDefaults }, deployDir, deployDir, deployDir, providersDir).config;
+    writeFileSync(file, JSON.stringify({ activeProvider: 'local', providerCatalog: ['local'] }));
+    expect(Object.keys(load().providers)).toEqual(['local']);
+    expect(load().activeProvider).toBe('local');
+    expect(readFileSync(join(providersDir, 'legacy', 'config.json'), 'utf8')).toBe('invalid JSON');
+    writeFileSync(file, JSON.stringify({ activeProvider: 'cloud', providerCatalog: ['local'] }));
+    expect(load).toThrow(/must include the active provider/);
+    writeFileSync(file, JSON.stringify({ activeProvider: 'missing', providerCatalog: ['missing'] }));
+    expect(load).toThrow(/Missing providerCatalog endpoint: missing/);
+    writeFileSync(file, JSON.stringify({ providerCatalog: null }));
+    expect(load).toThrow(/distinct endpoint names/);
+    writeFileSync(file, JSON.stringify({ providerCatalog: ['local', 'LOCAL'] }));
+    expect(load).toThrow(/distinct endpoint names/);
+    writeFileSync(file, '{}');
+    expect(load).toThrow(/legacy/);
+  });
   it('共享端点覆盖代码默认值,忽略部署 config.json 的 providers 段', () => {
     const { deployDir } = makeDirs();
     const providersDir = mkdtempSync(join(tmpdir(), 'deploy-prov-'));

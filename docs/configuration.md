@@ -24,6 +24,7 @@
 | `displayName` | `Cortico Bot` | WebUI 标题与控制台消息的 bot 名称 |
 | `timezone` | 本机时区 | 时间戳与时刻表用的时区(IANA 名,如 `Asia/Shanghai`) |
 | `providers` | 空表 | 共享端点配置,从部署根 `providers/` 读取(见 [providers.md](providers.md)) |
+| `providerCatalog` | 省略 | 启动时加载的共享端点名列表。设置后 WebUI 也使用此范围，列表必须包含当前端点。 |
 | `activeProvider` | 空字符串 | 当前端点 |
 | `web.port` | `7777` | WebUI 端口;三个参考 bot 各自改成 7777 / 7788 / 7789 |
 | `web.host` | `127.0.0.1` | WebUI 监听地址;`0.0.0.0` 或 `::` 监听所有网卡。`--host=` 覆盖本次运行 |

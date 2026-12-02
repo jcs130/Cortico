@@ -5,7 +5,8 @@
  */
 import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
-import type { CoreConfig, LLMProviderEntry } from './core/types.ts';
+import type { CoreConfig } from './core/types.ts';
+import { providerCatalogNames, readSharedProviderCatalog } from './providers/catalog.ts';
 import { deepMerge, type LoadedConfig } from './core/config.ts';
 import { secretReader } from './core/secrets.ts';
 import { readTextFile } from './core/util.ts';
@@ -85,25 +86,6 @@ export interface DeploymentSource<C extends CoreConfig> {
 }
 
 /**
- * 读取 <部署根>/providers/<端点名>/config.json，供同一部署根下的部署共享。
- * 同名条目覆盖 Core 默认端点；目录内的密钥与其他状态由 provider 管理。
- */
-function globalProviders(providersDir: string): Record<string, LLMProviderEntry> {
-  if (!existsSync(providersDir)) return {};
-  const table: Record<string, LLMProviderEntry> = {};
-  for (const name of readdirSync(providersDir)) {
-    const file = resolve(providersDir, name, 'config.json');
-    if (!existsSync(file)) continue;
-    try {
-      table[name] = JSON.parse(readTextFile(file)) as LLMProviderEntry;
-    } catch (err) {
-      throw new Error(`${file} 解析失败:${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-  return table;
-}
-
-/**
  * 代码包在 worlds/<id>/config.json 提供 World 配置覆盖；部署 config.json 可继续覆盖。
  * 路径、设备与端口等本机配置由部署提供。
  */
@@ -147,13 +129,26 @@ export function loadDeployment<C extends CoreConfig>(
   // 部署文件不能覆盖共享端点表。
   delete raw.providers;
   // source.defaults() 已包含各所有者默认值，后续层依次覆盖。
+  const defaults = source.defaults();
+  const names = providerCatalogNames(raw.providerCatalog === undefined ? defaults.providerCatalog : raw.providerCatalog);
+  const shared = readSharedProviderCatalog(providers, names);
   const config = deepMerge(
     deepMerge(
-      deepMerge(source.defaults(), packageWorldOverrides(resolve(pkgDir)) as Partial<C>),
-      { providers: globalProviders(providers) } as Partial<C>,
+      deepMerge(defaults, packageWorldOverrides(resolve(pkgDir)) as Partial<C>),
+      { providers: shared } as Partial<C>,
     ),
     raw,
   );
+
+  if (names) {
+    config.providerCatalog = names;
+    if (config.activeProvider && !names.includes(config.activeProvider))
+      throw new Error('providerCatalog must include the active provider');
+    for (const name of names) {
+      if (!Object.hasOwn(shared, name)) throw new Error('Missing providerCatalog endpoint: ' + name);
+    }
+    config.providers = Object.fromEntries(names.map(name => [name, config.providers[name]!]));
+  }
 
   const abs = (p: string): string => (isAbsolute(p) ? p : resolve(dir, p));
   return {
