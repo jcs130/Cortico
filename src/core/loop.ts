@@ -1,4 +1,5 @@
 import { message, record, functionCall, functionResult, responseRecords, withText, type ContextRecord, type Item } from '../protocol/open-responses/context.ts';
+import { toolArgumentsCorrection } from './generated-tool-arguments.ts';
 import { hasRole, textOf, withoutPastReasoning, responseRequest, usageCounters } from '../protocol/open-responses/context-helpers.ts';
 import type { StreamEvent } from '../protocol/open-responses/index.ts';
 import { GenerationError, toolGenerationRejection, type ResponseClient, type TokenMeters } from './generation.ts';
@@ -1212,6 +1213,7 @@ export class MainLoop {
     let resubmits = 0;
     let repairContext: ContextRecord | undefined;
     const repairedTools = new Set<string>();
+    let usedArgumentCorrection = false;
 
     for (let round = 1; ; round++) {
       if (!this.active(generation)) return;
@@ -1397,6 +1399,7 @@ export class MainLoop {
         this.noteStallsRecovered();
         consecutiveFailures = 0;
       } catch (e) {
+        const rejectedArguments = e instanceof GenerationError ? e.toolArgumentFailure : undefined;
         if (flight.controller.signal.aborted) {
           this.recordFailedUsage(e, usage);
           if (!this.active(generation) || flight.abortReason === 'shutdown') {
@@ -1410,7 +1413,7 @@ export class MainLoop {
           if (interrupted && e instanceof GenerationError && e.partial) {
             // 已外化的部分输出保存；提前执行的调用使用真实结果，其余调用不执行。
             this.noteOpening(outbound, null);
-            await this.recordAbortedStream(responseRecords(e.partial, e.origin), eager, generation, NOT_EXECUTED_INTERRUPTED);
+            await this.recordAbortedStream(responseRecords(e.partial, e.origin), eager, generation, NOT_EXECUTED_INTERRUPTED, Boolean(rejectedArguments));
             if (!this.active(generation)) return;
           }
           this.tapAbort(tap, interrupted ? ABORT_INTERRUPTED : ABORT_PREEMPTED);
@@ -1420,10 +1423,12 @@ export class MainLoop {
           return;
         }
         this.recordFailedUsage(e, usage);
+        const priorAction = Boolean(rejectedArguments && e instanceof GenerationError && e.partial?.output.some(item =>
+          item.type === 'function_call' && eager?.has(item.call_id)));
         if (tap && e instanceof GenerationError && e.partial) {
           // 已向外发送的部分输出必须保存；已执行的工具调用使用真实结果配对。
           this.noteOpening(outbound, null);
-          await this.recordAbortedStream(responseRecords(e.partial, e.origin), eager, generation);
+          await this.recordAbortedStream(responseRecords(e.partial, e.origin), eager, generation, undefined, Boolean(rejectedArguments));
           if (!this.active(generation)) {
             this.tapAbort(tap, ABORT_SHUTDOWN);
             return;
@@ -1434,6 +1439,20 @@ export class MainLoop {
         // 重试前重新接收已就绪事件，否则随下一批投递。
         for (const event of queuedEvents) {
           bus.push({ event }, { trigger: 'flush' });
+        }
+        if (rejectedArguments) {
+          const correction = !usedArgumentCorrection && !priorAction && round < caps.hard
+            ? toolArgumentsCorrection(rejectedArguments, schemas) : undefined;
+          log.warn('模型生成的工具参数未通过声明校验', { ...rejectedArguments, correctiveRequest: Boolean(correction) });
+          noteRound('generated-arguments-rejected', { correctiveRequest: Boolean(correction) });
+          if (correction) {
+            usedArgumentCorrection = true;
+            repairContext = message('developer', correction, { ephemeral: true, toolGenerationRepair: true });
+            this.takeReadyBeforeRequest = true;
+            continue;
+          }
+          this.finishTurn();
+          return;
         }
         const rejection = e instanceof GenerationError ? toolGenerationRejection(e) : null;
         // 上游报告输入超限时，不记入连续失败，结束本批后交接。
@@ -1673,11 +1692,15 @@ export class MainLoop {
     eager: EagerDispatch | null,
     generation: number,
     notExecuted = NOT_EXECUTED_STREAM_ABORTED,
+    generatedArgumentsRejected = false,
   ): Promise<void> {
     if (!this.active(generation)) return;
     const { session } = this.d;
     // 断流的 partial 里同样丢保留帧调用:不落库,也不补机械回执
     partial = this.dropReservedCalls(partial);
+    if (generatedArgumentsRejected) {
+      partial = partial.filter(({ item }) => item.type === 'message' || (item.type === 'function_call' && eager?.has(item.call_id)));
+    }
     const calls = partial.flatMap(entry => entry.item.type === 'function_call' ? [entry.item] : []);
     this.pendingToolCalls = new Set(calls.map((call) => call.call_id));
     for (const entry of partial) session.append(entry);

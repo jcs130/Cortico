@@ -56,7 +56,9 @@ export class AttachmentFallback extends BaseProvider {
         generation = await this.inner.respond(request, { ...options, context: withoutAttachments(context, sent) });
       } catch (retry) {
         if (!(retry instanceof GenerationError)) throw retry;
-        throw new GenerationError(retry.message, [...error.attempts, ...retry.attempts], retry.partial, retry.origin, retry.status, retry.body, { cause: retry.cause });
+        throw new GenerationError(retry.message, [...error.attempts, ...retry.attempts], retry.partial, retry.origin, retry.status, retry.body, {
+          cause: retry.cause, toolArgumentFailure: retry.toolArgumentFailure,
+        });
       }
       for (const handle of sent) this.refused.add(handle);
       this.options.log.warn('Model service rejected a request with attachments; sent again without them', { status: error.status, attachments: [...sent] });
@@ -65,7 +67,7 @@ export class AttachmentFallback extends BaseProvider {
   }
 
   private retried(error: GenerationError): boolean {
-    return REFUSED.has(error.status) && (error.status === 413 || !this.options.contextOverflow(error));
+    return !error.toolArgumentFailure && REFUSED.has(error.status) && (error.status === 413 || !this.options.contextOverflow(error));
   }
 
   /** The attachments the client sends with a request built from `context`. */

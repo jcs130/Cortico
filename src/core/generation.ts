@@ -2,6 +2,7 @@ import type { QuoteTime } from '../providers/pricebook.ts';
 import type { ModelSpec } from './types.ts';
 import type { Request, Response, StreamEvent, Usage } from '../protocol/open-responses/index.ts';
 import type { ContextRecord, ItemOrigin } from '../protocol/open-responses/context.ts';
+import { GENERATED_TOOL_ARGUMENTS_ERROR, type GeneratedToolArgumentsFailure } from './generated-tool-arguments.ts';
 
 /** Missing meters remain null. Native details are retained for future reconciliation. */
 export interface TokenMeters {
@@ -101,10 +102,21 @@ export interface ResponseClient {
   bind?(): ResponseClient;
 }
 export class GenerationError extends Error {
-  constructor(message: string, readonly attempts: ProviderAttempt[], readonly partial: Response | null,
-    readonly origin: ItemOrigin, readonly status = 0, readonly body = '', options?: ErrorOptions) {
-    super(message, options);
+  readonly body: string;
+  readonly partial: Response | null;
+  readonly toolArgumentFailure?: GeneratedToolArgumentsFailure;
+
+  constructor(message: string, readonly attempts: ProviderAttempt[], partial: Response | null,
+    readonly origin: ItemOrigin, readonly status = 0, body = '',
+    options?: ErrorOptions & { toolArgumentFailure?: GeneratedToolArgumentsFailure }) {
+    const failure = options?.toolArgumentFailure;
+    super(failure ? GENERATED_TOOL_ARGUMENTS_ERROR : message, failure ? undefined : options);
     this.name = 'GenerationError';
+    this.toolArgumentFailure = failure;
+    this.body = failure ? '' : body;
+    this.partial = failure && partial?.error
+      ? { ...partial, error: { code: 'server_error', message: GENERATED_TOOL_ARGUMENTS_ERROR } }
+      : partial;
   }
 }
 export interface ToolGenerationRejection {

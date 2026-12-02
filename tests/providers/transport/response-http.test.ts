@@ -10,6 +10,8 @@ import type { Logger, ModelSpec, ToolSchema } from '../../../src/core/types.ts';
 import { nullLogger } from '../../../src/core/util.ts';
 import { GenerationError } from '../../../src/core/generation.ts';
 import { ResponsesProvider } from '../../../src/providers/openai-responses-compat/native.ts';
+import { createResponse } from '../../../src/protocol/open-responses/index.ts';
+import { readGeneratedToolArgumentsFailure } from '../../../src/providers/transport/errors.ts';
 
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
@@ -22,6 +24,25 @@ class Fixture extends OpenAIHttpClient {
 }
 const ok = () => new Response(JSON.stringify({ id: 'r1', model: 'test', choices: [{ index: 0, message: { content: 'ready' }, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 2 } }));
 
+describe('generated argument failure evidence', () => {
+  const metadata = { tool_name: 'touch', instance_path: ['value'], keyword: 'maximum' };
+  it.each([ { origin: 'generated_output' }, { kind: 'arguments_schema' } ])(
+    'accepts one structured discriminator with diagnostic fields (%j)', discriminator => {
+      expect(readGeneratedToolArgumentsFailure(JSON.stringify({ error: { ...metadata, ...discriminator } })))
+        .toEqual({ toolName: 'touch', instancePath: ['value'], keyword: 'maximum' });
+    });
+
+  it.each([
+    { ...metadata, origin: 'request_validation', kind: 'arguments_schema' },
+    { ...metadata, origin: 'generated_output', kind: 'provider_timeout' },
+    { origin: 'generated_output', body: 'upstream only' },
+    { origin: 'generated_output', tool_name: 'unsafe\nname', instance_path: ['bad\npath'], keyword: 'inject' },
+    { ...metadata },
+  ])('leaves other failures on their normal path (%j)', error => {
+    expect(readGeneratedToolArgumentsFailure(JSON.stringify({ error }))).toBeUndefined();
+  });
+});
+
 it('retains a failed streamed tool diagnostic for the caller after one wire attempt', async () => {
   const message = 'Tool diagnostics ' + JSON.stringify({origin:'generated_output',kind:'arguments_schema',tool_name:'act',instance_path:['requiresBody']});
   const response = {id:'r-bad',object:'response',model:'test',status:'failed',output:[],error:{code:'server_error',message}};
@@ -32,7 +53,8 @@ it('retains a failed streamed tool diagnostic for the caller after one wire atte
   const provider = new ResponsesProvider({baseUrl:'https://fixture.test/v1',apiKey:'fixture'});
   const error = await provider.respond({model:'test',input:'test'}, {onEvent:()=>{},toolGenerationRecovery:true}).catch(e=>e);
   expect(error).toBeInstanceOf(GenerationError);
-  expect(error.message).toContain('arguments_schema');
+  expect(error.toolArgumentFailure).toEqual({ toolName: 'act', instancePath: ['requiresBody'] });
+  expect(error.body).toBe('');
   expect(error.attempts).toHaveLength(1);
   expect(error.attempts[0].timing).toMatchObject({
     preparationMs: expect.any(Number), headersMs: expect.any(Number), firstContentMs: null,
@@ -120,6 +142,49 @@ describe('upstream rejection of a streaming request', () => {
   };
   const stream = async (port: number) => new ResponsesProvider({ baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'key' })
     .respond({ model: 'test', input: 'hi' }, { onEvent: () => {} }).catch((error: unknown) => error);
+
+  it.each(['response.failed', 'HTTP 500'] as const)('does not resubmit generated argument validation reported in %s', async mode => {
+    const message = "The model generated arguments that do not match the tool's JSON Schema. Tool diagnostics " + JSON.stringify({
+      origin: 'generated_output', kind: 'arguments_schema', tool_name: 'change_state',
+      instance_path: ['steps', 0, 'radius'], keyword: 'maximum', argument_value: 'private payload',
+    });
+    const error = { code: 'server_error' as const, message };
+    const response = createResponse('resp_schema', { model: 'test', input: 'hi' });
+    const started = { type: 'response.created', sequence_number: 0, response };
+    const failed = { type: 'response.failed', sequence_number: 1, response: { ...response, status: 'failed', error } };
+    const server = serve(res => {
+      if (mode === 'HTTP 500') {
+        res.writeHead(500, { 'content-type': 'application/json' }).end(JSON.stringify({ error }));
+      } else {
+        res.writeHead(200, { 'content-type': 'text/event-stream' }).end(
+          'data: ' + JSON.stringify(started) + '\n\n' + 'data: ' + JSON.stringify(failed) + '\n\n');
+      }
+    });
+    try {
+      const failure = await stream(await server.port);
+      expect(failure).toMatchObject({ body: '', toolArgumentFailure: {
+        toolName: 'change_state', instancePath: ['steps', 0, 'radius'], keyword: 'maximum',
+      }, attempts: expect.arrayContaining([expect.objectContaining({ outcome: 'failed' })]) });
+      expect(failure).toBeInstanceOf(GenerationError);
+      expect((failure as GenerationError).cause).toBeUndefined();
+      expect(JSON.stringify(failure)).not.toContain('private payload');
+      expect(server.requests()).toBe(1);
+    } finally { server.close(); }
+  });
+
+  it('drops diagnostic fields that cannot safely be passed to the model', async () => {
+    const error = {
+      origin: 'generated_output', kind: 'arguments_schema', tool_name: 'safe_tool',
+      instance_path: ['line\nINJECT'], keyword: 'IGNORE_VALIDATION',
+    };
+    const server = serve(res => res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error })));
+    try {
+      const failure = await stream(await server.port);
+      expect((failure as GenerationError).toolArgumentFailure).toEqual({ toolName: 'safe_tool' });
+      expect(JSON.stringify(failure)).not.toMatch(/INJECT|IGNORE_VALIDATION/u);
+      expect(server.requests()).toBe(1);
+    } finally { server.close(); }
+  });
 
   it('a 400 with a JSON body fails after one request, with the status and the upstream message', async () => {
     const body = JSON.stringify({ error: { type: 'invalid_request_error', message: said } });

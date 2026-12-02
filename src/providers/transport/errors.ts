@@ -1,3 +1,5 @@
+import type { GeneratedToolArgumentsFailure } from '../../core/generated-tool-arguments.ts';
+
 export class LLMError extends Error {
   status: number;
   body: string;
@@ -7,6 +9,55 @@ export class LLMError extends Error {
     this.status = status;
     this.body = body;
   }
+}
+
+const diagnosticLimit = 16_384;
+const diagnosticPrefixes = [
+  "The model generated arguments that do not match the tool's JSON Schema. Tool diagnostics ",
+  'Tool diagnostics ',
+];
+const keywords = new Set([
+  'type', 'required', 'additionalProperties', 'unevaluatedProperties',
+  'minLength', 'maxLength', 'minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum',
+  'minItems', 'maxItems', 'uniqueItems', 'minProperties', 'maxProperties',
+  'enum', 'const', 'pattern', 'format', 'multipleOf', 'oneOf', 'anyOf', 'allOf', 'not',
+  'dependentRequired', 'contains', 'minContains', 'maxContains', 'propertyNames',
+]);
+
+function object(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function parse(value: string): Record<string, unknown> | undefined {
+  if (value.length > diagnosticLimit) return undefined;
+  try { return object(JSON.parse(value)); } catch { return undefined; }
+}
+
+/** Read structured failure data or the machine-readable suffix carried by a standard error message. */
+export function readGeneratedToolArgumentsFailure(body: string): GeneratedToolArgumentsFailure | undefined {
+  const envelope = parse(body);
+  if (!envelope) return undefined;
+  const issue = object(envelope.error) ?? envelope;
+  const message = issue.code === 'server_error' && typeof issue.message === 'string' ? issue.message : '';
+  const prefix = diagnosticPrefixes.find(candidate => message.startsWith(candidate));
+  const data = prefix ? parse(message.slice(prefix.length)) : issue;
+  if (!data || (data.origin !== undefined && data.origin !== 'generated_output')
+    || (data.kind !== undefined && data.kind !== 'arguments_schema')) return undefined;
+  const name = data.tool_name;
+  const path = data.instance_path;
+  const keyword = data.keyword;
+  const validName = typeof name === 'string' && /^[a-zA-Z0-9_-]{1,64}$/u.test(name);
+  const validKeyword = typeof keyword === 'string' && keywords.has(keyword);
+  const validPath = Array.isArray(path) && path.length <= 8 && path.every(part =>
+    typeof part === 'string' ? /^[a-zA-Z0-9_.-]{1,24}$/u.test(part)
+      : typeof part === 'number' && Number.isSafeInteger(part) && part >= 0 && part <= 99_999);
+  if (data.kind !== 'arguments_schema' && (data.origin !== 'generated_output'
+    || (!validName || (!validPath && !validKeyword)))) return undefined;
+  return {
+    ...(validName ? { toolName: name } : {}),
+    ...(validPath ? { instancePath: path as (string | number)[] } : {}),
+    ...(validKeyword ? { keyword } : {}),
+  };
 }
 
 /** An `error` event in a stream: the upstream's own failure report, which the transport does not retry. */

@@ -2,8 +2,9 @@ import type { Logger } from '../../core/types.ts';
 import type { Request, Response, StreamEvent } from '../../protocol/open-responses/index.ts';
 import type { ItemOrigin } from '../../protocol/open-responses/context.ts';
 import { GenerationError, toolGenerationRejection, priceUsage, unknownMeters, type GenerateOptions, type Generation, type ProviderAttempt, type PriceSnapshot, type TokenMeters } from '../../core/generation.ts';
+import { GENERATED_TOOL_ARGUMENTS_ERROR } from '../../core/generated-tool-arguments.ts';
 import { ResponseProtocolError } from '../../protocol/open-responses/stream.ts';
-import { LLMError, StreamErrorEvent, abortError, parseRetryAfter, retryDelay, reqIdSuffix, upstreamText } from './errors.ts';
+import { LLMError, StreamErrorEvent, abortError, parseRetryAfter, readGeneratedToolArgumentsFailure, retryDelay, reqIdSuffix, upstreamText } from './errors.ts';
 import type { ResponseAssembly } from './response-assembly.ts';
 
 export interface ResponseTransport {
@@ -104,7 +105,9 @@ export async function generate(request: Request, options: GenerateOptions, origi
   let retryAfterMs: number | null = null;
   const delays = options.diagnostic ? [] : [1000, 4000, 10000];
   const fail = (error: unknown): GenerationError => new GenerationError(errorText(error) + reqIdSuffix(attempts.filter(attempt => attempt.purpose !== 'diagnostic').at(-1)?.requestId), attempts,
-    partial, origin, error instanceof LLMError ? error.status : 0, error instanceof LLMError ? error.body : '', { cause: error });
+    partial, origin, error instanceof LLMError ? error.status : 0, error instanceof LLMError ? error.body : '', {
+      cause: error, toolArgumentFailure: error instanceof LLMError ? readGeneratedToolArgumentsFailure(error.body) : undefined,
+    });
   for (let ordinal = 0; ordinal <= delays.length; ordinal++) {
     try {
       if (options.signal?.aborted) throw abortError(options.signal);
@@ -151,7 +154,13 @@ export async function generate(request: Request, options: GenerateOptions, origi
         characters += event.delta.length;
       }
       if (irreversible(event)) committed = true;
-      if (!options.signal?.aborted) options.onEvent?.(event);
+      if (!options.signal?.aborted) {
+        const hideFailureDetails = event.type === 'response.failed' && event.response.error
+          && readGeneratedToolArgumentsFailure(JSON.stringify(event.response.error));
+        options.onEvent?.(hideFailureDetails ? {
+          ...event, response: { ...event.response, error: { code: 'server_error', message: GENERATED_TOOL_ARGUMENTS_ERROR } },
+        } : event);
+      }
       if (characters > outputMax) {
         runaway = true;
         controller.abort();
@@ -228,6 +237,7 @@ export async function generate(request: Request, options: GenerateOptions, origi
       }
       lastError = error;
       if (!sent || committed || runaway || error instanceof StreamErrorEvent || (!streaming && error instanceof ResponseProtocolError)) break;
+      if (error instanceof LLMError && readGeneratedToolArgumentsFailure(error.body)) break;
       if (options.toolGenerationRecovery && toolGenerationRejection(fail(error))) break;
       const status = error instanceof LLMError ? error.status : 0;
       if (status !== 0 && status !== 408 && status !== 429 && status < 500) break;
