@@ -354,20 +354,21 @@ function readTool(host: WorkspaceHost): ToolDef {
     ...READ_FILE, parameters,
     handler: async (args) => {
       const path = String(args.path ?? '');
+      const label = budget === null ? path : path.slice(0, 180);
       const virtual = host.readOverride(path);
       if (virtual !== null) return budget === null ? virtual : readBoundedPage(path, virtual, args, budget);
       // blobs/ 下是二进制:不回正文,回执附上句柄,渲染层决定她看到的是分片还是那一行
       const rel = path.replace(/\\/g, '/').replace(/^\.\//, '');
       if (rel.startsWith(BLOBS_DIR)) {
         const got = host.memory.blobs.get(memHandle(rel));
-        if (!got) return `[not found] ${path}`;
+        if (!got) return `[not found] ${label}`;
         return { text: '', blobs: [{ handle: memHandle(rel), fallbackText: `${got.mime} ${got.bytes.byteLength} 字节` }] };
       }
       let text: string;
       try {
         text = readTextFile(host.memory.insideWorkspace(path));
       } catch {
-        return `[not found] ${path}`;
+        return `[not found] ${label}`;
       }
       if (budget !== null) return readBoundedPage(path, text, args, budget);
       const offset = intArg(args.offset);

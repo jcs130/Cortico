@@ -430,6 +430,23 @@ describe('CortiV recall_viewer:按 id 或名字取整份档案', () => {
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
+  it('paginates CortiV explicit line ranges and missing-file receipts within 6500 characters', async () => {
+    const payload = '开头。\n' + '旧活动🎣'.repeat(2_000) + '\n结束。\n';
+    writeFileSync(join(dir, 'history.md'), payload);
+    const tool = p.declareSessions()[0].tools().find((entry) => entry.name === 'read_file')!;
+    const ctx = { role: 'main', log: console as never };
+    const first = String(await tool.handler({ path: 'history.md', offset: 1, limit: 3 }, ctx));
+    expect(first.length).toBeLessThanOrEqual(6_500);
+    expect(first).toContain('开头。');
+    expect(first).not.toContain('结束。');
+    const cursor = /cursor ([a-f0-9:]+) 续读/.exec(first)?.[1];
+    expect(cursor).toBeDefined();
+    const final = String(await tool.handler({ path: 'history.md', cursor }, ctx));
+    expect(final.length).toBeLessThanOrEqual(6_500);
+    expect(final).toContain('结束。');
+    expect(String(await tool.handler({ path: 'x'.repeat(8_000) }, ctx)).length).toBeLessThanOrEqual(6_500);
+  });
+
   const recall = async (args: Record<string, unknown>): Promise<string> => {
     const tool = p.declareSessions()[0].tools().find((t) => t.name === 'recall_viewer')!;
     return String(await tool.handler(args, { role: 'main', log: console as never }));

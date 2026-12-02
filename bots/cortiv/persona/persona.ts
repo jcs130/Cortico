@@ -529,7 +529,7 @@ export class CortiV extends Cormini {
   }
 
   protected override boundedReadChars(): number | null {
-    return this.boundedContext ? 6_800 : null;
+    return 6_500;
   }
 
   get onToolGenerationRejected(): ((failure: ToolGenerationRejection) => string | null) | undefined {

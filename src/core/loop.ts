@@ -775,7 +775,6 @@ export class MainLoop {
       session.append(msg);
     }
     if (events.length > 0 && !inUser) this.appendEventFrame(events);
-    if (events.length > 0) this.noteDeliveredEventEvidence(events);
     const worldIds = new Set(this.d.worlds.all().map((world) => world.id));
     this.noteInput(session.records.slice(appendedFrom), delivered.map((e) => ({ source: worldIds.has(e.source) ? e.source : null, text: e.text })));
     this.noteHandled(delivered, generation);
@@ -926,16 +925,16 @@ export class MainLoop {
     }));
   }
 
-  private noteDeliveredEventEvidence(events: readonly EventEnvelope[]): void {
-    for (const event of events) {
-      const prev = this.recentDeliveredBySource.get(event.source);
-      const at = Date.parse(event.ts);
-      const prevAt = prev ? Date.parse(prev.ts) : -Infinity;
-      if (!prev || at > prevAt || (at === prevAt && event.cursor > prev.cursor)) {
-        this.recentDeliveredBySource.set(event.source, {
-          cursor: event.cursor, ts: event.ts, type: event.type, source: event.source,
-          start: 0, chars: event.text.length,
-        });
+  private noteDeliveredEventEvidence(outbound: readonly ContextRecord[]): void {
+    for (const { context } of outbound) {
+      for (const ref of context.frame?.events ?? []) {
+        const at = Date.parse(ref.ts);
+        if (!Number.isFinite(at)) continue;
+        const prev = this.recentDeliveredBySource.get(ref.source);
+        const prevAt = prev ? Date.parse(prev.ts) : -Infinity;
+        if (at > prevAt || (at === prevAt && ref.cursor > (prev?.cursor ?? -1))) {
+          this.recentDeliveredBySource.set(ref.source, ref);
+        }
       }
     }
   }
@@ -1390,6 +1389,8 @@ export class MainLoop {
           this.finishTurn();
           return;
         }
+        // 以实际成功的模型请求确认投递，入队、写入 session 或请求失败都不能建立跨交接凭据。
+        this.noteDeliveredEventEvidence(outbound);
         meters = res.attempts[res.attempts.length - 1].meters;
         this.lastUsage = usageCounters(meters);
         this.mainTrack?.recordAttempts(res.attempts, undefined, usage);
@@ -1958,6 +1959,7 @@ export class MainLoop {
     const sysMsg = await this.buildSystem();
     if (!this.active(generation)) return;
     session.reset([sysMsg]);
+    this.recentDeliveredBySource.clear();
     this.newInput.length = 0;
     this.d.transcript?.boundary('clear', {});
     this.finishTurn();
