@@ -18,7 +18,9 @@ function receipt(cursor: number, scope = 'world:A', outcome = 'fail', patch: Par
       scope, bodyRun: 'r-BODY', execution: {
         id: 'task:' + cursor, terminal: true, phase: outcome === 'fail' ? 'blocked' : 'completed',
         evidence: { steps: [{ skill: outcome === 'ok' ? 'eat' : 'goto', outcome, reason: 'blocked',
-          code: 'actual-code', observedEffect: { changed: outcome === 'ok', detail: 'extra effect text' },
+          code: 'actual-code', observedEffect: { changed: outcome === 'partial'
+            ? { target: true, position: false, inventory: 'unknown', arbitrary: true } : outcome === 'ok',
+          detail: 'extra effect text' },
           detail: 'should not be sent' }] },
       },
     },
@@ -105,12 +107,14 @@ describe('bounded periodic reflection', () => {
     expect(switched.inject).not.toHaveBeenCalled();
   });
 
-  it('preserves partial outcomes independently from their boolean observed effect', async () => {
+  it('preserves partial outcomes and only typed, allowlisted observed-change facets', async () => {
     const test = fixture();
     test.lane.observe([receipt(1), receipt(2, undefined, 'partial'), receipt(3, undefined, 'ok')]);
     const sent = JSON.parse(test.spawn.mock.calls[0][0].messages.at(-1)!.content);
     expect(sent[1]).toMatchObject({ phase: 'completed', steps: [{ skill: 'goto', outcome: 'partial',
-      code: 'actual-code', observedEffect: { changed: false } }] });
+      code: 'actual-code', observedEffect: { changed: { target: true, position: false } } }] });
+    expect(sent[1].steps[0].observedEffect.changed).toEqual({ target: true, position: false });
+    expect(sent[0].steps[0].observedEffect.changed).toBe(false);
   });
 
   it('does not run on all-success or repeated same execution as multiple events', () => {

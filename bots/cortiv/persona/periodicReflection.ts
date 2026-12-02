@@ -5,6 +5,8 @@ export const REFLECTION_SESSION = 'reflection';
 export const REFLECTION_STATE = 'cortiv.periodicReflection';
 const MAX_RECEIPTS = 12;
 const MIN_RECEIPTS = 3;
+const EFFECT_AREAS = ['target', 'inventory', 'position', 'window'] as const;
+type ObservedChange = boolean | Partial<Record<(typeof EFFECT_AREAS)[number], boolean>>;
 
 export interface ReflectionPolicy {
   provider: string | null;
@@ -21,7 +23,7 @@ interface Receipt {
   cursor: number;
   id: string;
   phase: string;
-  steps: Array<{ skill: string; outcome: string; code?: string; reason?: string; observedEffect?: { changed: boolean } }>;
+  steps: Array<{ skill: string; outcome: string; code?: string; reason?: string; observedEffect?: { changed: ObservedChange } }>;
 }
 
 interface Candidate {
@@ -46,6 +48,18 @@ const id = (value: unknown): value is string =>
 const tag = (value: unknown): value is string => typeof value === 'string' && /^[\w-]{1,60}$/u.test(value);
 const positive = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 
+function observedChange(value: unknown): ObservedChange | undefined {
+  if (typeof value === 'boolean') return value;
+  const input = record(value);
+  if (!input) return undefined;
+  const change: Exclude<ObservedChange, boolean> = {};
+  for (const area of EFFECT_AREAS) {
+    const detail = input[area];
+    if (typeof detail === 'boolean') change[area] = detail;
+  }
+  return Object.keys(change).length ? change : undefined;
+}
+
 function readReceipt(event: EventEnvelope, eventType: string): Receipt | null {
   if (event.type !== eventType || !positive(event.cursor)) return null;
   const execution = record(event.meta?.execution);
@@ -55,11 +69,11 @@ function readReceipt(event: EventEnvelope, eventType: string): Receipt | null {
   if (!Array.isArray(raw)) return null;
   const steps = raw.slice(0, 8).flatMap(value => {
     const step = record(value);
-    const changed = record(step?.observedEffect)?.changed;
+    const changed = observedChange(record(step?.observedEffect)?.changed);
     return step && tag(step.skill) && tag(step.outcome)
       ? [{ skill: step.skill, outcome: step.outcome, ...(tag(step.code) ? { code: step.code } : {}),
         ...(tag(step.reason) ? { reason: step.reason } : {}),
-        ...(typeof changed === 'boolean' ? { observedEffect: { changed } } : {}) }]
+        ...(changed === undefined ? {} : { observedEffect: { changed } }) }]
       : [];
   });
   return steps.length ? { cursor: event.cursor, id: execution.id, phase: execution.phase, steps } : null;
