@@ -54,6 +54,38 @@ export const CORTIV_COGNITION_CONFIG_GROUP: ConfigGroup = {
   },
 };
 
+/** 无人说话或没有外部事件时的主动节律配置。 */
+export const CORTIV_RHYTHM_CONFIG_GROUP: ConfigGroup = {
+  id: 'cortiv-rhythm',
+  owner: 'persona',
+  schema: {
+    type: 'object',
+    title: '主动唤醒节律',
+    description: '控制冷场、夜晚或没有新事件时多久主动唤醒一次。',
+    properties: {
+      'tick.intervalMinutes': {
+        type: 'number',
+        title: '安静唤醒间隔',
+        minimum: 1,
+        maximum: 180,
+        nullable: true,
+        'x-suffix': 'min',
+        'x-hot': true,
+        description: '没有外部事件时的基础心跳间隔（分钟）；留空关闭心跳。',
+      },
+      'tick.maxBackoff': {
+        type: 'number',
+        title: '最长空拍倍率',
+        minimum: 1,
+        maximum: 64,
+        'x-suffix': '×',
+        'x-hot': true,
+        description: '连续空拍时逐步延长唤醒间隔，最长为基础间隔乘以该倍率。',
+      },
+    },
+  },
+};
+
 export interface CortiVConfig extends CoreConfig {
   /** 阶段长度三项归Persona,摘思维链与首轮对话两项归 core;同住 context 段。 */
   context: CoreConfig['context'] & ContextStagePolicy;
@@ -62,6 +94,7 @@ export interface CortiVConfig extends CoreConfig {
   tick: {
     /** null disables baseline wakeups. */
     intervalMinutes: number | null;
+    maxBackoff: number;
   };
   worlds: {
     console: ConsoleConfigSection;
@@ -101,7 +134,10 @@ function build(loaded: LoadedConfig<CortiVConfig>, worlds: World[]): BotParts<Co
     // 现读:WebUI 上关掉,下一次 World 来请托时句柄就已经不在了(不用重启)。
     cognitionEnabled: () => cfg.cognition.enabled,
     tickDelayMs: () =>
-      cfg.tick.intervalMinutes === null ? null : cfg.tick.intervalMinutes * 60_000,
+      cfg.tick.intervalMinutes === null || cfg.tick.intervalMinutes <= 0
+        ? null
+        : cfg.tick.intervalMinutes * 60_000,
+    tickMaxBackoff: () => cfg.tick.maxBackoff,
   });
 
   return {
@@ -115,7 +151,14 @@ function build(loaded: LoadedConfig<CortiVConfig>, worlds: World[]): BotParts<Co
       persona.stopRhythm();
     },
     webUi: {
-      configGroups: (language) => [contextStageConfigGroup('cortiv', language), CORTIV_COGNITION_CONFIG_GROUP],
+      configGroups: (language) => [
+        contextStageConfigGroup('cortiv', language),
+        CORTIV_RHYTHM_CONFIG_GROUP,
+        CORTIV_COGNITION_CONFIG_GROUP,
+      ],
+      onConfigSaved: (groupId) => {
+        if (groupId === CORTIV_RHYTHM_CONFIG_GROUP.id) persona.refreshRhythm();
+      },
       // 阶段预算与软预警线(控制台页上下文圈的分母与黄线);计数与物理上限由 core 报
       status: () => ({ context: { maxTokens: cfg.context.maxTokens, softRatio: cfg.context.softRatio } }),
     },
@@ -140,7 +183,7 @@ const definition: BotDefinition<CortiVConfig> = {
     // 别把它跟 provider 那份 spec 的 contextWindow(模型物理窗口)或 maxTokens
     // (单轮生成上限)搞混:那两样归 provider,Persona拿不到。
     context: { maxTokens: 112000, keepRatio: 1 / 4, softRatio: 0.85, firstTurn: false, ...CORE_DEFAULTS.context },
-    tick: { intervalMinutes: 45 },
+    tick: { intervalMinutes: 5, maxBackoff: 2 },
     // 默认开:蓝图设计就走这条,关掉它 Minecraft 那边的 design 只能如实拒收。
     cognition: { enabled: true },
     rounds: { soft: 6, hard: 12 },
