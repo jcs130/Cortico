@@ -156,6 +156,13 @@ function retryableDreamError(error: unknown): boolean {
   return /断流|超时|timeout|ECONNRESET|ETIMEDOUT|socket hang up/i.test(text);
 }
 
+/** 从档案首行抽取出主名/ID 头段，避免因正文提及别人名字导致按名字误召回他人档案。 */
+function viewerSubjectHead(summary: string): string {
+  const clean = summary.trim().replace(/^#+\s*/u, '');
+  const idx = clean.search(/：|:|——|—|\s+-\s+/u);
+  return (idx >= 0 ? clean.slice(0, idx) : clean).trim();
+}
+
 /**
  * 覆写显著缩短正文时，提示将消失的小节标题。覆写仍可继续；无需提示时返回 null。
  */
@@ -731,30 +738,44 @@ export class CortiV extends Cormini {
         ? `id ${id.slice(0, 200)} 还没有档案;本场见过,叫「${seen[1].slice(0, 200)}」。`
         : `没有 id ${id.slice(0, 200)} 的档案,本场也没见过这个 id。`;
     }
-    // 名字对本场名字表与档案首行两处;本场改了名的人首行还是旧名,靠名字表对回那份档案。
+    // 名字先匹配档案主名头段（首行「昵称(id)」部分）、档案文件名 id 与本场名字表；仅在正文提及的只作消歧提示，避免把 A 的名字召回成 B 的档案。
     const needle = name.toLowerCase();
     const liveHits = [...this.viewerNames].filter(([key, n]) =>
       (!source || key.startsWith(source + '/')) && n.toLowerCase().includes(needle));
     const liveKeys = new Set(liveHits.map(([k]) => k));
-    const files = profiles.filter(
-      (p) => p.summary.toLowerCase().includes(needle) || liveKeys.has(`${p.source}/${p.key}`),
+    const primaryFiles = profiles.filter(
+      (p) => p.key.toLowerCase() === needle
+        || liveKeys.has(`${p.source}/${p.key}`)
+        || viewerSubjectHead(p.summary).toLowerCase().includes(needle),
     );
-    const filed = new Set(files.map((p) => `${p.source}/${p.key}`));
+    const primarySet = new Set(primaryFiles.map((p) => `${p.source}/${p.key}`));
     const live = liveHits
-      .filter(([k]) => !filed.has(k))
+      .filter(([k]) => !primarySet.has(k))
       .map(([k, n]) => `- id ${k.slice(k.indexOf('/') + 1)}「${n}」本场见过,还没有档案。`);
-    if (files.length === 0 && live.length === 0) {
+    if (primaryFiles.length === 0 && live.length === 0) {
+      const mentionFiles = profiles.filter((p) => p.summary.toLowerCase().includes(needle));
+      if (mentionFiles.length > 0) {
+        const mentionLines = mentionFiles
+          .slice(0, RECALL_LIST_MAX)
+          .map((p) => `- ${p.path}${seenAs(p.source, p.key)} — ${p.summary}`)
+          .map((item) => (item.length <= 440 ? item : `${item.slice(0, 439)}…`));
+        return filesAndIdentity([
+          `[未找到独立档案] 没有名为「${name.slice(0, 200)}」的专属档案；以下档案仅在首行正文中提到该名字，属于其他账号，切勿混为同一人：`,
+          ...mentionLines,
+          '要核对原档请按对方 id 查询；若确认是新人，请按其独立 id 建档。',
+        ].join('\n'));
+      }
       if (identity) return identity;
       return `没找到叫「${name.slice(0, 200)}」的人:本场没见过这个名字,档案首行里也没有。名字可能改过——他这一场说过话的话,[memory] 行里给过 id。`;
     }
-    if (files.length === 1 && live.length === 0) return filesAndIdentity(preview(files[0], budget));
+    if (primaryFiles.length === 1 && live.length === 0) return filesAndIdentity(preview(primaryFiles[0], budget));
     const items = [
-      ...files.map((p) => `- ${p.path}${seenAs(p.source, p.key)} — ${p.summary}`),
+      ...primaryFiles.map((p) => `- ${p.path}${seenAs(p.source, p.key)} — ${p.summary}`),
       ...live,
     ];
     const lines = [`找到 ${items.length} 个:`, ...items.slice(0, RECALL_LIST_MAX).map(item => item.length <= 440 ? item : `${item.slice(0, 439)}…`)];
     if (items.length > RECALL_LIST_MAX) lines.push(`…还有 ${items.length - RECALL_LIST_MAX} 个没列;名字给得更完整一点。`);
-    if (files.length > 0) lines.push('要查一人的档案,用 id 再调一次。');
+    if (primaryFiles.length > 0) lines.push('要查一人的档案,用 id 再调一次。');
     return filesAndIdentity(lines.join('\n'));
   }
 

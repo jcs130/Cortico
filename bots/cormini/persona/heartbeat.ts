@@ -6,8 +6,6 @@ const POLICY_RECHECK_MS = 30 * 60_000;
  * 空拍回退倍率上限。连续两拍之间没有外部事件时，下一拍间隔逐次翻倍至上限；任何外部事件（含 World flush）到达即复位。
  */
 const IDLE_BACKOFF_MAX = 8;
-/** 空拍数封顶在倍率到顶的那一拍:再数下去只是让 2^n 溢出 */
-const IDLE_TICKS_MAX = Math.ceil(Math.log2(IDLE_BACKOFF_MAX));
 
 export class Heartbeat {
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -17,11 +15,17 @@ export class Heartbeat {
   private idleTicks = 0;
   /** 上一拍投递的时刻;与 lastActivity 比大小 = 这两拍之间有没有活动 */
   private lastFire = 0;
+  private readonly maxBackoff: number;
+  private readonly maxIdleTicks: number;
 
   constructor(
     private readonly baseline: (now: Date) => number | null,
     private readonly onFire: () => void,
-  ) {}
+    maxBackoff: number = IDLE_BACKOFF_MAX,
+  ) {
+    this.maxBackoff = Math.max(1, maxBackoff);
+    this.maxIdleTicks = Math.ceil(Math.log2(this.maxBackoff));
+  }
 
   noteActivity(): void {
     this.lastActivity = Date.now();
@@ -50,7 +54,7 @@ export class Heartbeat {
   private nextDelay(now: Date): number | null {
     const base = this.baseline(now);
     if (base === null) return null;
-    return base * Math.min(2 ** this.idleTicks, IDLE_BACKOFF_MAX);
+    return base * Math.min(2 ** this.idleTicks, this.maxBackoff);
   }
 
   private armNext(): void {
@@ -70,7 +74,7 @@ export class Heartbeat {
     if (this.nextDelay(new Date()) !== null) {
       // 空拍计数在投递前结算:「上一拍到这一拍之间没有任何外部活动」即记一拍空转。
       if (this.lastActivity > this.lastFire) this.idleTicks = 0;
-      else this.idleTicks = Math.min(this.idleTicks + 1, IDLE_TICKS_MAX);
+      else this.idleTicks = Math.min(this.idleTicks + 1, this.maxIdleTicks);
       this.lastFire = Date.now();
       this.onFire();
     }

@@ -1,10 +1,12 @@
-import type { OutputTap } from '../../src/core/types.ts';
+import type { CoreConfig, OutputTap } from '../../src/core/types.ts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { quietLine } from '../../bots/cormini/persona/heartbeat.ts';
 import { Cormini, CORMINI_ORIENTATION_FILE } from '../../bots/cormini/persona/persona.ts';
+import definition, { CORTIV_RHYTHM_CONFIG_GROUP } from '../../bots/cortiv/index.ts';
+import { readGroupValues } from '../../src/core/config-schema.ts';
 import type { World } from '../../src/core/types.ts';
 import { makeFakeHarnessApi } from '../core/helpers.ts';
 
@@ -161,5 +163,33 @@ describe('CortiV 实时参数化', () => {
     await vi.advanceTimersByTimeAsync(150);
     p.stopRhythm();
     expect(injected).toHaveLength(0);
+  });
+
+  it('tickMaxBackoff 可限制空拍回退上限（直播保持主动唤醒）', async () => {
+    vi.useFakeTimers();
+    let fires = 0;
+    const p = new Cormini({ memoryDir: dir, tickDelayMs: () => 30, tickMaxBackoff: 2 });
+    p.attach(makeFakeHarnessApi({ injectDeferred: () => { fires++; } }));
+    p.startRhythm();
+    for (const [index, delay] of [30, 30, 60, 60].entries()) {
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(fires).toBe(index);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fires).toBe(index + 1);
+    }
+    p.stopRhythm();
+  });
+
+  it('CortiV 默认心跳为 5 分钟并暴露可热更新的 WebUI 节律配置组', () => {
+    const defaults = definition.defaults();
+    expect(defaults.tick.intervalMinutes).toBe(5);
+    const prop = CORTIV_RHYTHM_CONFIG_GROUP.schema.properties['tick.intervalMinutes'];
+    expect(prop?.type).toBe('number');
+    expect(prop['x-hot']).toBe(true);
+    expect(prop.nullable).toBe(true);
+    expect(CORTIV_RHYTHM_CONFIG_GROUP.owner).toBe('persona');
+    expect(
+      readGroupValues(defaults as unknown as CoreConfig, CORTIV_RHYTHM_CONFIG_GROUP)['tick.intervalMinutes'],
+    ).toBe(5);
   });
 });

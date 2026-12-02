@@ -242,6 +242,8 @@ export interface CorminiOptions {
    * 唤醒就自己投 flush 事件。
    */
   tickDelayMs?: (now: Date) => number | null;
+  /** 连续空拍回退倍率上限(默认 8;直播可收紧以保持主动性)。 */
+  tickMaxBackoff?: number;
   /** save_blob 不带目录的名字提示落进哪个工作区子目录。不给=blobs/。 */
   blobsDir?: string;
 }
@@ -309,6 +311,7 @@ export class Cormini implements Persona {
         // 心跳文本在投递时按当前安静时长生成，并以同一文本入库。
         this.core?.injectDeferred('tick', () => this.tickText(this.heartbeat.quietSeconds()));
       },
+      opts.tickMaxBackoff,
     );
     this.memory.seed([[
       CONSTITUTION_FILE,
