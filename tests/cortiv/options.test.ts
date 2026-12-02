@@ -7,6 +7,7 @@ import { quietLine } from '../../bots/cormini/persona/heartbeat.ts';
 import { Cormini, CORMINI_ORIENTATION_FILE } from '../../bots/cormini/persona/persona.ts';
 import definition, { CORTIV_RHYTHM_CONFIG_GROUP } from '../../bots/cortiv/index.ts';
 import { readGroupValues } from '../../src/core/config-schema.ts';
+import { createBot } from '../../src/bot.ts';
 import type { World } from '../../src/core/types.ts';
 import { makeFakeHarnessApi } from '../core/helpers.ts';
 
@@ -187,9 +188,54 @@ describe('CortiV 实时参数化', () => {
     expect(prop?.type).toBe('number');
     expect(prop['x-hot']).toBe(true);
     expect(prop.nullable).toBe(true);
+    expect(CORTIV_RHYTHM_CONFIG_GROUP.schema.properties['tick.maxBackoff']['x-hot']).toBe(true);
     expect(CORTIV_RHYTHM_CONFIG_GROUP.owner).toBe('persona');
     expect(
-      readGroupValues(defaults as unknown as CoreConfig, CORTIV_RHYTHM_CONFIG_GROUP)['tick.intervalMinutes'],
-    ).toBe(5);
+      readGroupValues(defaults as unknown as CoreConfig, CORTIV_RHYTHM_CONFIG_GROUP),
+    ).toEqual({ 'tick.intervalMinutes': 5, 'tick.maxBackoff': 2 });
+  });
+
+  it('persists and rearms both rhythm settings through the live WebUI config route', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const config = definition.defaults();
+    config.tick.intervalMinutes = 45;
+    const loaded = { config, secret: () => '', rootDir: dir, memoryDir: join(dir, 'workspace'), dataDir: join(dir, 'data') };
+    const app = createBot(loaded, definition);
+    const ticks: number[] = [];
+    app.parts.persona.attach?.(makeFakeHarnessApi({ injectDeferred: () => ticks.push(Date.now()) }));
+    const web = app.webApp!;
+    const port = await web.start(0);
+    web.markReady();
+    const setRhythm = async (values: Record<string, number | null>) => {
+      const response = await fetch('http://127.0.0.1:' + port + '/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ group: CORTIV_RHYTHM_CONFIG_GROUP.id, values }),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      await response.json();
+    };
+    const minute = 60_000;
+    try {
+      await app.parts.onStart?.({ core: app.core, loaded, port });
+      await setRhythm({ 'tick.intervalMinutes': 3 });
+      const start = Date.now();
+      await vi.advanceTimersByTimeAsync(6 * minute);
+      expect(ticks).toEqual([start + 3 * minute, start + 6 * minute]);
+      await setRhythm({ 'tick.maxBackoff': 1 });
+      await vi.advanceTimersByTimeAsync(3 * minute);
+      expect(ticks.at(-1)).toBe(start + 9 * minute);
+      await setRhythm({ 'tick.intervalMinutes': null });
+      await vi.advanceTimersByTimeAsync(4 * minute);
+      expect(ticks).toHaveLength(3);
+      await setRhythm({ 'tick.intervalMinutes': 3 });
+      await vi.advanceTimersByTimeAsync(3 * minute);
+      expect(ticks.at(-1)).toBe(start + 16 * minute);
+      expect(JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')).tick)
+        .toEqual({ intervalMinutes: 3, maxBackoff: 1 });
+    } finally {
+      await app.parts.onStop?.();
+      await web.stop();
+    }
   });
 });

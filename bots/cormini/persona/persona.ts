@@ -243,7 +243,7 @@ export interface CorminiOptions {
    */
   tickDelayMs?: (now: Date) => number | null;
   /** 连续空拍回退倍率上限(默认 8;直播可收紧以保持主动性)。 */
-  tickMaxBackoff?: number;
+  tickMaxBackoff?: number | (() => number);
   /** save_blob 不带目录的名字提示落进哪个工作区子目录。不给=blobs/。 */
   blobsDir?: string;
 }
@@ -398,6 +398,10 @@ export class Cormini implements Persona {
 
   stopRhythm(): void {
     this.heartbeat.stop();
+  }
+
+  refreshRhythm(): void {
+    this.heartbeat.refresh();
   }
 
 

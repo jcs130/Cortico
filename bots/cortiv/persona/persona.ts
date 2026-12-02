@@ -156,11 +156,12 @@ function retryableDreamError(error: unknown): boolean {
   return /断流|超时|timeout|ECONNRESET|ETIMEDOUT|socket hang up/i.test(text);
 }
 
-/** 从档案首行抽取出主名/ID 头段，避免因正文提及别人名字导致按名字误召回他人档案。 */
-function viewerSubjectHead(summary: string): string {
+function viewerSubjectHead(summary: string): string | null {
   const clean = summary.trim().replace(/^#+\s*/u, '');
-  const idx = clean.search(/：|:|——|—|\s+-\s+/u);
-  return (idx >= 0 ? clean.slice(0, idx) : clean).trim();
+  const namedId = clean.match(/^([^()（）:：—]+(?:\([^()]+\)|（[^（）]+）))/u);
+  if (namedId) return namedId[1].trim();
+  const separator = clean.search(/：|:|—|\s+-\s+/u);
+  return separator > 0 ? clean.slice(0, separator).trim() : null;
 }
 
 /**
@@ -746,7 +747,8 @@ export class CortiV extends Cormini {
     const primaryFiles = profiles.filter(
       (p) => p.key.toLowerCase() === needle
         || liveKeys.has(`${p.source}/${p.key}`)
-        || viewerSubjectHead(p.summary).toLowerCase().includes(needle),
+        || p.summary.replace(/^#+\s*/u, '').toLowerCase() === needle
+        || viewerSubjectHead(p.summary)?.toLowerCase().includes(needle),
     );
     const primarySet = new Set(primaryFiles.map((p) => `${p.source}/${p.key}`));
     const live = liveHits

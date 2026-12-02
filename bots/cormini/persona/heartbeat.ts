@@ -6,6 +6,7 @@ const POLICY_RECHECK_MS = 30 * 60_000;
  * 空拍回退倍率上限。连续两拍之间没有外部事件时，下一拍间隔逐次翻倍至上限；任何外部事件（含 World flush）到达即复位。
  */
 const IDLE_BACKOFF_MAX = 8;
+const TIMER_DELAY_MAX_MS = 2_147_483_647;
 
 export class Heartbeat {
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -15,16 +16,15 @@ export class Heartbeat {
   private idleTicks = 0;
   /** 上一拍投递的时刻;与 lastActivity 比大小 = 这两拍之间有没有活动 */
   private lastFire = 0;
-  private readonly maxBackoff: number;
-  private readonly maxIdleTicks: number;
-
   constructor(
     private readonly baseline: (now: Date) => number | null,
     private readonly onFire: () => void,
-    maxBackoff: number = IDLE_BACKOFF_MAX,
-  ) {
-    this.maxBackoff = Math.max(1, maxBackoff);
-    this.maxIdleTicks = Math.ceil(Math.log2(this.maxBackoff));
+    private readonly maxBackoff: number | (() => number) = IDLE_BACKOFF_MAX,
+  ) {}
+
+  private backoffCap(): number {
+    const value = typeof this.maxBackoff === 'function' ? this.maxBackoff() : this.maxBackoff;
+    return Number.isFinite(value) ? Math.max(1, value) : IDLE_BACKOFF_MAX;
   }
 
   noteActivity(): void {
@@ -42,6 +42,10 @@ export class Heartbeat {
     this.armNext();
   }
 
+  refresh(): void {
+    this.armNext();
+  }
+
   stop(): void {
     this.running = false;
     if (this.timer) {
@@ -53,8 +57,8 @@ export class Heartbeat {
   /** 下一拍的间隔:基线按空拍数回退。null=此刻不心跳。 */
   private nextDelay(now: Date): number | null {
     const base = this.baseline(now);
-    if (base === null) return null;
-    return base * Math.min(2 ** this.idleTicks, this.maxBackoff);
+    if (base === null || !Number.isFinite(base) || base <= 0) return null;
+    return Math.min(base * Math.min(2 ** this.idleTicks, this.backoffCap()), TIMER_DELAY_MAX_MS);
   }
 
   private armNext(): void {
@@ -74,7 +78,7 @@ export class Heartbeat {
     if (this.nextDelay(new Date()) !== null) {
       // 空拍计数在投递前结算:「上一拍到这一拍之间没有任何外部活动」即记一拍空转。
       if (this.lastActivity > this.lastFire) this.idleTicks = 0;
-      else this.idleTicks = Math.min(this.idleTicks + 1, this.maxIdleTicks);
+      else this.idleTicks = Math.min(this.idleTicks + 1, Math.ceil(Math.log2(this.backoffCap())));
       this.lastFire = Date.now();
       this.onFire();
     }

@@ -541,6 +541,16 @@ describe('CortiV recall_viewer:按 id 或名字取整份档案', () => {
     expect(exactMatch).not.toContain('viewers/tig/erwt.md');
   });
 
+  it('旧摘要缺少分隔符时也不按正文子串返回完整档案', async () => {
+    writeFileSync(join(dir, 'viewers', 'bilibili', '777.md'),
+      '抬杠二号曾经和采花人下棋。\n\n这段只属于抬杠二号。\n', 'utf8');
+    const byMention = await recall({ name: '采花人' });
+    expect(byMention).toContain('[未找到独立档案]');
+    expect(byMention).not.toContain('这段只属于抬杠二号。');
+    const byId = await recall({ id: '777' });
+    expect(byId).toContain('这段只属于抬杠二号。');
+  });
+
   it('本场见过但没档案的人:按名字或 id 都给出「还没有档案」和 id', async () => {
     p.onDelivery({ events: [ev({ senderKey: '999', meta: { uname: '新来的观众' } })] });
     const byName = await recall({ name: '新来' });

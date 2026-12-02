@@ -71,7 +71,16 @@ export const CORTIV_RHYTHM_CONFIG_GROUP: ConfigGroup = {
         nullable: true,
         'x-suffix': 'min',
         'x-hot': true,
-        description: '没有外部事件时的基础心跳间隔（分钟）；留空关闭心跳。直播建议 3–5 分钟，连续空拍最多回退到 2 倍。',
+        description: '没有外部事件时的基础心跳间隔（分钟）；留空关闭心跳。',
+      },
+      'tick.maxBackoff': {
+        type: 'number',
+        title: '最长空拍倍率',
+        minimum: 1,
+        maximum: 64,
+        'x-suffix': '×',
+        'x-hot': true,
+        description: '连续空拍时逐步延长唤醒间隔，最长为基础间隔乘以该倍率。',
       },
     },
   },
@@ -85,6 +94,7 @@ export interface CortiVConfig extends CoreConfig {
   tick: {
     /** null disables baseline wakeups. */
     intervalMinutes: number | null;
+    maxBackoff: number;
   };
   worlds: {
     console: ConsoleConfigSection;
@@ -127,7 +137,7 @@ function build(loaded: LoadedConfig<CortiVConfig>, worlds: World[]): BotParts<Co
       cfg.tick.intervalMinutes === null || cfg.tick.intervalMinutes <= 0
         ? null
         : cfg.tick.intervalMinutes * 60_000,
-    tickMaxBackoff: 2,
+    tickMaxBackoff: () => cfg.tick.maxBackoff,
   });
 
   return {
@@ -146,6 +156,9 @@ function build(loaded: LoadedConfig<CortiVConfig>, worlds: World[]): BotParts<Co
         CORTIV_RHYTHM_CONFIG_GROUP,
         CORTIV_COGNITION_CONFIG_GROUP,
       ],
+      onConfigSaved: (groupId) => {
+        if (groupId === CORTIV_RHYTHM_CONFIG_GROUP.id) persona.refreshRhythm();
+      },
       // 阶段预算与软预警线(控制台页上下文圈的分母与黄线);计数与物理上限由 core 报
       status: () => ({ context: { maxTokens: cfg.context.maxTokens, softRatio: cfg.context.softRatio } }),
     },
@@ -170,7 +183,7 @@ const definition: BotDefinition<CortiVConfig> = {
     // 别把它跟 provider 那份 spec 的 contextWindow(模型物理窗口)或 maxTokens
     // (单轮生成上限)搞混:那两样归 provider,Persona拿不到。
     context: { maxTokens: 112000, keepRatio: 1 / 4, softRatio: 0.85, firstTurn: false, ...CORE_DEFAULTS.context },
-    tick: { intervalMinutes: 5 },
+    tick: { intervalMinutes: 5, maxBackoff: 2 },
     // 默认开:蓝图设计就走这条,关掉它 Minecraft 那边的 design 只能如实拒收。
     cognition: { enabled: true },
     rounds: { soft: 6, hard: 12 },

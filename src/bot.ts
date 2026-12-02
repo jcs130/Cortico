@@ -118,6 +118,8 @@ export interface WebUiContribution {
    * 各语言的 id 与取值范围须相同。
    */
   configGroups?: PersonaConfigGroups;
+  /** Applies Persona-specific effects once a WebUI config group is saved. */
+  onConfigSaved?(groupId: string): void;
   /** 动态下拉选项；固定选项的文案使用请求语言。 */
   configOptions?(kind: string, language: Language): Array<{ value: string; label: string }>;
   /** 合并进状态快照的实现特有字段(框架给的基础字段在前,这里覆盖) */
@@ -1060,7 +1062,9 @@ export function createBot<C extends CoreConfig>(
           if (!group) return botText(language).config.unknownGroup(groupId);
           const root = cfg as unknown as Record<string, unknown>;
           for (const [path, v] of Object.entries(values)) setConfigPath(root, path, v);
-          return botText(language).config.updated(group.schema.title, persistConfig(loaded, values));
+          const file = persistConfig(loaded, values);
+          if (group.owner === 'persona') contribution.onConfigSaved?.(group.id);
+          return botText(language).config.updated(group.schema.title, file);
         },
 
         options: (kind, language) => {
