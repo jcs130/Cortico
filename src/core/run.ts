@@ -2,7 +2,7 @@
  * 一次进程运行对应一个 run，运行日志保存在 data/runs/<run>/。
  * index.jsonl 在启动与正常关机时各追加一行；暂停沿用 run，重启创建新 run。
  */
-import { appendFileSync, existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { nowIso, readTextFile } from './util.ts';
@@ -48,19 +48,39 @@ export function listRuns(dataDir: string): string[] {
   return readdirSync(dir).filter((name) => RUN_ID.test(name)).sort();
 }
 
+function resolveGitDir(repoRoot: string): { gitDir: string; commonDir: string } | null {
+  const dotGit = join(repoRoot, '.git');
+  if (!existsSync(dotGit)) return null;
+  let gitDir = dotGit;
+  if (statSync(dotGit).isFile()) {
+    const m = /^gitdir:\s*(.+)$/mu.exec(readTextFile(dotGit));
+    if (!m) return null;
+    gitDir = resolve(repoRoot, m[1].trim());
+  }
+  const commonFile = join(gitDir, 'commondir');
+  const commonDir = existsSync(commonFile)
+    ? resolve(gitDir, readTextFile(commonFile).trim())
+    : gitDir;
+  return { gitDir, commonDir };
+}
+
 function gitSha(repoRoot: string | undefined): string | null {
   if (!repoRoot) return null;
   try {
-    const head = readTextFile(join(repoRoot, '.git', 'HEAD')).trim();
+    const dirs = resolveGitDir(repoRoot);
+    if (!dirs) return null;
+    const head = readTextFile(join(dirs.gitDir, 'HEAD')).trim();
     if (!head.startsWith('ref:')) return head.slice(0, 12);
     const ref = head.slice(4).trim();
-    const refFile = resolve(repoRoot, '.git', ref);
-    if (existsSync(refFile)) return readTextFile(refFile).trim().slice(0, 12);
-    const packed = join(repoRoot, '.git', 'packed-refs');
-    if (!existsSync(packed)) return null;
-    for (const line of readTextFile(packed).split('\n')) {
-      const [sha, name] = line.trim().split(' ');
-      if (name === ref) return sha.slice(0, 12);
+    for (const base of dirs.gitDir === dirs.commonDir ? [dirs.gitDir] : [dirs.gitDir, dirs.commonDir]) {
+      const refFile = resolve(base, ref);
+      if (existsSync(refFile)) return readTextFile(refFile).trim().slice(0, 12);
+      const packed = join(base, 'packed-refs');
+      if (!existsSync(packed)) continue;
+      for (const line of readTextFile(packed).split('\n')) {
+        const [sha, name] = line.trim().split(' ');
+        if (name === ref) return sha.slice(0, 12);
+      }
     }
   } catch {
     // 不在 git 仓库里就不记

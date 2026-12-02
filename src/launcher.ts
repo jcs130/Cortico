@@ -21,7 +21,7 @@ import { withWorlds } from './world.ts';
 import { loadBuiltinWorlds } from './worlds/index.ts';
 import { checkFrameworkRelease } from './web/framework-release.ts';
 import { providerModules, registerProviderModules } from './providers/registry.ts';
-import { deploymentDir, deploymentRoot, mainRepoRoot, packageDir, providerDir, providersRoot, readDeploymentManifest, repoRoot } from './paths.ts';
+import { deploymentDir, deploymentRoot, packageDir, packagesRoot, providerDir, providersRoot, readDeploymentManifest, repoRoot } from './paths.ts';
 import { readTextFile } from './core/util.ts';
 
 /**
@@ -86,7 +86,7 @@ async function botDefaults(bot: string): Promise<BotDefaults> {
 
 /** 可以拿来建部署的代码包:仓内 `bots/<名>/`,加上装好的、声明为 bot 且入口文件在的扩展。 */
 function botPackages(): Array<{ id: string; source: 'tree' | 'extension' }> {
-  const treeDir = resolve(mainRepoRoot(), 'bots');
+  const treeDir = packagesRoot();
   const tree = existsSync(treeDir)
     ? readdirSync(treeDir).filter((id) => existsSync(resolve(treeDir, id, 'index.ts')))
     : [];

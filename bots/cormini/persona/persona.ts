@@ -762,8 +762,8 @@ export class Cormini implements Persona {
       flowTools: tagged('flow'),
       snapshotTools: tagged('snapshot'),
       now,
-      // 笔记预算 = 阶段预算 × keepRatio:清空前最近的一段按它装进笔记
-      budgetTokens: Math.floor(maxTokens * keepRatio),
+      // 笔记预算 = 阶段预算 × keepRatio，封顶 4000 token，防止高阶段预算下交接笔记反向挤爆新会话首轮
+      budgetTokens: Math.min(4000, Math.floor(maxTokens * keepRatio)),
       // 越过软阈值那一批起的是"当前语境",之前的是"更早的历史";分两条投递。
       splitAtMs: this.pressureSplitAt,
     });
@@ -909,7 +909,7 @@ export class Cormini implements Persona {
    */
   protected wholeReadFallbackChars(): number {
     const { maxTokens, softRatio } = this.context();
-    return Math.floor(maxTokens * (1 - softRatio));
+    return Math.min(6500, Math.floor(maxTokens * (1 - softRatio)));
   }
 
   protected boundedReadChars(): number | null { return null; }

@@ -299,6 +299,8 @@ export class MainLoop {
   private toolDefs: ToolDef[] = [];
   private batchesHandled = 0;
   private roundsLastBatch = 0;
+  /** 按来源记录最近一次已真实投递给模型的外部事件（跨上下文交接保留，供工具证据查询回退）。 */
+  private readonly recentDeliveredBySource = new Map<string, FrameEventRef>();
   /** 跨唤醒批次单调递增的轮序号;每建一份工具 ctx 加一,透传给 ToolCallContext.round */
   private roundSeq = 0;
   private lastUsage: LLMUsage | null = null;
@@ -923,6 +925,20 @@ export class MainLoop {
     }));
   }
 
+  private noteDeliveredEventEvidence(outbound: readonly ContextRecord[]): void {
+    for (const { context } of outbound) {
+      for (const ref of context.frame?.events ?? []) {
+        const at = Date.parse(ref.ts);
+        if (!Number.isFinite(at)) continue;
+        const prev = this.recentDeliveredBySource.get(ref.source);
+        const prevAt = prev ? Date.parse(prev.ts) : -Infinity;
+        if (at > prevAt || (at === prevAt && ref.cursor > (prev?.cursor ?? -1))) {
+          this.recentDeliveredBySource.set(ref.source, ref);
+        }
+      }
+    }
+  }
+
   /**
    * 丢弃模型返回的保留帧调用并记录日志，其余调用照常执行。
    * 删除后没有工具调用的响应按自然结束处理。
@@ -1259,6 +1275,13 @@ export class MainLoop {
               }
             }
           }
+          if (!latest) {
+            const fallback = this.recentDeliveredBySource.get(source);
+            if (fallback) {
+              const at = Date.parse(fallback.ts);
+              if (at > latestAt || (at === latestAt && fallback.cursor > -1)) latest = fallback;
+            }
+          }
           return latest && { cursor: latest.cursor, ts: latest.ts };
         },
         queueExternalEvents: (events) => {
@@ -1366,6 +1389,8 @@ export class MainLoop {
           this.finishTurn();
           return;
         }
+        // 以实际成功的模型请求确认投递，入队、写入 session 或请求失败都不能建立跨交接凭据。
+        this.noteDeliveredEventEvidence(outbound);
         meters = res.attempts[res.attempts.length - 1].meters;
         this.lastUsage = usageCounters(meters);
         this.mainTrack?.recordAttempts(res.attempts, undefined, usage);
@@ -1934,6 +1959,7 @@ export class MainLoop {
     const sysMsg = await this.buildSystem();
     if (!this.active(generation)) return;
     session.reset([sysMsg]);
+    this.recentDeliveredBySource.clear();
     this.newInput.length = 0;
     this.d.transcript?.boundary('clear', {});
     this.finishTurn();

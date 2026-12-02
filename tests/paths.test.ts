@@ -17,6 +17,7 @@ import {
   repoRoot,
   resolveDeploymentRoot,
   resolveMainRepoRoot,
+  resolvePackagesRoot,
   runtimesRoot,
 } from '../src/paths.ts';
 
@@ -159,5 +160,17 @@ describe('本进程上的三个根', () => {
       (process.env[DEPLOYMENT_ROOT_ENV] ?? '').trim() !== '' || existsSync(join(repoRoot(), '.env'));
     if (configured) return; // 这台机器把部署根挪走了,判据不适用
     expect(deploymentDir('cortiv')).toBe(resolve(mainRepoRoot(), 'deployments', 'cortiv'));
+  });
+
+  it('resolvePackagesRoot 优先用当前检出的 bots/, 缺失时才回退主仓库', () => {
+    const root = tempRoot('paths-bots-');
+    const checkout = join(root, 'worktree');
+    const main = join(root, 'main');
+    mkdirSync(join(checkout, 'bots'), { recursive: true });
+    mkdirSync(join(main, 'bots'), { recursive: true });
+    expect(resolvePackagesRoot(checkout, () => main)).toBe(resolve(checkout, 'bots'));
+
+    rmSync(join(checkout, 'bots'), { recursive: true, force: true });
+    expect(resolvePackagesRoot(checkout, () => main)).toBe(resolve(main, 'bots'));
   });
 });

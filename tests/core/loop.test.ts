@@ -304,6 +304,63 @@ describe('MainLoop standard Response execution', () => {
     } finally { await rig.cleanup(); }
   });
 
+  it.each(['handoff', 'rejected-input', 'clear'] as const)(
+    'uses only acknowledged evidence across a %s boundary',
+    async boundary => {
+      const since = '2026-07-17T10:00:00+08:00';
+      const seen = vi.fn();
+      const probe: ToolDef = {
+        ...makeTool('probe', ''),
+        handler: async (_args, ctx) => {
+          seen(ctx.latestDeliveredEvent?.('game', since),
+            ctx.latestDeliveredEvent?.('chat', since),
+            ctx.latestDeliveredEvent?.('game', '2026-07-17T10:03:00+08:00'));
+          return 'ok';
+        },
+      };
+      const rig = makeRig({
+        silent: true,
+        worlds: [makeFakeIO('test', [probe])],
+        context: { contextOverflow: error => error.status === 400 && /context length/.test(error.body) },
+        onHandoff: async () => ({ tail: [] }),
+      });
+      const hasFrame = (cursor: number) => rig.session.records.some(record =>
+        record.context.frame?.events.some(ref => ref.cursor === cursor));
+      try {
+        rig.start();
+        rig.pushEvent('initialize');
+        await until(() => rig.llm.calls.length > 0);
+        const ev = rig.store.append({
+          source: 'game', type: 'game.snapshot', origin: 'external', text: 'snapshot before boundary',
+          contextDelivery: 'deliver', ts: '2026-07-17T10:02:00+08:00',
+        });
+        if (boundary === 'rejected-input') {
+          rig.llm.throwNext = new LLMError('LLM API 400', 400, 'maximum context length');
+        } else {
+          rig.llm.script(textReply('acknowledged snapshot'));
+        }
+        rig.bus.push({ event: ev }, { trigger: 'flush' });
+        if (boundary === 'rejected-input') {
+          await until(() => rig.llm.calls.length >= 2);
+        } else {
+          await until(() => rig.session.messages.some(message => message.content === 'acknowledged snapshot'));
+          expect(hasFrame(ev.cursor)).toBe(true);
+          if (boundary === 'clear') await rig.loop.clearSession();
+          else expect(rig.loop.requestContextHandoff()).toBe(true);
+        }
+        await until(() => !hasFrame(ev.cursor));
+        rig.llm.script(toolReply([{ name: 'probe' }]), textReply('done'));
+        rig.pushEvent('wakeup after boundary');
+        await until(() => seen.mock.calls.length === 1);
+        const request = rig.llm.calls.filter(call =>
+          call.messages.some(message => message.content.includes('wakeup after boundary'))).at(-1);
+        expect(request).toBeDefined();
+        expect(request?.messages.some(message => message.content.includes(ev.text))).toBe(false);
+        expect(seen).toHaveBeenCalledWith(boundary === 'handoff' ? { cursor: ev.cursor, ts: ev.ts } : undefined,
+          undefined, undefined);
+      } finally { await rig.cleanup(); }
+    },
+  );
   it('repairs a generated tool rejection once without replaying an earlier action or retaining the hint', async () => {
     const act = vi.fn(() => 'original receipt');
     const ended = vi.fn<NonNullable<Persona['onTurnEnded']>>();
