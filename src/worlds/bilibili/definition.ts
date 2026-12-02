@@ -45,8 +45,8 @@ export const BILIBILI: WorldDefinition<BilibiliConfigSection> = {
         en: 'Reads the latest observed public room title, description, category and broadcast state.',
       },
       bilibili_set_announcement: {
-        zh: '改写直播画面叠加层上的公告板文字。',
-        en: 'Rewrites the announcement board text on the stream overlay.',
+        zh: '将唯一参数 text 中的正文写到本机直播公告板。与观众对话使用当前发声工具。',
+        en: 'Writes only the text argument to the local overlay announcement board. Reply to viewers using the active speech tool.',
       },
       bilibili_update_video_queue: {
         zh: '改写直播画面上的视频排队列表:加入、移除、调整顺序或清空。',

@@ -5,6 +5,7 @@ import { message, functionResult, responseRecords, type ContextRecord } from '..
 import { responseRequest, textOf } from '../protocol/open-responses/context-helpers.ts';
 import { ResponseAccumulator } from '../protocol/open-responses/stream.ts';
 import { GenerationError, type ResponseClient } from './generation.ts';
+import { toolArgumentsCorrection } from './generated-tool-arguments.ts';
 import {
   NOT_EXECUTED_BARRIER,
   NOT_EXECUTED_INCOMPLETE,
@@ -43,13 +44,17 @@ export async function runForkLoop(opts: ForkLoopOptions): Promise<string> {
   const wrapUpAt = Math.min(Math.max(1, opts.softRounds ?? maxRounds - 1), Math.max(1, maxRounds - 1));
   const wrapUpHint = opts.wrapUpHint ?? 'Wrap up: give your conclusion next round, no more tool calls.';
   let lastContent = '';
+  let usedArgumentCorrection = false;
+  let pendingArgumentCorrection: ContextRecord | undefined;
   const runRound = async (round: number): Promise<'done' | 'continue'> => {
     let draft = new ResponseAccumulator();
     const settledLength = observed.length;
+    const outbound = pendingArgumentCorrection ? [...messages, pendingArgumentCorrection] : messages;
+    pendingArgumentCorrection = undefined;
     let generated;
     try {
-      generated = await llm.respond(responseRequest(spec, messages, schemas), {
-        role: id, sessionId: opts.track?.id, context: messages, nativeSpec: spec,
+      generated = await llm.respond(responseRequest(spec, outbound, schemas), {
+        role: id, sessionId: opts.track?.id, context: outbound, nativeSpec: spec,
         onEvent: event => {
           if (event.type === 'response.created') draft = new ResponseAccumulator();
           draft.accept(event);
@@ -60,7 +65,21 @@ export async function runForkLoop(opts: ForkLoopOptions): Promise<string> {
         },
       });
     } catch (error) {
-      if (error instanceof GenerationError) opts.track?.recordAttempts(error.attempts, observed);
+      if (error instanceof GenerationError) {
+        if (error.toolArgumentFailure) {
+          observed.splice(settledLength);
+          const correction = !usedArgumentCorrection && round < maxRounds && !opts.stopWhen?.()
+            ? toolArgumentsCorrection(error.toolArgumentFailure, schemas) : undefined;
+          log.warn('模型生成的工具参数未通过声明校验', { ...error.toolArgumentFailure, correctiveRequest: Boolean(correction) });
+          if (correction) {
+            usedArgumentCorrection = true;
+            pendingArgumentCorrection = message('developer', correction, { ephemeral: true });
+            opts.track?.recordAttempts(error.attempts, observed);
+            return 'continue';
+          }
+        }
+        opts.track?.recordAttempts(error.attempts, observed);
+      }
       throw error;
     }
     const output = responseRecords(generated.response, generated.origin);

@@ -1486,9 +1486,7 @@ describe('BilibiliWorld', () => {
       await tool.handler({ text: '今晚八点开播' }, toolCtx);
       const receipt = await tool.handler({ text: '' }, toolCtx);
 
-      expect(String(receipt)).toContain('[not executed]');
-      expect(String(receipt)).toContain('text');
-      expect(String(receipt)).not.toContain('cleared');
+      expect(receipt).toMatchObject({failed:true,text:expect.stringContaining('[not executed] text')});
       // 公告板一字不动
       expect(module.envPromptVars()['bilibili.agentAnnouncement']).toBe('今晚八点开播');
       // 告警口径保留:runlog 里数得出来
@@ -1501,8 +1499,21 @@ describe('BilibiliWorld', () => {
       const tool = module.tools()[0];
       await tool.handler({ text: '固定公告' }, toolCtx);
       const receipt = await tool.handler({ text: '   \n\t' }, toolCtx);
-      expect(String(receipt)).toContain('[not executed]');
+      expect(receipt).toMatchObject({failed:true,text:expect.stringContaining('[not executed]')});
       expect(module.envPromptVars()['bilibili.agentAnnouncement']).toBe('固定公告');
+      await module.stop();
+    });
+
+    it('使用 text 单字段契约并保留错误调用前的公告', async () => {
+      const { module } = await mount();
+      const tool = module.tools()[0];
+      expect(tool.parameters).toMatchObject({required:['text'],additionalProperties:false});
+      await tool.handler({ text: '固定公告' }, toolCtx);
+      for (const bad of [{}, { action:'update', text:'误传正文' }, { text:'字'.repeat(201) }]) {
+        expect(await tool.handler(bad, toolCtx)).toMatchObject({failed:true,
+          text:expect.stringContaining('{"text":"公告正文"}')});
+        expect(module.envPromptVars()['bilibili.agentAnnouncement']).toBe('固定公告');
+      }
       await module.stop();
     });
   });

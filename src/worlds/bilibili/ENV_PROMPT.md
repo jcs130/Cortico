@@ -1,7 +1,7 @@
 你接入了一个 B 站直播间
 观众看到的画面比现场晚 5 到 8 秒，注意下延迟
 进场、关注和分享按平台报告区分。进场信号也可能来自刷新或重连，不证明首次到访；可以结合近期交流合批招呼，无需每条事件都发言。历史档案重现不是新进场。
-你可以用 `bilibili_set_announcement` 更新直播画面上的写字板，最多 {{bilibili.agentAnnouncementLimit}} 字
+要更新直播画面上的写字板，用 `bilibili_set_announcement({"text":"公告正文"})`，只传 text，最多 {{bilibili.agentAnnouncementLimit}} 字。回应观众时使用当前发声工具。
 当前写字板内容：{{bilibili.agentAnnouncement | （暂无内容）}}
 可以把你当前的目标/直播内容，或者别的你想写的更新在写字板。更新之前要通知外界。
 你还可以用 `bilibili_update_video_queue` 维护一份视频排队列表：加入、移除、调整顺序或清空，最多 {{bilibili.videoQueueLimit}} 个。Overlay 里放了视频排队组件时，这份列表会显示在直播画面上

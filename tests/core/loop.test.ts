@@ -249,6 +249,84 @@ describe('MainLoop standard Response execution', () => {
     meters: { ...unknownMeters(), input: 10, output: 2, total: 12 },
   });
 
+  it.each(['succeeds', 'rejected again', 'unadvertised tool'] as const)('handles a generated argument correction that %s', async outcome => {
+    const ended = vi.fn();
+    const aborted = vi.fn();
+    const log = { ...nullLogger(), emit: vi.fn() };
+    const tool = vi.fn(() => 'executed');
+    const rig = makeRig({
+      silent: true, hooks: { onTurnEnded: ended }, log,
+      worlds: [makeFakeIO('test', [makeTool('change_state', tool)])],
+      outputTap: { onDelta: () => {}, onAbort: aborted },
+      resubmit: { maxConsecutive: 4, maxPerBatch: 4, backoffMs: [5_000] },
+    });
+    const requests: Request[] = [];
+    rig.llm.respond = async request => {
+      requests.push(request);
+      const response = createResponse('resp_schema_' + requests.length, request);
+      if (requests.length === 1 || outcome === 'rejected again') {
+        const name = outcome === 'unadvertised tool' ? 'absent' : 'change_state';
+        response.status = 'failed';
+        response.output = [functionCall('uncommitted', name, '{"radius":100}').item as FunctionCall];
+        throw new GenerationError('unbounded private diagnostics', [{ ...attempt(response.id), outcome: 'failed' }], response, origin, 0, 'private body', {
+          toolArgumentFailure: { toolName: name, instancePath: ['steps', 0, 'radius'], keyword: 'maximum' },
+        });
+      }
+      response.status = 'completed';
+      if (requests.length === 2) {
+        response.output = [functionCall('corrected', 'change_state', '{"radius":1}').item as FunctionCall];
+      }
+      return { response, origin, attempts: [attempt(response.id)] };
+    };
+    try {
+      rig.start();
+      rig.pushEvent('Update the target.');
+      await until(() => ended.mock.calls.length === 1, 1000);
+      expect(requests).toHaveLength(outcome === 'unadvertised tool' ? 1 : outcome === 'succeeds' ? 3 : 2);
+      if (requests.length >= 2) {
+        expect(JSON.stringify(requests[1].input)).toContain('change_state at /steps/0/radius (maximum)');
+        expect(JSON.stringify(requests[1].input)).not.toMatch(/uncommitted|private diagnostics|private body/u);
+      }
+      expect(rig.session.records.some(entry => entry.context.ephemeral)).toBe(false);
+      expect(rig.session.records.some(entry => entry.item.type === 'function_call' && entry.item.call_id === 'uncommitted')).toBe(false);
+      expect(rig.state.data.llmStall).toEqual({ since: 0, at: [] });
+      expect(tool).toHaveBeenCalledTimes(outcome === 'succeeds' ? 1 : 0);
+      if (outcome === 'succeeds') {
+        expect(JSON.stringify(requests[2].input)).not.toContain('service rejected');
+        expect(rig.session.records.some(entry => entry.item.type === 'function_call_output' && entry.item.call_id === 'corrected')).toBe(true);
+      }
+      expect(log.emit.mock.calls.some(([, , e]) => e?.data?.outcome === 'generated-arguments-rejected')).toBe(true);
+    } finally { await rig.cleanup(); }
+  });
+
+  it('keeps a real eager receipt and does not issue a corrective retry after an existing action', async () => {
+    const ended = vi.fn();
+    const act = vi.fn(() => 'actual eager receipt');
+    const rig = makeRig({ silent: true, hooks: { onTurnEnded: ended },
+      outputTap: { onDelta: () => {} }, worlds: [makeFakeIO('test', [makeTool('change_state', act)])] });
+    const respond = vi.spyOn(rig.llm, 'respond').mockImplementation(async (request, options) => {
+      const response = createResponse('resp_eager_then_reject', request);
+      const executed = functionCall('already_admitted', 'change_state', '{"radius":1}').item as FunctionCall;
+      const rejected = functionCall('uncommitted', 'change_state', '{"radius":100}').item as FunctionCall;
+      options?.onEvent?.({ type: 'response.output_item.done', sequence_number: 1, output_index: 0, item: executed });
+      response.status = 'failed';
+      response.output = [executed, rejected];
+      throw new GenerationError('handled failure', [{ ...attempt(response.id), outcome: 'failed' }], response, origin, 0, '', {
+        toolArgumentFailure: { toolName: 'change_state', keyword: 'maximum', instancePath: ['radius'] },
+      });
+    });
+    try {
+      rig.start(); rig.pushEvent('Change the target.');
+      await until(() => ended.mock.calls.length === 1);
+      expect(respond).toHaveBeenCalledTimes(1);
+      expect(act).toHaveBeenCalledTimes(1);
+      expect(rig.session.records.some(({ item }) => item.type === 'function_call_output'
+        && item.call_id === 'already_admitted' && item.output === 'actual eager receipt')).toBe(true);
+      expect(rig.session.records.some(({ item }) => item.type === 'function_call' && item.call_id === 'uncommitted')).toBe(false);
+      expect(rig.state.data.llmStall).toEqual({ since: 0, at: [] });
+    } finally { await rig.cleanup(); }
+  });
+
   it.each(['tool', 'user'] as const)('looks up only delivered evidence from the current %s request', async eventDelivery => {
     const since = '2026-07-17T10:00:00+08:00';
     const evidence = vi.fn();

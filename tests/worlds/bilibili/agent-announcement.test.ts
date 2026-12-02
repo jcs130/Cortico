@@ -44,7 +44,8 @@ describe('Agent 公告持久化', () => {
       'bilibili.agentAnnouncement': 'A😀BC',
       'bilibili.agentAnnouncementLimit': '4',
     });
-    expect(await tool.handler({ text: 'A😀BCD' }, { role: 'main', log: null as never })).toContain('[bad input]');
+    expect(await tool.handler({ text: 'A😀BCD' }, { role: 'main', log: null as never }))
+      .toMatchObject({ failed: true, text: expect.stringContaining('[bad input]') });
   });
 
   /*
@@ -60,10 +61,9 @@ describe('Agent 公告持久化', () => {
     const tool = module.tools()[0];
     await tool.handler({ text: '今晚十点开播' }, { role: 'main', log: null as never });
     const reply = await tool.handler({ text: '' }, { role: 'main', log: null as never });
-    expect(reply).toContain('text 是空串');
-    expect(reply).toContain('[not executed]');
+    expect(reply).toMatchObject({ failed: true, text: expect.stringContaining('[not executed] text 是空串') });
     // 旧的成功形字数口径不该再出现(它正是「空参数=成功」的示范样本)
-    expect(reply).not.toContain('0/15 chars');
+    expect(reply).not.toMatchObject({ text: expect.stringContaining('0/15 chars') });
     // 公告板保持原样,没有被抹掉
     expect(module.envPromptVars()['bilibili.agentAnnouncement']).toBe('今晚十点开播');
   });

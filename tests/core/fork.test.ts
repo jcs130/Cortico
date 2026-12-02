@@ -6,6 +6,8 @@ import { fakeBlobIntern } from './helpers.ts';
 import { nullLogger } from '../../src/core/util.ts';
 import type { ChatMessage, LLMChatOptions, LLMResult } from './fixture-types.ts';
 import type { ModelSpec, ToolDef, ToolSchema } from '../../src/core/types.ts';
+import { GenerationError, unknownMeters, type ResponseClient } from '../../src/core/generation.ts';
+import { createResponse, type Request } from '../../src/protocol/open-responses/index.ts';
 
 const SPEC: ModelSpec = { model: 'test', thinking: false };
 
@@ -46,6 +48,26 @@ function toolTexts(seen: ChatMessage[][]): string[] {
 }
 
 describe('runForkLoop 回合契约', () => {
+  it('makes one temporary corrective request and stops on a second rejected argument output', async () => {
+    const requests: Request[] = [];
+    const origin = { instance: 'test', module: 'test', model: 'test', compatibilityDomain: 'test' };
+    const llm: ResponseClient = { async respond(request) {
+      requests.push(request);
+      const response = createResponse('resp_schema_' + requests.length, request);
+      response.status = 'failed';
+      const attempts = [{ id: response.id, generationId: response.id, ordinal: 0, origin,
+        startedAt: new Date().toISOString(), elapsedMs: 0, requestId: null, responseId: response.id,
+        outcome: 'failed' as const, status: 200, serviceTier: null, charges: [], meters: unknownMeters() }];
+      throw new GenerationError('private diagnostics', attempts, response, origin, 0, 'private body', {
+        toolArgumentFailure: { toolName: 'touch', instancePath: [], keyword: 'required' },
+      });
+    } };
+    await expect(runForkLoop({ id: 'test', llm, spec: SPEC, messages: [{ role: 'user', content: 'Start' }],
+      tools: [touch], maxRounds: 5, log: nullLogger() })).rejects.toBeInstanceOf(GenerationError);
+    expect(requests).toHaveLength(2);
+    expect(JSON.stringify(requests[1].input)).toContain('touch at the argument root (required)');
+    expect(JSON.stringify(requests[1].input)).not.toContain('private body');
+  });
   it("收尾提醒出现在声明的 soft 轮", async () => {
     const llm = new ScriptedLLM(10);
     await runForkLoop({

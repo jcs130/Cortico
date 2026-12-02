@@ -207,9 +207,9 @@ export function bilibiliToolDecls(
     {
       name: 'bilibili_set_announcement',
       description:
-        'Write plain text to the Bilibili Overlay Agent announcement board. '
-        + 'Empty or whitespace-only text is rejected and the board keeps its current content. '
-        + 'The result reports the active character limit.',
+        'Update the local overlay announcement board. Use exactly {"text":"your announcement"} with no other fields. '
+        + 'This is a silent board update. Reply to viewers with the active speech tool. '
+        + `Use non-blank text of at most ${agentNoticeMaxChars} characters.`,
       tags: ['speak'],
       parameters: {
         type: 'object',
@@ -671,24 +671,24 @@ export class BilibiliWorld implements World {
       {
         ...announcementDecl,
         handler: async (args) => {
-          if (typeof args.text !== 'string') return '[bad input] text must be a string';
+          const limit = this.agentNoticeLimit();
+          const correction = `只传 {"text":"公告正文"}，正文为非空字符串且最多 ${limit} 字。`;
+          if (typeof args.text !== 'string' || Object.keys(args).some(key => key !== 'text'))
+            return { failed: true, text: `[not executed] 公告板保持原样。${correction}` };
 
           if (args.text.trim() === '') {
             this.host?.log.warn('bilibili_set_announcement 拒绝空白 text', {
-              limit: this.agentNoticeLimit(),
+              limit,
               textLength: args.text.length,
             });
-            return (
-              '[not executed] 传入的 text 是空串或纯空白,这次调用没有执行,公告板保持原样。'
-              + '要写公告就把正文写进 text 再调一次;这个工具不接受用空串清空公告板。'
-            );
+            return { failed: true, text: `[not executed] text 是空串或纯空白，公告板保持原样。${correction}` };
           }
           try {
             const state = this.setAgentAnnouncement(args.text);
             const count = Array.from(state.text).length;
-            return `[announcement updated] ${count}/${this.agentNoticeLimit()} chars: ${state.text}`;
+            return `[announcement updated] ${count}/${limit} chars: ${state.text}`;
           } catch (error) {
-            return `[bad input] ${error instanceof Error ? error.message : String(error)}`;
+            return { failed: true, text: `[bad input] ${error instanceof Error ? error.message : String(error)}。${correction}` };
           }
         },
       },
