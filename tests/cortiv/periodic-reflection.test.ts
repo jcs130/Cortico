@@ -52,6 +52,7 @@ describe('bounded periodic reflection', () => {
     expect(request).toMatchObject({ id: 'reflection', provider: 'cormy-official-reflection', tools: [] });
     const wire = JSON.stringify(request.messages);
     expect(wire).toContain('task:3');
+    expect(wire).not.toContain('task:2');
     expect(wire).toContain('actual-code');
     expect(wire).toContain('observedEffect');
     expect(wire).not.toMatch(/player chat|diagnostic detail|should not be sent|extra effect text|task:4/);

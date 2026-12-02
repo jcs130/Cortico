@@ -65,26 +65,35 @@ function readReceipt(event: EventEnvelope, eventType: string): Receipt | null {
   return steps.length ? { cursor: event.cursor, id: execution.id, phase: execution.phase, steps } : null;
 }
 
-function actionable(receipts: readonly Receipt[]): boolean {
-  if (receipts.length < MIN_RECEIPTS) return false;
-  const bySkill = new Map<string, { failures: number; successes: number }>();
+function selectEvidence(receipts: readonly Receipt[]): Receipt[] {
+  if (receipts.length < MIN_RECEIPTS) return [];
+  const bySkill = new Map<string, { failures: number; successes: number; last: number }>();
   for (const receipt of receipts) {
     const failures = new Set(receipt.steps.filter(step => step.outcome === 'fail' || step.outcome === 'partial').map(step => step.skill));
     const successes = new Set(receipt.steps.filter(step => step.outcome === 'ok').map(step => step.skill));
     for (const skill of new Set([...failures, ...successes])) {
-      const counts = bySkill.get(skill) ?? { failures: 0, successes: 0 };
+      const counts = bySkill.get(skill) ?? { failures: 0, successes: 0, last: 0 };
       counts.failures += Number(failures.has(skill));
       counts.successes += Number(successes.has(skill));
+      counts.last = Math.max(counts.last, receipt.cursor);
       bySkill.set(skill, counts);
     }
   }
-  return [...bySkill.values()].some(({ failures, successes }) => failures >= 2 || (failures >= 1 && successes >= 1));
+  const selected = [...bySkill.entries()]
+    .filter(([, counts]) => counts.failures >= 2 || (counts.failures >= 1 && counts.successes >= 1))
+    .sort(([, a], [, b]) => b.failures - a.failures || b.last - a.last)[0]?.[0];
+  if (!selected) return [];
+  return receipts.flatMap(receipt => {
+    const steps = receipt.steps.filter(step => step.skill === selected);
+    return steps.length ? [{ ...receipt, steps }] : [];
+  });
 }
 
 function proposal(text: string, key: string, cursor: number, receipts: readonly Receipt[]): Candidate | null {
   if (text.length > 1800) return null;
   try {
-    const value = record(JSON.parse(text));
+    const fenced = text.trim().match(/^```(?:json)?\s*([\s\S]*?)\s*```$/iu);
+    const value = record(JSON.parse(fenced?.[1] ?? text));
     if (!value || !Array.isArray(value.sourceCursors)) return null;
     const sourceCursors = [...new Set(value.sourceCursors)];
     const nextTest = value.nextTest;
@@ -191,10 +200,10 @@ export class PeriodicReflection {
     }
     this.receipts = this.receipts.slice(-MAX_RECEIPTS);
     const now = Date.now();
-    if (this.running || (state.startedAt > 0 && now - state.startedAt < Math.max(90, policy.minIntervalMinutes || 90) * 60_000)
-      || !actionable(this.receipts)) return;
-    const receipts = this.receipts;
-    const cursor = Math.max(...receipts.map(receipt => receipt.cursor));
+    if (this.running || (state.startedAt > 0 && now - state.startedAt < Math.max(90, policy.minIntervalMinutes || 90) * 60_000)) return;
+    const receipts = selectEvidence(this.receipts);
+    if (!receipts.length) return;
+    const cursor = Math.max(...this.receipts.map(receipt => receipt.cursor));
     const started = { ...this.state(core), startedAt: now, consumedCursor: cursor };
     if (!this.save(core, started)) return;
     this.receipts = [];
@@ -213,7 +222,7 @@ export class PeriodicReflection {
           message('system', '只分析本次结构化实测回执的可重复失败或成败差异。区分已观测与待验证。'
             + '提出一个可检验的改法和验收条件，不发指令、不写已完成。只返 JSON：'
             + '{"sourceCursors":[两个以上原始游标],"nextTest":"要验证的改法","expected":"可观察的验收条件"}。'
-            + '证据不足返 null。'),
+            + 'nextTest 最多 150 字，expected 最多 100 字；只引用 2 至 4 个原游标。证据不足返 null。'),
           message('user', JSON.stringify(receipts)),
         ],
       });
