@@ -3727,6 +3727,27 @@ describe("MainLoop 连续失败与恢复通知", () => {
     assertPairing(rig.session.messages);
   });
 
+  it('keeps standalone ephemeral Persona events out of later delivery and handoff state', async () => {
+    rig = makeRig({ hooks: { onDelivery: ({ events }) => {
+      if (!events.some(event => event.text.includes('game terminal'))) return;
+      rig.loop.injectInternal('one-shot reflection', 'reflection', undefined, { ephemeral: true });
+      rig.loop.injectInternal('normal durable note', 'notice');
+    } } });
+    rig.start();
+    await until(() => rig.llm.calls.length >= 1);
+    rig.llm.script(textReply('checked'));
+    rig.pushEvent('game terminal');
+    await until(() => rig.session.messages.some(m => m.content.includes('one-shot reflection')));
+    expect(rig.session.messages.find(m => m.content.includes('one-shot reflection'))).toMatchObject({ ephemeral: true });
+    expect(rig.session.messages.some(m => m.content.includes('normal durable note'))).toBe(true);
+    rig.llm.script(textReply('next'));
+    rig.pushEvent('next turn');
+    await until(() => rig.session.messages.some(m => m.content.includes('next turn')));
+    expect(rig.session.messages.some(m => m.content.includes('one-shot reflection'))).toBe(false);
+    expect(rig.session.messages.some(m => m.content.includes('normal durable note'))).toBe(true);
+    expect(rig.store.range({}).some(e => e.type === 'reflection' && e.ephemeral)).toBe(true);
+  });
+
   it("ephemeral 与普通内部项混合投递时保留整条消息", async () => {
     rig = makeRig();
     rig.start();

@@ -646,6 +646,8 @@ describe('CortiV 并行梦', () => {
   let forks: ForkOptions[];
   let forkResult: () => Promise<string>;
   let references: Array<unknown>;
+  let dreamPolicy: { minIntervalMinutes: number | null; maxRounds: number; maxTranscriptChars: number };
+  let personaState: Record<string, unknown>;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'cormini-mem-'));
@@ -654,7 +656,9 @@ describe('CortiV 并行梦', () => {
     forks = [];
     references = [];
     forkResult = async () => '(nothing)';
-    p = new CortiV({ memoryDir: dir, context: NOTE_CONTEXT });
+    dreamPolicy = { minIntervalMinutes: 0, maxRounds: 20, maxTranscriptChars: 120_000 };
+    personaState = {};
+    p = new CortiV({ memoryDir: dir, context: NOTE_CONTEXT, dreamPolicy: () => dreamPolicy });
     p.attach(
       makeFakeHarnessApi({
         injectInternal: (text, kind) => injected.push({ text, kind }),
@@ -667,6 +671,7 @@ describe('CortiV 并行梦', () => {
             if (opts?.event === 'memory.reference') references.push(opts.data);
           },
         },
+        personaState: () => personaState,
         spawnFork: async (opts) => {
           forks.push(opts);
           return forkResult();
@@ -708,10 +713,63 @@ describe('CortiV 并行梦', () => {
     expect(body).not.toContain('重复旧消息');
   });
 
+  it('限频时每次交接都落盘，冷却跨热重启，近期输入和轮次独立受限', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    dreamPolicy = { minIntervalMinutes: 45, maxRounds: 6, maxTranscriptChars: 2000 };
+    const start = Date.parse('2026-12-03T00:00:00Z');
+    const snapshot = records([
+      { role: 'user', content: '最早记录'.repeat(400) },
+      { role: 'user', content: '中间记录'.repeat(400) },
+      { role: 'user', content: '最新记录'.repeat(200) },
+    ]);
+    vi.setSystemTime(start);
+    await p.onHandoff(snapshot, HANDOFF_CTX);
+    expect(forks).toHaveLength(1);
+    expect(forks[0].messages.at(-1)?.content).toContain('最新记录');
+    expect(forks[0].messages.at(-1)?.content).not.toContain('最早记录');
+    expect(forks[0].messages.at(-1)?.content.length).toBeLessThanOrEqual(2000);
+    expect(p.declareSessions().find(d => d.id === 'dream')?.rounds().hard).toBe(6);
+    expect(externals.length).toBeGreaterThan(0);
+
+    const reopened = new CortiV({ memoryDir: dir, context: NOTE_CONTEXT, dreamPolicy: () => dreamPolicy });
+    reopened.attach(makeFakeHarnessApi({
+      personaState: () => personaState,
+      injectInternal: (text, kind) => injected.push({ text, kind }),
+      sessionInfo: sessionInfoOf(900),
+      spawnFork: async (opts) => { forks.push(opts); return '(nothing)'; },
+    }));
+    vi.setSystemTime(start + 44 * 60_000);
+    await reopened.onHandoff(snapshot, HANDOFF_CTX);
+    expect(forks).toHaveLength(1);
+    expect(readdirSync(join(dir, HANDOFF_DIR))).toHaveLength(2);
+    expect(injected.filter(e => e.kind === 'handoff').at(-1)?.text).not.toContain('后台正在整理');
+
+    vi.setSystemTime(start + 45 * 60_000);
+    await reopened.onHandoff(snapshot, HANDOFF_CTX);
+    expect(forks).toHaveLength(2);
+    expect(readdirSync(join(dir, HANDOFF_DIR))).toHaveLength(3);
+  });
+
+  it('限频未配置新队列：正在整理时只保存交接，不排后续模型任务', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    dreamPolicy.minIntervalMinutes = 45;
+    let finish!: (value: string) => void;
+    forkResult = () => new Promise<string>((resolve) => { finish = resolve; });
+    const snapshot = records([{ role: 'user', content: '新的交接事实' }]);
+    await p.onHandoff(snapshot, HANDOFF_CTX);
+    vi.setSystemTime(Date.now() + 60 * 60_000);
+    await p.onHandoff(snapshot, HANDOFF_CTX);
+    expect(forks).toHaveLength(1);
+    expect(readdirSync(join(dir, HANDOFF_DIR))).toHaveLength(2);
+    finish('(nothing)');
+    await sleep(0);
+    expect(forks).toHaveLength(1);
+  });
+
   it('声明 dream session:同档模型、只有文件工具、不收事件', () => {
     const decls = p.declareSessions();
     // main / dream / cognition(World 请托的后台构思,见 tests/cortiv/cognition.test.ts)
-    expect(decls.map((d) => d.id).sort()).toEqual(['cognition', 'dream', 'main']);
+    expect(decls.map((d) => d.id).sort()).toEqual(['cognition', 'dream', 'main', 'reflection']);
     const dream = decls.find((d) => d.id === 'dream')!;
     expect(dream.persistent).toBe(false);
     expect(dream.receivesEvents).toBe(false);

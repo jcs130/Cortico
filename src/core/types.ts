@@ -496,6 +496,8 @@ export function defaultExternalizes(event: StreamEvent): boolean {
 export interface ForkOptions {
   /** 已声明的 session id；默认工具和轮数上限来自该声明，模型来自当前 provider。 */
   id: string;
+  /** Trusted Persona-selected provider instance; defaults to the active provider if omitted. */
+  provider?: string;
   /** 完整的初始上下文，由 Persona 构造。 */
   messages: ContextRecord[];
   tools?: ToolDef[];
@@ -551,7 +553,7 @@ export interface ContextHandoffResult {
 /** Persona 访问 Core 的接口。 */
 export interface CoreApi {
   /** 向接收事件的 session 注入内部事件；立即落库，正文由 Persona 提供，blobs 同 WorldHost.pushEvent 落库。 */
-  injectInternal(text: string, kind?: string, blobs?: BlobInput[]): void;
+  injectInternal(text: string, kind?: string, blobs?: BlobInput[], opts?: { ephemeral?: true }): void;
   /** 注入内部事件，在投递时调用 render；渲染与持久化规则见 DeferredEventSpec。 */
   injectDeferred(kind: string, render: DeferredEventSpec['render']): void;
   /**

@@ -7,11 +7,12 @@ import { describeTools, type WorldDeclaration, type WorldSection } from 'cortico
 import type { ConsoleConfigSection } from 'cortico/worlds/console/config.ts';
 import type { BilibiliConfigSection } from 'cortico/worlds/bilibili/config.ts';
 import type { MinecraftConfigSection } from 'cortico/worlds/minecraft/config.ts';
-import { CORTIV_TOOL_DECLS, CortiV } from './persona/persona.ts';
+import { CORTIV_TOOL_DECLS, CortiV, DEFAULT_DREAM_POLICY, type DreamPolicy } from './persona/persona.ts';
 import { CORMINI_TOOL_SUMMARIES, type ContextStagePolicy } from '../cormini/persona/persona.ts';
 import { contextStageConfigGroup } from '../cormini/persona/config.ts';
 import { readTextFile } from 'cortico/core/util.ts';
 import { performanceFeed } from './performance-feed.ts';
+import { DEFAULT_REFLECTION_POLICY, type ReflectionPolicy } from './persona/periodicReflection.ts';
 
 const HERE = resolve(import.meta.dirname);
 
@@ -86,11 +87,58 @@ export const CORTIV_RHYTHM_CONFIG_GROUP: ConfigGroup = {
   },
 };
 
+export const CORTIV_DREAM_CONFIG_GROUP: ConfigGroup = {
+  id: 'cortiv-dream',
+  owner: 'persona',
+  schema: {
+    type: 'object',
+    title: '交接后台整理',
+    description: '调节可选的后台记忆整理。每次交接仍立即保存笔记并继续主会话。',
+    properties: {
+      'dream.minIntervalMinutes': {
+        type: 'number', minimum: 0, maximum: 1440, nullable: true, 'x-hot': true,
+        title: '起次间隔（分钟）',
+        description: '按后台整理开始时间计算，0 为每次交接都整理，留空关闭后台整理。',
+      },
+      'dream.maxRounds': {
+        type: 'integer', minimum: 2, maximum: 20, 'x-hot': true, title: '整理轮数上限',
+      },
+      'dream.maxTranscriptChars': {
+        type: 'integer', minimum: 2000, maximum: 120000, 'x-hot': true, title: '交接记录字符上限',
+        description: '低于 120000 时优先保留近期内容，按实际时间顺序送达。',
+      },
+    },
+  },
+};
+
+export const CORTIV_REFLECTION_CONFIG_GROUP: ConfigGroup = {
+  id: 'cortiv-reflection',
+  owner: 'persona',
+  schema: {
+    type: 'object',
+    title: '证据复盘',
+    description: '来自同一连接的结构化终态足够时，后台产生带证据引用的待验证候选。',
+    properties: {
+      'reflection.provider': {
+        type: 'string', nullable: true, 'x-hot': true, title: '复盘专用模型端点',
+        description: '填写已有端点的实例名；留空关闭，不切换主对话端点。',
+      },
+      'reflection.source': { type: 'string', 'x-hot': true, title: '来源 ID' },
+      'reflection.eventType': { type: 'string', 'x-hot': true, title: '终态事件类型' },
+      'reflection.minIntervalMinutes': {
+        type: 'number', minimum: 90, maximum: 1440, 'x-hot': true, title: '起次间隔（分钟）',
+      },
+    },
+  },
+};
+
 export interface CortiVConfig extends CoreConfig {
   /** 阶段长度三项归Persona,摘思维链与首轮对话两项归 core;同住 context 段。 */
   context: CoreConfig['context'] & ContextStagePolicy;
   rounds: { soft: number; hard: number };
   cognition: { enabled: boolean };
+  dream: DreamPolicy;
+  reflection: ReflectionPolicy;
   tick: {
     /** null disables baseline wakeups. */
     intervalMinutes: number | null;
@@ -133,6 +181,8 @@ function build(loaded: LoadedConfig<CortiVConfig>, worlds: World[]): BotParts<Co
     boundedContext,
     // 现读:WebUI 上关掉,下一次 World 来请托时句柄就已经不在了(不用重启)。
     cognitionEnabled: () => cfg.cognition.enabled,
+    dreamPolicy: () => cfg.dream,
+    reflectionPolicy: () => cfg.reflection,
     tickDelayMs: () =>
       cfg.tick.intervalMinutes === null || cfg.tick.intervalMinutes <= 0
         ? null
@@ -155,6 +205,8 @@ function build(loaded: LoadedConfig<CortiVConfig>, worlds: World[]): BotParts<Co
         contextStageConfigGroup('cortiv', language),
         CORTIV_RHYTHM_CONFIG_GROUP,
         CORTIV_COGNITION_CONFIG_GROUP,
+        CORTIV_DREAM_CONFIG_GROUP,
+        CORTIV_REFLECTION_CONFIG_GROUP,
       ],
       onConfigSaved: (groupId) => {
         if (groupId === CORTIV_RHYTHM_CONFIG_GROUP.id) persona.refreshRhythm();
@@ -186,6 +238,8 @@ const definition: BotDefinition<CortiVConfig> = {
     tick: { intervalMinutes: 5, maxBackoff: 2 },
     // 默认开:蓝图设计就走这条,关掉它 Minecraft 那边的 design 只能如实拒收。
     cognition: { enabled: true },
+    dream: { ...DEFAULT_DREAM_POLICY },
+    reflection: { ...DEFAULT_REFLECTION_POLICY },
     rounds: { soft: 6, hard: 12 },
     // World 段不在这里:实现的默认值由启动器补。人格身份与演出选择
     // (`minecraft.username`、`vtuber.delayedSources`、要不要开视觉)在

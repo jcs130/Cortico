@@ -227,7 +227,7 @@ export class Core<C extends CoreConfig = CoreConfig> {
 
   private makeApi(): CoreApi {
     return {
-      injectInternal: (text, kind, blobs) => this.loop.injectInternal(text, kind, blobs),
+      injectInternal: (text, kind, blobs, opts) => this.loop.injectInternal(text, kind, blobs, opts),
       injectDeferred: (kind, render) => this.loop.injectDeferred(kind, render),
       injectExternal: (text, kind, blobs) => this.loop.injectExternal(text, kind, blobs),
       requestContextHandoff: () => this.loop.requestContextHandoff(),
@@ -341,6 +341,9 @@ export class Core<C extends CoreConfig = CoreConfig> {
   async spawnFork(opts: ForkOptions): Promise<string> {
     const decl = this.sessionDecls.get(opts.id);
     if (!decl) throw new Error(`未声明的session: ${opts.id}`);
+    const spec = opts.provider === undefined ? this.activeSpec() : this.loaded.config.providers?.[opts.provider]?.spec;
+    if (!spec) throw new Error('Explicit fork provider is missing or has no model configured');
+    const llm = opts.provider === undefined ? (this.llm.bind?.() ?? this.llm) : this.providers.bind(opts.provider);
     let observedMessages = opts.messages;
     const track = this.sessions.open(decl.id, decl.label, {
       messagesRef: () => observedMessages,
@@ -349,8 +352,8 @@ export class Core<C extends CoreConfig = CoreConfig> {
     try {
       return await runForkLoop({
         id: decl.id,
-        llm: this.llm.bind?.() ?? this.llm,
-        spec: this.activeSpec(),
+        llm,
+        spec,
         messages: opts.messages,
         tools: opts.tools ?? decl.tools(),
         maxRounds: decl.rounds().hard,
