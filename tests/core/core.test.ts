@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Core, type WorldFailure } from "./fixture-core.ts";
+import { adaptClient } from './fixture-protocol.ts';
 import type { LoadedConfig } from '../../src/core/config.ts';
 import type { BotConfig } from '../../bots/corti-soulmate/assemble.ts';
 import type {
@@ -131,6 +132,24 @@ describe('Core · session 声明与 fork 原语', () => {
     const stats = core.sessions.list().find((s) => s.role === 'sidethought');
     expect(stats?.calls).toBe(2);
     expect(stats?.endedAt).not.toBeNull();
+  });
+
+  it('binds an explicit fork provider and spec without switching or falling back to the foreground', async () => {
+    const { core, llm } = build({ extraSessions: [forkDecl()] });
+    const original = core.activeProviderEntry();
+    core.loaded.config.providers.review = {
+      ...original.entry, spec: { ...core.activeSpec(), model: 'review-model', thinking: true, reasoningEffort: 'high' },
+    };
+    const background = new FakeLLM();
+    background.script(textReply('checked'));
+    const bind = vi.spyOn(core.providers, 'bind').mockReturnValueOnce(adaptClient(background));
+    await expect(core.spawnFork({ id: 'sidethought', provider: 'review', messages: [] })).resolves.toBe('checked');
+    expect(bind).toHaveBeenCalledWith('review');
+    expect(background.calls[0].spec).toMatchObject({ model: 'review-model', thinking: true, reasoningEffort: 'high' });
+    expect(llm.calls).toHaveLength(0);
+    expect(core.activeProviderEntry().name).toBe(original.name);
+    await expect(core.spawnFork({ id: 'sidethought', provider: 'missing', messages: [] })).rejects.toThrow('Explicit fork provider');
+    expect(bind).toHaveBeenCalledTimes(1);
   });
 
   it('首轮未完成时也能观察流式进度', async () => {

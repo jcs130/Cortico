@@ -105,6 +105,25 @@ it('renames historical directories and every deployment reference while retainin
   expect(JSON.parse(readFileSync(join(other, 'config.json'), 'utf8'))).toEqual({ activeProvider: 'Renamed', unrelated: 7 });
   expect(() => hub.delete('Renamed', hub.detail('Renamed', 'en').revision)).toThrow('other');
 });
+it('respects a deployment-scoped provider catalog across refresh and provider operations', async () => {
+  const { hub, root, file, cfg, settings } = fixture();
+  const chosen = hub.save(null, { name: 'Chosen', entry }, 'en');
+  hub.save(null, { name: 'Legacy', entry }, 'en');
+  writeFileSync(file, JSON.stringify({ providerCatalog: ['Chosen'], activeProvider: 'Chosen' }));
+  cfg.providerCatalog = ['Chosen'];
+  expect(hub.list('en').providers.map(row => row.name)).toEqual(['Chosen']);
+  expect(() => hub.activate('Legacy', 'en')).toThrow();
+  expect(() => hub.detail('Legacy', 'en')).toThrow();
+  expect(() => hub.save(null, { name: 'New', entry }, 'en')).toThrow();
+  expect(() => settings.save('New', entry, 'en')).toThrow();
+  await expect(hub.action('Legacy', 'models', 'en', { entry })).rejects.toMatchObject({ status: 404 });
+  expect(() => hub.delete('Chosen', chosen.revision)).toThrow();
+  expect(existsSync(join(root, 'Legacy', 'config.json'))).toBe(true);
+  delete cfg.providerCatalog;
+  expect(hub.list('en').providers.map(row => row.name)).toEqual(['Chosen', 'Legacy']);
+  expect(() => hub.delete('Chosen', hub.detail('Chosen', 'en').revision)).toThrow();
+});
+
 it('missing modules remain visible and cannot be activated', () => {
   const { hub, root } = fixture();
   mkdirSync(join(root, 'Legacy'));

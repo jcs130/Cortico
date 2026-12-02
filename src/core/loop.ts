@@ -748,17 +748,20 @@ export class MainLoop {
     const lines: string[] = [];
     const events: EventEnvelope[] = [];
     const internals: EventEnvelope[] = [];
+    const ephemeralInternals: EventEnvelope[] = [];
     let ephemeralCount = 0;
     for (const e of delivered) {
       if (e.origin === 'internal') {
-        lines.push(e.text);
-        internals.push(e);
-        if (e.ephemeral) ephemeralCount++;
+        if (e.ephemeral && e.meta?.standaloneEphemeral === true) ephemeralInternals.push(e);
+        else {
+          lines.push(e.text);
+          internals.push(e);
+          if (e.ephemeral) ephemeralCount++;
+        }
       } else events.push(e);
     }
     const inUser = this.eventDelivery() === 'user';
     if (events.length > 0 && inUser) lines.push(renderEventLines(events));
-    // 仅当整条消息都可清除时标记 ephemeral，混合消息需保留其他内容。
     const ephemeral = ephemeralCount > 0 && ephemeralCount === internals.length && events.length === 0;
     if (!this.active(generation)) return false;
     this.dropEphemeral();
@@ -776,11 +779,16 @@ export class MainLoop {
       session.append(msg);
     }
     if (events.length > 0 && !inUser) this.appendEventFrame(events);
+    if (ephemeralInternals.length > 0) {
+      const blobs = eventBlobs(ephemeralInternals);
+      session.append(message('user', ephemeralInternals.map(e => e.text).join('\n'),
+        { ephemeral: true, ...(blobs.length > 0 ? { blobs } : {}) }));
+    }
     const worldIds = new Set(this.d.worlds.all().map((world) => world.id));
     this.noteInput(session.records.slice(appendedFrom), delivered.map((e) => ({ source: worldIds.has(e.source) ? e.source : null, text: e.text })));
     this.noteHandled(delivered, generation);
     this.notifySettled(delivered, 'delivered');
-    const changed = lines.length > 0 || events.length > 0;
+    const changed = lines.length > 0 || events.length > 0 || ephemeralInternals.length > 0;
     if (changed) this.batchesHandled++;
     return changed;
   }
@@ -2249,9 +2257,9 @@ export class MainLoop {
   }
 
   /** 注入 Persona 提供的内部文本。onDelivery 完成前加入当前批，其余时刻进入总线。 */
-  injectInternal(text: string, kind = 'notice', blobs?: BlobInput[]): void {
+  injectInternal(text: string, kind = 'notice', blobs?: BlobInput[], opts?: { ephemeral?: true }): void {
     if (!this.activeNow()) return;
-    const item = this.internalItem('persona', kind, text, blobs);
+    const item = this.internalItem('persona', kind, text, blobs, opts);
     if (this.deliveryCollector) {
       this.deliveryCollector.push(item.event);
       return;
@@ -2286,7 +2294,7 @@ export class MainLoop {
    * 内部项与外部事件共用事件库和游标，origin 标记为 internal；调用方决定投递时机。
    * source 记录生产方。
    */
-  private internalItem(source: string, type: string, text: string, inputs?: BlobInput[]): WakeItem & { event: EventEnvelope } {
+  private internalItem(source: string, type: string, text: string, inputs?: BlobInput[], opts?: { ephemeral?: true }): WakeItem & { event: EventEnvelope } {
     const { store, cfg } = this.d;
     const blobs = this.d.blobs.intern(inputs);
     const event = store.append({
@@ -2296,6 +2304,7 @@ export class MainLoop {
       origin: 'internal',
       text: withBlobLines(text, blobs),
       ...(blobs ? { blobs } : {}),
+      ...(opts?.ephemeral ? { ephemeral: true as const, meta: { standaloneEphemeral: true } } : {}),
     });
     return { event };
   }

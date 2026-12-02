@@ -10,6 +10,7 @@ import { readTextFile } from '../../core/util.ts';
 import type { ProviderModule } from '../base.ts';
 import { validateEntry, withContextWindows } from '../configuration.ts';
 import { validateProviderName, defaultSecretName } from '../name.ts';
+import { readSharedProviderCatalog } from '../catalog.ts';
 import { providerModules, removeProviderModule, type ProviderRegistry } from '../registry.ts';
 import type { ProviderSettings } from './settings.ts';
 import { quotePrices } from '../pricebook.ts';
@@ -39,18 +40,17 @@ export class ProviderHub {
     if (!name || dirname(path) !== resolve(this.root)) throw hubError(S => S.invalidIdentifier);
     return path;
   }
+  private assertVisible(name: string): void {
+    if (this.config.providerCatalog && !this.config.providerCatalog.includes(name))
+      throw hubError(S => S.unknownInstance, 404);
+  }
   private revision(name: string): string {
     const dir = this.path(name);
     return createHash('sha256').update(['config.json', '.env'].map(file =>
       existsSync(join(dir, file)) ? readFileSync(join(dir, file)).toString('base64') : '').join(':')).digest('hex');
   }
   private refresh(): void {
-    const entries: Record<string, LLMProviderEntry> = Object.create(null);
-    if (existsSync(this.root)) for (const dir of readdirSync(this.root, { withFileTypes: true })) {
-      if (!dir.isDirectory() || (dir.name === '.write-lock' || dir.name.startsWith('.transaction-') || dir.name.startsWith('.deleted-'))) continue;
-      const file = join(this.root, dir.name, 'config.json');
-      if (existsSync(file)) entries[dir.name] = JSON.parse(readTextFile(file));
-    }
+    const entries = readSharedProviderCatalog(this.root, this.config.providerCatalog);
     for (const name of new Set([...Object.keys(entries), ...Object.keys(this.config.providers)])) {
       const revision = entries[name] ? this.revision(name) : '';
       if (JSON.stringify(entries[name]) !== JSON.stringify(this.config.providers[name]) || this.revisions.get(name) !== revision) this.registry.invalidate(name);
@@ -58,7 +58,9 @@ export class ProviderHub {
     }
     this.config.providers = entries;
     const disk = readJsonObject(this.file);
-    if (typeof disk.activeProvider === 'string') this.config.activeProvider = disk.activeProvider;
+    if (typeof disk.activeProvider === 'string'
+        && (!this.config.providerCatalog || this.config.providerCatalog.includes(disk.activeProvider)))
+      this.config.activeProvider = disk.activeProvider;
   }
   moduleList(language: Language) {
     return this.modules.map(module => ({ id: module.id, title: module.localize?.(language)?.title ?? module.title,
@@ -133,6 +135,7 @@ export class ProviderHub {
     return [connectionGroup(name, entry, language), ...(module?.config?.(name, entry, language) ?? [])];
   }
   async preview(name: string, entry: LLMProviderEntry, panel: string, method: string, args: unknown[], language: Language) {
+    this.assertVisible(name);
     this.path(name);
     const module = this.modules.find(module => module.id === entry.kind);
     if (!module?.webUi) throw hubError(S => S.modulePanelMissing);
@@ -154,7 +157,7 @@ export class ProviderHub {
     const result = await contribution.invoke?.(panel, method, args);
     return { result, entry: draft };
   }
-  private references(name: string): string[] {
+  private deploymentFiles(): Set<string> {
     const files = new Set([this.file]);
     const parent = dirname(this.root);
     for (const dir of readdirSync(parent, { withFileTypes: true })) {
@@ -162,7 +165,16 @@ export class ProviderHub {
       const file = join(parent, dir.name, 'config.json');
       if (existsSync(file) && existsSync(join(parent, dir.name, 'deployment.json'))) files.add(file);
     }
-    return [...files].filter(file => readJsonObject(file).activeProvider === name);
+    return files;
+  }
+  private references(name: string): string[] {
+    return [...this.deploymentFiles()].filter(file => readJsonObject(file).activeProvider === name);
+  }
+  private catalogReferences(name: string): string[] {
+    return [...this.deploymentFiles()].filter(file => {
+      const names = readJsonObject(file).providerCatalog;
+      return Array.isArray(names) && names.includes(name);
+    });
   }
   private locked<T>(work: () => T): T {
     mkdirSync(this.root, { recursive: true });
@@ -177,7 +189,7 @@ export class ProviderHub {
   /** Checks persisted endpoints and withdraws the module before yielding to the package manager. */
   removeModule(id: string, remove: () => Promise<string>): Promise<string> {
     return this.locked(() => {
-      const users = Object.entries(this.config.providers).filter(([, entry]) => entry.kind === id).map(([name]) => name);
+      const users = Object.entries(readSharedProviderCatalog(this.root)).filter(([, entry]) => entry.kind === id).map(([name]) => name);
       if (users.length) throw hubError(S => S.kindInUse(users.join(', ')), 409);
       return removeProviderModule(id, remove);
     });
@@ -186,10 +198,13 @@ export class ProviderHub {
     return this.locked(() => {
       const { name } = input;
       if (typeof name !== 'string') throw hubError(S => S.nameRequired);
+      this.assertVisible(name);
       const prior = original ? this.config.providers[original] : undefined;
       if (original && !prior) throw hubError(S => S.unknownInstance, 404);
       if (original) this.checkRevision(original, input.expectedRevision);
       if (name !== original) {
+        const scoped = original ? this.catalogReferences(original) : [];
+        if (scoped.length) throw hubError(S => S.inUse(scoped.map(file => basename(dirname(file))).join(', ')), 409);
         const problem = validateProviderName(name);
         if (problem) throw hubError(S => problem === 'shape' ? S.nameShape : S.nameReserved);
         if (readdirSync(this.root).some(value => value.toLowerCase() === name.toLowerCase()))
@@ -275,7 +290,7 @@ export class ProviderHub {
     this.locked(() => {
       if (!this.config.providers[name]) throw hubError(S => S.unknownInstance, 404);
       this.checkRevision(name, revision);
-      const refs = this.references(name);
+      const refs = [...new Set([...this.references(name), ...this.catalogReferences(name)])];
       if (this.config.activeProvider === name || refs.length)
         throw hubError(S => refs.length ? S.inUse(refs.map(file => dirname(file).split(/[\\/]/).at(-1)).join(', ')) : S.deleteActive, 409);
       const tomb = join(this.root, `.deleted-${randomUUID()}`);
@@ -296,6 +311,7 @@ export class ProviderHub {
     let entry: LLMProviderEntry;
     let registry: ProviderRegistry;
     if (draft) {
+      this.assertVisible(name);
       this.path(name);
       if (!draft.entry || typeof draft.entry !== 'object') throw hubError(S => S.bodyRequired);
       const module = this.modules.find(m => m.id === draft.entry.kind);

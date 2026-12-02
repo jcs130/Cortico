@@ -44,6 +44,7 @@ import type { ToolGenerationRejection } from 'cortico/core/generation.ts';
 import { CORMINI_TOOL_DECLS, Cormini, HANDOFF_DIR, MAIN, type CorminiOptions } from '../../cormini/persona/persona.ts';
 import { AUTHOR_SELF, type WorkspaceGit } from '../../cormini/persona/workspaceGit.ts';
 import { personaWebUiDecl } from './webUiSurface.ts';
+import { DEFAULT_REFLECTION_POLICY, PeriodicReflection, REFLECTION_SESSION, type ReflectionPolicy } from './periodicReflection.ts';
 import { VIEWERS_DIR, VIEWER_MEMORY_NOTE_FILE, viewerMemoryNote } from './viewers.ts';
 import { IdentityContacts } from './identity-contacts.ts';
 
@@ -74,6 +75,18 @@ const COGNITION_TIMEOUT_MS = 15 * 60_000;
 export const BLUEPRINT_DIR = 'minecraft/蓝图/';
 /** 交接快照渲染给梦的字符预算(头部优先;主会话的笔记优先保留近期记录) */
 const DREAM_TRANSCRIPT_MAX_CHARS = 120_000;
+const DREAM_STARTED_STATE_KEY = 'cortiv.dreamLastStartedAt';
+export interface DreamPolicy {
+  minIntervalMinutes: number | null;
+  maxRounds: number;
+  maxTranscriptChars: number;
+}
+export const DEFAULT_DREAM_POLICY: Readonly<DreamPolicy> = {
+  minIntervalMinutes: 0,
+  maxRounds: DREAM_ROUNDS,
+  maxTranscriptChars: DREAM_TRANSCRIPT_MAX_CHARS,
+};
+type DreamAdmission = 'scheduled' | 'empty' | 'disabled' | 'busy' | 'cooldown';
 /** 报 id 立档的互动门槛:低于这个数的按路过处理,不占一个文件 */
 const ENROLL_MIN_HITS = 3;
 /** 限流批的观众档案唤起上限，约占近期绝对峰值外加容量的一半。 */
@@ -185,11 +198,13 @@ export function shrinkNote(prev: string, next: string): string | null {
  * 梦的阅读材料优先保留快照头部。主会话的交接笔记优先收近期记录;
  * 梦超预算时截掉尾部,注明未展开的消息数。
  */
-export function renderDreamTranscript(snapshot: ContextRecord[], maxChars = DREAM_TRANSCRIPT_MAX_CHARS): string {
+export function renderDreamTranscript(snapshot: ContextRecord[], maxChars = DREAM_TRANSCRIPT_MAX_CHARS, recentFirst = false): string {
   const parts: string[] = [];
   let used = 0;
   let cut = 0;
-  for (const m of snapshot) {
+  for (const m of recentFirst ? [...snapshot].reverse() : snapshot) {
+    if (m.context.ephemeral || (recentFirst && m.context.frame?.events.every(
+      (event) => event.source === 'persona' && event.type === 'handoff-note'))) continue;
     let piece: string | null = null;
     if (hasRole(m, 'user')) {
       const text = dreamInputText(m);
@@ -200,14 +215,18 @@ export function renderDreamTranscript(snapshot: ContextRecord[], maxChars = DREA
     else if (m.item.type === 'function_call_output') piece = `[工具回执]\n${clip(textOf(m), 800)}`;
     if (piece === null) continue;
     // 预算一旦耗尽就整体停止追加:不做挑小块回填,保持时间顺序完整
-    if (cut > 0 || (used + piece.length > maxChars && parts.length > 0)) {
+    const space = recentFirst ? maxChars - 48 - parts.length * 2 : maxChars;
+    if (cut > 0 || (used + piece.length > space && (recentFirst || parts.length > 0))) {
       cut++;
       continue;
     }
     used += piece.length;
     parts.push(piece);
   }
-  if (cut > 0) parts.push(`[……之后还有 ${cut} 条消息未展开]`);
+  if (recentFirst) {
+    parts.reverse();
+    if (cut > 0) parts.unshift(`[……之前还有 ${cut} 条消息未展开]`);
+  } else if (cut > 0) parts.push(`[……之后还有 ${cut} 条消息未展开]`);
   return parts.join('\n\n');
 }
 
@@ -397,6 +416,8 @@ export interface CortiVOptions extends CorminiOptions {
    */
   cognitionEnabled?: () => boolean;
   boundedContext?: boolean;
+  dreamPolicy?: () => Readonly<DreamPolicy>;
+  reflectionPolicy?: () => Readonly<ReflectionPolicy>;
 }
 
 export class CortiV extends Cormini {
@@ -422,6 +443,13 @@ export class CortiV extends Cormini {
   private dreamRunning = false;
   private dreamPaused = false;
   private dreamTimer: ReturnType<typeof setTimeout> | undefined;
+  private dreamBacklog = 0;
+  private dreamLastStartedAt: number | null = null;
+  private dreamAdmitted = false;
+  private dreamGeneration = 0;
+  private readonly dreamPolicy: () => Readonly<DreamPolicy>;
+  private readonly reflectionPolicy: () => Readonly<ReflectionPolicy>;
+  private readonly reflection: PeriodicReflection;
   /** `<工作区相对路径>` → 本场每一次写入的时刻。只用来报频次(见 noteWrite) */
   private readonly writeStamps = new Map<string, number[]>();
   /** 上次梦整理重试后仍失败；在下一次交接中告知。 */
@@ -436,6 +464,9 @@ export class CortiV extends Cormini {
     super(opts);
     this.identityContacts = new IdentityContacts(this.memoryDir);
     this.cognitionEnabled = opts.cognitionEnabled ?? ((): boolean => true);
+    this.dreamPolicy = opts.dreamPolicy ?? (() => DEFAULT_DREAM_POLICY);
+    this.reflectionPolicy = opts.reflectionPolicy ?? (() => DEFAULT_REFLECTION_POLICY);
+    this.reflection = new PeriodicReflection(this.reflectionPolicy, () => this.core);
     this.boundedContext = opts.boundedContext ?? false;
   }
 
@@ -460,6 +491,8 @@ export class CortiV extends Cormini {
     if (ctx.reason === 'restarted') {
       this.restoreRecalledSummary();
     } else {
+      this.dreamGeneration++;
+      this.reflection.reset();
       this.recalledSummary.clear();
       this.viewerNames.clear();
       this.viewerHits.clear();
@@ -518,7 +551,10 @@ export class CortiV extends Cormini {
       {
         id: DREAM,
         label: '梦(交接后台整理)',
-        rounds: () => ({ soft: DREAM_ROUNDS - 1, hard: DREAM_ROUNDS }),
+        rounds: () => {
+          const hard = this.dreamPolicy().maxRounds;
+          return { soft: hard - 1, hard };
+        },
         persistent: false,
         receivesEvents: false,
         // 只有工作区文件工具:梦整理记忆,不碰 IO
@@ -532,6 +568,10 @@ export class CortiV extends Cormini {
         receivesEvents: false,
         // 缺省工具面(真正装配的是每次请求现拼的那一份:World 点名的 + 她的文件工具)
         tools: () => this.tools(),
+      },
+      {
+        id: REFLECTION_SESSION, label: '证据复盘', persistent: false, receivesEvents: false,
+        rounds: () => ({ soft: 1, hard: 1 }), tools: () => [],
       },
     ];
   }
@@ -993,6 +1033,7 @@ export class CortiV extends Cormini {
         : this.recallViewers(e)) || recallChanged;
     }
     if (recallChanged) this.persistRecalled();
+    this.reflection.observe(ctx.events);
   }
 
   /** 指纹表落进人格状态袋:热重启从这里恢复(见 onOpening)。 */
@@ -1135,9 +1176,22 @@ export class CortiV extends Cormini {
     this.recalledSummary.clear();
     this.persistRecalled();
     this.enrollNudged.clear();
-    if (!this.boundedContext && snapshot.some((m) => !hasRole(m, 'system'))) this.scheduleDream(snapshot);
-    const result = await super.onHandoff(snapshot, ctx);
-    if (this.boundedContext && this.lastHandoffFile) this.enqueueDreamArchive(snapshot, this.lastHandoffFile);
+    const archivedBatch = this.boundedContext && this.dreamPolicy().minIntervalMinutes === 0;
+    const admission = archivedBatch ? 'archived-batch' : this.dreamAdmission(snapshot);
+    this.dreamAdmitted = admission === 'scheduled';
+    let result: ContextHandoffResult;
+    try {
+      // The mandatory handoff note is persisted and queued before optional model work.
+      result = await super.onHandoff(snapshot, ctx);
+    } finally {
+      this.dreamAdmitted = false;
+    }
+    const policy = this.dreamPolicy();
+    this.core?.log.emit('info', '交接后台整理调度', {
+      event: 'dream-admission', data: { decision: admission, intervalMinutes: policy.minIntervalMinutes },
+    });
+    if (admission === 'scheduled') this.scheduleDream(snapshot);
+    if (archivedBatch && this.lastHandoffFile) this.enqueueDreamArchive(snapshot, this.lastHandoffFile);
     return result;
   }
 
@@ -1156,7 +1210,7 @@ export class CortiV extends Cormini {
         ? '上一次后台整理未完成，仍可按需查阅交接档案。'
         : '上一次的后台整理没跑成,重试也没成,那一段没有短笺。';
     }
-    lines.splice(empty, 0, `后台整理的旧会话短笺完成后可按需读 ${RECENT_FILE}，以原记录日期理解。` + unfinished);
+    if (this.dreamAdmitted || (this.boundedContext && this.dreamPolicy().minIntervalMinutes === 0)) lines.splice(empty, 0, `后台整理的旧会话短笺完成后可按需读 ${RECENT_FILE}，以原记录日期理解。` + unfinished);
     return lines;
   }
 
@@ -1183,8 +1237,33 @@ export class CortiV extends Cormini {
   /**
    * 不可变快照按单实例队列整理，避免并发写工作区。暂时性生成失败退避重试一次；仍失败时记录结果，在下次交接中告知。
    */
+  private dreamAdmission(snapshot: ContextRecord[]): DreamAdmission {
+    if (!snapshot.some((record) => !record.context.head && !record.context.ephemeral
+      && !hasRole(record, 'system') && !hasRole(record, 'developer'))) return 'empty';
+    const { minIntervalMinutes } = this.dreamPolicy();
+    if (minIntervalMinutes === null) return 'disabled';
+    if (minIntervalMinutes === 0) return 'scheduled';
+    if (this.dreamBacklog > 0) return 'busy';
+    const persisted = this.core?.personaState()[DREAM_STARTED_STATE_KEY];
+    const last = this.dreamLastStartedAt ?? (typeof persisted === 'number' && Number.isFinite(persisted) ? persisted : null);
+    return last !== null && Date.now() - last < minIntervalMinutes * 60_000 ? 'cooldown' : 'scheduled';
+  }
+
   private scheduleDream(snapshot: ContextRecord[]): void {
-    const run = (): Promise<void> => this.dreamWithRetry(snapshot);
+    const generation = this.dreamGeneration;
+    this.dreamBacklog++;
+    const run = async (): Promise<void> => {
+      try {
+        if (!this.core || generation !== this.dreamGeneration) return;
+        this.dreamLastStartedAt = Date.now();
+        this.core.personaState()[DREAM_STARTED_STATE_KEY] = this.dreamLastStartedAt;
+        try { this.core.savePersonaState(); }
+        catch (error) { this.core.log.warn('无法保存后台整理节拍', { err: error }); }
+        await this.dreamWithRetry(snapshot, generation);
+      } finally {
+        this.dreamBacklog--;
+      }
+    };
     this.dreamChain = this.dreamChain.then(run, run);
   }
 
@@ -1241,7 +1320,7 @@ export class CortiV extends Cormini {
   }
 
   private armDreamBatch(): void {
-    if (this.dreamPaused || this.dreamRunning || !this.dreamPending || this.dreamTimer) return;
+    if (this.dreamPolicy().minIntervalMinutes !== 0 || this.dreamPaused || this.dreamRunning || !this.dreamPending || this.dreamTimer) return;
     this.dreamTimer = setTimeout(() => {
       this.dreamTimer = undefined;
       void this.runDreamBatch();
@@ -1251,7 +1330,7 @@ export class CortiV extends Cormini {
 
   private async runDreamBatch(): Promise<void> {
     const batch = this.dreamPending;
-    if (!batch || this.dreamRunning || !this.core) return;
+    if (this.dreamPolicy().minIntervalMinutes !== 0 || !batch || this.dreamRunning || !this.core) return;
     this.dreamRunning = true;
     this.dreamPending = null;
     this.nextDreamAt = Date.now() + DREAM_BATCH_INTERVAL_MS;
@@ -1278,14 +1357,15 @@ export class CortiV extends Cormini {
     }
   }
 
-  private async dreamWithRetry(snapshot: ContextRecord[]): Promise<void> {
+  private async dreamWithRetry(snapshot: ContextRecord[], generation: number): Promise<void> {
     try {
-      await this.runDream(snapshot);
+      await this.runDream(snapshot, generation);
       this.dreamUnfinished = false;
       return;
     } catch (first) {
-      if (!retryableDreamError(first)) {
-        this.core?.log.warn('梦整理失败(不可重试)', { err: String(first) });
+      const rateLimited = this.dreamPolicy().minIntervalMinutes !== 0;
+      if (rateLimited || !retryableDreamError(first)) {
+        this.core?.log.warn(rateLimited ? '梦整理失败(已限频)' : '梦整理失败(不可重试)', { err: String(first) });
         this.dreamUnfinished = true;
         return;
       }
@@ -1294,8 +1374,9 @@ export class CortiV extends Cormini {
         { err: String(first) },
       );
       await new Promise<void>((resolve) => { setTimeout(resolve, DREAM_RETRY_MS); });
+      if (generation !== this.dreamGeneration) return;
       try {
-        await this.runDream(snapshot);
+        await this.runDream(snapshot, generation);
         this.dreamUnfinished = false;
       } catch (second) {
         this.core?.log.warn('梦整理重试仍失败,这一段没有被整理', { err: String(second) });
@@ -1304,25 +1385,29 @@ export class CortiV extends Cormini {
     }
   }
 
-  private async runDream(snapshot: ContextRecord[]): Promise<void> {
-    const transcript = renderDreamTranscript(snapshot);
+  private async runDream(snapshot: ContextRecord[], generation: number): Promise<void> {
+    const { maxTranscriptChars } = this.dreamPolicy();
+    const transcript = renderDreamTranscript(snapshot, maxTranscriptChars, maxTranscriptChars < DREAM_TRANSCRIPT_MAX_CHARS);
     if (!transcript.trim()) return;
-    await this.runDreamTranscript(dreamSnapshotSource(snapshot), transcript);
+    await this.runDreamTranscript(dreamSnapshotSource(snapshot), transcript, generation);
   }
 
-  private async runDreamTranscript(source: DreamSource, transcript: string): Promise<void> {
+  private async runDreamTranscript(source: DreamSource, transcript: string, generation = this.dreamGeneration): Promise<void> {
     const core = this.core;
     if (!core) return;
     const before = this.readRecent();
+    const { maxRounds, maxTranscriptChars } = this.dreamPolicy();
+    const recentFirst = maxTranscriptChars < DREAM_TRANSCRIPT_MAX_CHARS;
     const surfaced = await core.spawnFork({
       id: DREAM,
       messages: [
-        message('system', this.dreamPrompt()),
+        message('system', this.dreamPrompt(maxRounds, recentFirst)),
         message('user', `[旧会话快照来源] ${JSON.stringify(source)}\n\n${transcript}`),
       ],
-      capNote: `(这次后台整理没做完:${DREAM_ROUNDS} 轮用满被收线了,已经落盘的部分有效,剩下的没整理。)`,
+      capNote: `(这次后台整理没做完:${maxRounds} 轮用满被收线了,已经落盘的部分有效,剩下的没整理。)`,
       wrapUpHint: '收线:该落盘的现在写完,下一轮直接给结论,不要再调工具。',
     });
+    if (generation !== this.dreamGeneration) return;
     // 工作区和 fork 已保存原文。诊断只登记来源，不把整理完成时间当新事件交给主会话。
     const recent = this.readRecent();
     const text = surfaced.trim();
@@ -1343,7 +1428,7 @@ export class CortiV extends Cormini {
     }
   }
 
-  private dreamPrompt(): string {
+  private dreamPrompt(maxRounds: number, recentFirst: boolean): string {
     const constitution = readTextFile(join(this.memoryDir, 'CONSTITUTION.md')).trim();
     return [
       '你是下面这份人格在一次上下文交接后的后台整理线程。你与新会话里的主意识是同一个“我”;',
@@ -1351,10 +1436,12 @@ export class CortiV extends Cormini {
       '',
       constitution,
       '',
-      '接下来那条 user 消息是刚被交接掉的旧会话记录(头部优先;主会话另有优先保留近期记录的交接笔记)。',
+      recentFirst
+        ? '接下来是刚交接的最近记录，按时间顺序；完整交接笔记已独立保存。'
+        : '接下来是刚交接的旧会话记录(头部优先;主会话另有优先保留近期记录的交接笔记)。',
       '你的工具就是你自己的工作区文件工具。',
       `一轮里可以同时发多个互不依赖的调用——要读的档案一次读齐,整理好的文件一次写齐,`,
-      `回执会一起回来。轮数有限(最多 ${DREAM_ROUNDS} 轮),一轮只发一个调用会让你做不完;`,
+      `回执会一起回来。轮数有限(最多 ${maxRounds} 轮),一轮只发一个调用会让你做不完;`,
       '每轮先想清楚这一轮要动哪几个文件,然后一次发齐。',
       '第 1 件先写，方便主会话需要时查询。',
       `1. 写 ${RECENT_FILE}，整理这段旧会话。标上快照的原时间和游标，缺失则写未知。`,
