@@ -34,6 +34,7 @@ import type {
   ToolDef,
   ToolTag,
 } from 'cortico/core/types.ts';
+import type { GeneratedToolArgumentsNoticeInfo } from 'cortico/core/generated-tool-arguments.ts';
 import { defaultExternalizes } from 'cortico/core/types.ts';
 import { readTextFile } from 'cortico/core/util.ts';
 
@@ -753,6 +754,20 @@ export class Cormini implements Persona {
       ? `约 ${Math.round(quietMs / 60_000)} 分钟`
       : `约 ${Math.round(quietMs / 1000)} 秒`;
     return `[系统] 你刚才卡住了 ${count} 次,${span}没能说出话——不是你选择不说。现在恢复了。`;
+  }
+
+  /**
+   * 生成工具参数校验失败导致本轮终止时的成文：Core 只报机械字段与声明约束。
+   */
+  onGeneratedToolArgumentsRejected(info: GeneratedToolArgumentsNoticeInfo): string | null {
+    if (!info.declared || !info.toolName) {
+      return '[system] 上一轮尝试调用了未声明的工具，已结束该轮。';
+    }
+    const path = info.instancePath === undefined
+      ? '' : ` ${info.instancePath.length ? '/' + info.instancePath.join('/') : '参数根对象'}`;
+    const keyword = info.keyword ? ` (${info.keyword})` : '';
+    const hint = info.schemaHint ? `；${info.schemaHint}` : '';
+    return `[system] 上一轮调用 ${info.toolName}${path}${keyword} 未通过参数声明校验${hint}，已结束该轮。`;
   }
 
   /**

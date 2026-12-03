@@ -373,4 +373,30 @@ describe('Cormini 交接压不回软阈值时的前缀清单', () => {
     await big.onHandoff(records([{ role: 'user', content: hugeMsg }]), { hardTokens: null });
     expect(extInjected.join('').length).toBeLessThan(12000);
   });
+
+  it('onGeneratedToolArgumentsRejected 将 Core 传来的机械字段与声明约束成文并隔离未声明工具名', () => {
+    const cormini = new Cormini({ memoryDir: wsDir });
+    const declared = cormini.onGeneratedToolArgumentsRejected({
+      toolName: 'mc_do',
+      instancePath: ['steps', 1, 'skill'],
+      keyword: 'enum',
+      declared: true,
+      schemaHint: 'Allowed values: goto, find',
+    });
+    expect(declared).toBe('[system] 上一轮调用 mc_do /steps/1/skill (enum) 未通过参数声明校验；Allowed values: goto, find，已结束该轮。');
+
+    const rootFail = cormini.onGeneratedToolArgumentsRejected({
+      toolName: 'mc_goal',
+      instancePath: [],
+      keyword: 'required',
+      declared: true,
+    });
+    expect(rootFail).toBe('[system] 上一轮调用 mc_goal 参数根对象 (required) 未通过参数声明校验，已结束该轮。');
+
+    const undeclared = cormini.onGeneratedToolArgumentsRejected({
+      toolName: undefined,
+      declared: false,
+    });
+    expect(undeclared).toBe('[system] 上一轮尝试调用了未声明的工具，已结束该轮。');
+  });
 });
