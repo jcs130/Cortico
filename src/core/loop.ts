@@ -1504,19 +1504,23 @@ export class MainLoop {
           if (!repairedTools.has(key)) {
             repairedTools.add(key);
             try {
-              const hint = persona.onToolGenerationRejected?.(rejection)?.trim();
+              const parameters = schemas.find(schema => schema.name === rejection.toolName)?.parameters;
+              const props = parameters?.properties;
+              const property = rejection.field && props && typeof props === 'object' && Object.hasOwn(props, rejection.field)
+                ? (props as Record<string, { type?: unknown }>)[rejection.field] : undefined;
+              const type = property?.type;
+              const fieldType = typeof type === 'string' && ['boolean', 'string', 'integer', 'number', 'object', 'array'].includes(type)
+                ? type : undefined;
+              const requiredFields = rejection.kind === 'arguments_schema' && !rejection.field && Array.isArray(parameters?.required)
+                ? parameters.required.filter((name): name is string => typeof name === 'string').slice(0, 16) : [];
+              const enrichedRejection = {
+                ...rejection,
+                ...(fieldType ? { fieldType } : {}),
+                ...(requiredFields.length ? { requiredFields } : {}),
+              };
+              const hint = persona.onToolGenerationRejected?.(enrichedRejection)?.trim();
               if (hint && hint.length <= 4096) {
-                const parameters = schemas.find(schema => schema.name === rejection.toolName)?.parameters;
-                const props = parameters?.properties;
-                const property = rejection.field && props && typeof props === 'object' && Object.hasOwn(props, rejection.field)
-                  ? (props as Record<string, { type?: unknown }>)[rejection.field] : undefined;
-                const type = property?.type;
-                const fieldHint = typeof type === 'string' && ['boolean','string','integer','number','object','array'].includes(type)
-                  ? ' 参数 ' + rejection.field + ' 的 JSON 类型为 ' + type + '。' : '';
-                const required = rejection.kind === 'arguments_schema' && !rejection.field && Array.isArray(parameters?.required)
-                  ? parameters.required.filter((name): name is string => typeof name === 'string').slice(0, 16) : [];
-                const requiredHint = required.length ? ' 当前定义必填参数：' + required.join('、') + '。' : '';
-                repairContext = message('developer', hint + fieldHint + requiredHint, { ephemeral: true, toolGenerationRepair: true });
+                repairContext = message('developer', hint, { ephemeral: true, toolGenerationRepair: true });
               }
             } catch (error) {
               log.warn('onToolGenerationRejected钩子异常', { err: error });

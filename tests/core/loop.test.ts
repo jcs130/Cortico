@@ -586,11 +586,17 @@ describe('MainLoop standard Response execution', () => {
   it.each([true, false])('offers the actual schema once when a diagnostic includes a field path (%s)', async hasPath => {
     const act = vi.fn(() => 'moved');
     const ended = vi.fn<NonNullable<Persona['onTurnEnded']>>();
+    const onRejected = vi.fn<NonNullable<Persona['onToolGenerationRejected']>>(failure => {
+      const detail = failure.field && failure.fieldType
+        ? `${failure.field}: ${failure.fieldType}`
+        : (failure.requiredFields?.length ? `required: ${failure.requiredFields.join(', ')}` : '');
+      return detail ? `按本次工具定义纠正参数（${detail}）。` : '按本次工具定义纠正参数。';
+    });
     const tool = { ...makeTool('act', act), parameters: {
       type: 'object', properties: {requiresBody:{type:'boolean'}}, required: ['requiresBody'],
     } };
     const rig = makeRig({silent:true,worlds:[makeFakeIO('test',[tool])],
-      hooks:{onTurnEnded:ended,onToolGenerationRejected:()=> '按本次工具定义纠正参数。'}});
+      hooks:{onTurnEnded:ended,onToolGenerationRejected:onRejected}});
     const inputs:string[] = [];
     rig.llm.respond = async request => {
       inputs.push(JSON.stringify(request.input));
@@ -609,7 +615,10 @@ describe('MainLoop standard Response execution', () => {
     try {
       rig.start();rig.pushEvent('act now');await until(()=>ended.mock.calls.length===1);
       expect(inputs).toHaveLength(3);
-      expect(inputs[1]).toContain(hasPath ? 'requiresBody 的 JSON 类型为 boolean' : 'requiresBody');
+      expect(onRejected).toHaveBeenCalledWith(hasPath
+        ? { kind: 'arguments_schema', toolName: 'act', field: 'requiresBody', fieldType: 'boolean' }
+        : { kind: 'arguments_schema', toolName: 'act', requiredFields: ['requiresBody'] });
+      expect(inputs[1]).toContain(hasPath ? 'requiresBody: boolean' : 'required: requiresBody');
       expect(inputs[1]).not.toContain('never-display-this');
       expect(inputs[2]).not.toContain('按本次工具定义纠正参数');
       expect(act).toHaveBeenCalledTimes(1);
