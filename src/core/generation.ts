@@ -123,6 +123,8 @@ export interface ToolGenerationRejection {
   kind: 'undeclared' | 'arguments_schema';
   toolName: string;
   field?: string;
+  fieldType?: string;
+  requiredFields?: readonly string[];
 }
 
 /** Read the compatibility gateway's structured output diagnostic without forwarding its text. */
