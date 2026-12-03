@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MainLoop, type ContextFacts, type ResubmitPolicy } from '../../src/core/loop.ts';
+import { toolArgumentsCorrection } from '../../src/core/generated-tool-arguments.ts';
 import { Core } from "./fixture-core.ts";
 import { WakeBus } from '../../src/core/bus.ts';
 import { SessionLog } from "./fixture-session.ts";
@@ -57,7 +58,7 @@ interface RigOptions {
   /** 对模型隐藏但仍挂载运行的 World id。 */
   hiddenWorlds?: string[];
   /** 时机钩子,直接装到假Persona上 */
-  hooks?: Pick<Persona, 'onTurnEnded' | 'onIdle' | 'onStallsRecovered' | 'onDelivery' | 'onToolGenerationRejected'>;
+  hooks?: Pick<Persona, 'onTurnEnded' | 'onIdle' | 'onStallsRecovered' | 'onDelivery' | 'onToolGenerationRejected' | 'onGeneratedToolArgumentsRejected'>;
   /** 记录 schedule_wake 对 timers 原语的调用。 */
   onTimerSet?: (atIso: string, payload: Record<string, unknown>) => void;
   /** fork 工具的执行函数。 */
@@ -295,7 +296,106 @@ describe('MainLoop standard Response execution', () => {
         expect(JSON.stringify(requests[2].input)).not.toContain('service rejected');
         expect(rig.session.records.some(entry => entry.item.type === 'function_call_output' && entry.item.call_id === 'corrected')).toBe(true);
       }
+      // Without onGeneratedToolArgumentsRejected, Core appends no extra user notice.
+      expect(rig.session.records.filter(entry => entry.item.type === 'message' && entry.item.role === 'user')).toHaveLength(0);
       expect(log.emit.mock.calls.some(([, , e]) => e?.data?.outcome === 'generated-arguments-rejected')).toBe(true);
+    } finally { await rig.cleanup(); }
+  });
+
+  it('extracts schema constraint hints and invokes onGeneratedToolArgumentsRejected only when a turn ends rejected', async () => {
+    const mcDoTool: ToolDef = {
+      name: 'mc_do',
+      description: 'act',
+      tags: ['act'],
+      parameters: {
+        type: 'object',
+        required: ['steps'],
+        properties: {
+          steps: {
+            type: 'array',
+            maxItems: 8,
+            items: {
+              type: 'object',
+              required: ['skill'],
+              properties: {
+                skill: { type: 'string', enum: ['goto', 'find', 'mine', 'craft'] },
+                radius: { type: 'number', maximum: 64 },
+              },
+            },
+          },
+        },
+      },
+      handler: async () => 'ok',
+    };
+    expect(toolArgumentsCorrection(
+      { toolName: 'mc_do', instancePath: ['steps', 1, 'skill'], keyword: 'enum' },
+      [mcDoTool],
+    )).toContain('Allowed values: goto, find, mine, craft');
+    expect(toolArgumentsCorrection(
+      { toolName: 'mc_do', instancePath: ['steps', 0, 'radius'], keyword: 'maximum' },
+      [mcDoTool],
+    )).toContain('maximum: 64');
+
+    const ended = vi.fn();
+    const hookCalls: unknown[] = [];
+    const rig = makeRig({
+      silent: true,
+      hooks: {
+        onTurnEnded: ended,
+        onGeneratedToolArgumentsRejected: (info) => {
+          hookCalls.push(info);
+          if (!info.declared || !info.toolName) return '[notice] undeclared tool rejected';
+          return `[notice] ${info.toolName} /${info.instancePath?.join('/')} (${info.keyword}): ${info.schemaHint}`;
+        },
+      },
+      worlds: [makeFakeIO('test', [mcDoTool])],
+      outputTap: { onDelta: () => {}, onAbort: () => {} },
+    });
+    const requests: Request[] = [];
+    rig.llm.respond = async request => {
+      requests.push(request);
+      const response = createResponse('resp_mc_' + requests.length, request);
+      if (requests.length <= 2) {
+        response.status = 'failed';
+        throw new GenerationError('private diagnostics', [{ ...attempt(response.id), outcome: 'failed' }], response, origin, 0, 'private body', {
+          toolArgumentFailure: { toolName: 'mc_do', instancePath: ['steps', 1, 'skill'], keyword: 'enum' },
+        });
+      }
+      if (requests.length === 3) {
+        response.status = 'completed';
+        return { response, origin, attempts: [attempt(response.id)] };
+      }
+      response.status = 'failed';
+      throw new GenerationError('private diagnostics', [{ ...attempt(response.id), outcome: 'failed' }], response, origin, 0, 'private body', {
+        toolArgumentFailure: { toolName: 'secret_undeclared', instancePath: [], keyword: 'required' },
+      });
+    };
+    try {
+      rig.start();
+      rig.pushEvent('First wake.');
+      await until(() => ended.mock.calls.length === 1, 1000);
+      expect(requests).toHaveLength(2);
+      expect(JSON.stringify(requests[1].input)).toContain('Allowed values: goto, find, mine, craft');
+      expect(hookCalls).toEqual([{
+        toolName: 'mc_do',
+        instancePath: ['steps', 1, 'skill'],
+        keyword: 'enum',
+        declared: true,
+        schemaHint: 'Allowed values: goto, find, mine, craft',
+      }]);
+
+      rig.pushEvent('Second wake.');
+      await until(() => ended.mock.calls.length === 2, 1000);
+      expect(requests).toHaveLength(3);
+      const thirdInput = JSON.stringify(requests[2].input);
+      expect(thirdInput).toContain('[notice] mc_do /steps/1/skill (enum): Allowed values: goto, find, mine, craft');
+      expect(thirdInput).not.toMatch(/private diagnostics|private body/u);
+
+      rig.pushEvent('Third wake.');
+      await until(() => ended.mock.calls.length === 3, 1000);
+      expect(hookCalls[1]).toMatchObject({ declared: false, toolName: undefined });
+      expect(JSON.stringify(rig.session.records)).toContain('[notice] undeclared tool rejected');
+      expect(JSON.stringify(rig.session.records)).not.toContain('secret_undeclared');
     } finally { await rig.cleanup(); }
   });
 

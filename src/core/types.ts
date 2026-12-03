@@ -2,6 +2,7 @@ import type { PriceDefinition } from '../providers/pricebook.ts';
 import type { ContextRecord, Item } from '../protocol/open-responses/context.ts';
 import type { StreamEvent } from '../protocol/open-responses/index.ts';
 import type { ResponseClient, ProviderAttempt, ToolGenerationRejection } from './generation.ts';
+import type { GeneratedToolArgumentsNoticeInfo } from './generated-tool-arguments.ts';
 import type { ConfigGroup } from './config-schema.ts';
 import type { Language } from './language.ts';
 
@@ -1073,6 +1074,8 @@ export interface Persona {
   onStallsRecovered?(info: { count: number; quietMs: number }): string | null;
   /** Supplies one request-only correction for a provider's generated tool rejection. */
   onToolGenerationRejected?(failure: ToolGenerationRejection): string | null;
+  /** 生成工具参数未通过声明校验且本轮终止时调用；返回待写入 session 的文本，null 表示不写入。 */
+  onGeneratedToolArgumentsRejected?(info: GeneratedToolArgumentsNoticeInfo): string | null;
   /** World 被激活、停用、重启、可见性改变,启动期 `start()` 抛错或运行中被卸载时调用；启动期初始挂载不通知。 */
   onWorldLifecycle?(event: WorldLifecycleEvent): void;
   /**

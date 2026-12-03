@@ -1,5 +1,5 @@
 import { message, record, functionCall, functionResult, responseRecords, withText, type ContextRecord, type Item } from '../protocol/open-responses/context.ts';
-import { toolArgumentsCorrection } from './generated-tool-arguments.ts';
+import { schemaConstraintHint, toolArgumentsCorrection } from './generated-tool-arguments.ts';
 import { hasRole, textOf, withoutPastReasoning, responseRequest, usageCounters } from '../protocol/open-responses/context-helpers.ts';
 import type { StreamEvent } from '../protocol/open-responses/index.ts';
 import { GenerationError, toolGenerationRejection, type ResponseClient, type TokenMeters } from './generation.ts';
@@ -1458,6 +1458,23 @@ export class MainLoop {
             repairContext = message('developer', correction, { ephemeral: true, toolGenerationRepair: true });
             this.takeReadyBeforeRequest = true;
             continue;
+          }
+          const declared = rejectedArguments.toolName
+            ? schemas.find(schema => schema.name === rejectedArguments.toolName) : undefined;
+          const schemaHint = declared
+            ? schemaConstraintHint(declared.parameters, rejectedArguments.instancePath, rejectedArguments.keyword) : undefined;
+          try {
+            const notice = persona.onGeneratedToolArgumentsRejected?.({
+              ...rejectedArguments,
+              ...(declared ? {} : { toolName: undefined }),
+              declared: Boolean(declared),
+              ...(schemaHint ? { schemaHint } : {}),
+            })?.trim();
+            if (notice && notice.length <= 1024) {
+              this.d.session.append(message('user', notice));
+            }
+          } catch (error) {
+            log.warn('onGeneratedToolArgumentsRejected钩子异常', { err: error });
           }
           this.finishTurn();
           return;
