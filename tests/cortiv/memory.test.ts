@@ -607,11 +607,11 @@ describe('CortiV 软阈值提醒与交接', () => {
 
     attach(p, 900);
     p.onBatchEnd();
-    expect(injected.filter((t) => t.includes('很早以前'))).toHaveLength(1);
+    expect(injected.filter((t) => t.includes('交接快来了'))).toHaveLength(1);
     expect(handoffRequests).toBe(0);
 
     p.onBatchEnd();
-    expect(injected.filter((t) => t.includes('很早以前'))).toHaveLength(1); // 不重复提醒
+    expect(injected.filter((t) => t.includes('交接快来了'))).toHaveLength(1); // 不重复提醒
     expect(handoffRequests).toBe(1);
   });
 
@@ -625,7 +625,7 @@ describe('CortiV 软阈值提醒与交接', () => {
     p.onBatchEnd();
     attach(p, 900, 100);
     p.onBatchEnd();
-    expect(injected.filter((t) => t.includes('很早以前'))).toHaveLength(2);
+    expect(injected.filter((t) => t.includes('交接快来了'))).toHaveLength(2);
     expect(handoffRequests).toBe(0);
   });
 
@@ -807,14 +807,16 @@ describe('CortiV 并行梦', () => {
     const before = structuredClone(snapshot);
     const r = await p.onHandoff(records(snapshot), HANDOFF_CTX);
     expect(r.tail).toEqual([]);
-    // 笔记落在 handoffs/<UTC 时间戳>.md,同一份正文以外部事件投递
+    // 归档与同批投递摘要各有预算，投递状态卡有独立的引用信息。
     const files = readdirSync(join(dir, HANDOFF_DIR));
     expect(files).toHaveLength(1);
     expect(files[0]).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z\.md$/);
     const text = readFileSync(join(dir, HANDOFF_DIR, files[0]), 'utf8');
     expect(externals).toHaveLength(2);
     expect(externals.map((part) => part.kind)).toEqual(['handoff-note', 'handoff-note']);
-    expect(externals.map((part) => part.text).join('\n')).toBe(text);
+    expect(externals[0].text).toContain('# 交接状态卡');
+    expect(externals[0].text).toContain('version=');
+    expect(text).not.toContain('# 交接状态卡');
     expect(externals[0].text).toContain('更早的一段');
     expect(externals[0].text).not.toContain('[调用] vtuber_act');
     expect(externals[1].text).toContain('最近的一段');
@@ -901,7 +903,8 @@ describe('CortiV 并行梦', () => {
         if (round > 1) expect(text).not.toContain(`第${round - 1}窗`);
         expect(text.match(/# 交接笔记 ·/g)).toHaveLength(1);
         const file = `${HANDOFF_DIR}2026-09-04T06-0${round}-00Z.md`;
-        expect(readFileSync(join(dir, file), 'utf8')).toBe(text);
+        expect(text).toContain('# 交接状态卡');
+        expect(readFileSync(join(dir, file), 'utf8')).toBe(text.slice(text.indexOf('# 交接笔记')));
         expect(injected.filter((i) => i.kind === 'handoff').at(-1)!.text).toContain(file);
         await sleep(0);
       }

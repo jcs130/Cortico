@@ -18,8 +18,10 @@ import { estimateTokens } from 'cortico/core/util.ts';
 
 /** 交接笔记自己的事件 type:投递用它,渲染时按它跳过上一份笔记 */
 export const HANDOFF_NOTE_TYPE = 'handoff-note';
-/** 没拿到预算时整份笔记的兜底 */
+/** 没拿到预算时归档全文的兜底 */
 export const HANDOFF_NOTE_TOKENS = 4096;
+/** 默认投递预算上限，避免交接首包挤占新会话剩余空间 */
+export const HANDOFF_DELIVERY_TOKENS = 1800;
 /** 最近那批条目的单条预算,更早的按年龄衰减 */
 export const HANDOFF_FOLD_TOKENS = 1024;
 
@@ -67,6 +69,25 @@ export interface HandoffNote {
   entries: number;
   /** 因预算没进笔记的更早条目数 */
   dropped: number;
+}
+
+export interface HandoffArchiveRef {
+  path: string;
+  version: string;
+}
+
+export interface HandoffStateCard {
+  goal?: string;
+  receipts: string[];
+  blockers: string[];
+  pending: string[];
+}
+
+export interface HandoffDelivery {
+  stateCard: HandoffStateCard;
+  cardText: string;
+  parts: HandoffNotePart[];
+  note: HandoffNote;
 }
 
 interface Entry {
@@ -207,9 +228,10 @@ function rangeOf(entries: Entry[]): string {
   return stamps[0] === stamps[stamps.length - 1] ? stamps[0] : `${stamps[0]}–${stamps[stamps.length - 1]}`;
 }
 
-export function renderHandoffNote(snapshot: readonly ContextRecord[], opts: HandoffNoteOptions): HandoffNote {
-  const budget = opts.budgetTokens ?? HANDOFF_NOTE_TOKENS;
-  const fold = opts.foldTokens ?? HANDOFF_FOLD_TOKENS;
+function collectHandoffEntries(
+  snapshot: readonly ContextRecord[],
+  opts: HandoffNoteOptions,
+): { entries: Entry[]; references: Entry[]; isCurrent: (e: Entry) => boolean } {
   const flow = opts.flowTools ?? new Set<string>();
   const snapshots = opts.snapshotTools ?? new Set<string>();
   const splitAt = opts.splitAtMs ?? null;
@@ -231,26 +253,24 @@ export function renderHandoffNote(snapshot: readonly ContextRecord[], opts: Hand
       continue;
     }
     if (m.item.type !== 'function_call') continue;
-    {
-      const call = m.item;
-      const name = call.name;
-      if (flow.has(name)) continue;
-      const receipt = results.get(call.call_id);
-      if (RESERVED_FRAME_NAMES.has(name)) {
-        if (receipt) collected.push(...deliveryEntries(receipt, true, false));
-        continue;
-      }
-      const entry: Entry = {
-        ts: m.context.ts,
-        call: { name, args: call.arguments.trim() },
-        body: receipt === undefined ? '(还没回来)' : textOf(receipt),
-      };
-      // 先按原始时间筛选台词,预算裁剪不能把早段重新解释成最近段。
-      if (opts.speechTools.has(name)) {
-        if (!isCurrent(entry)) continue;
-      } else if (snapshots.has(name)) entry.key = `tool:${name}`;
-      collected.push(entry);
+    const call = m.item;
+    const name = call.name;
+    if (flow.has(name)) continue;
+    const receipt = results.get(call.call_id);
+    if (RESERVED_FRAME_NAMES.has(name)) {
+      if (receipt) collected.push(...deliveryEntries(receipt, true, false));
+      continue;
     }
+    const entry: Entry = {
+      ts: m.context.ts,
+      call: { name, args: call.arguments.trim() },
+      body: receipt === undefined ? '(还没回来)' : textOf(receipt),
+    };
+    // 先按原始时间筛选台词,预算裁剪不能把早段重新解释成最近段。
+    if (opts.speechTools.has(name)) {
+      if (!isCurrent(entry)) continue;
+    } else if (snapshots.has(name)) entry.key = `tool:${name}`;
+    collected.push(entry);
   }
 
   // 状态类只留最后一次;逐字相同的也只留最后一次,并把次数记在那一条上
@@ -272,8 +292,20 @@ export function renderHandoffNote(snapshot: readonly ContextRecord[], opts: Hand
     if (n > 1) e.repeats = n;
     return true;
   });
-  const entries = unique.filter(e => !e.reference);
-  const references = unique.filter(e => e.reference);
+  return {
+    entries: unique.filter(e => !e.reference),
+    references: unique.filter(e => e.reference),
+    isCurrent,
+  };
+}
+
+function renderPreparedHandoffNote(
+  collected: { entries: Entry[]; references: Entry[]; isCurrent: (e: Entry) => boolean },
+  opts: HandoffNoteOptions,
+): HandoffNote {
+  const budget = opts.budgetTokens ?? HANDOFF_NOTE_TOKENS;
+  const fold = opts.foldTokens ?? HANDOFF_FOLD_TOKENS;
+  const { entries, references, isCurrent } = collected;
 
   // 折叠预算按年龄衰减,再从最近一条往前装到整份预算为止
   const caps = entries.map((e, i) => (e.speech || (e.call && opts.speechTools.has(e.call.name)))
@@ -354,5 +386,132 @@ export function renderHandoffNote(snapshot: readonly ContextRecord[], opts: Hand
     parts,
     entries: kept.length + referenceLines.length,
     dropped,
+  };
+}
+
+export function renderHandoffNote(snapshot: readonly ContextRecord[], opts: HandoffNoteOptions): HandoffNote {
+  return renderPreparedHandoffNote(collectHandoffEntries(snapshot, opts), opts);
+}
+
+function oneLinePreview(text: string, maxChars: number): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, Math.max(0, maxChars - 1))}…`;
+}
+
+const BLOCKER_TEXT_RE = /(?:失败|拒绝|未通过|超时|卡住|blocked|failed|timeout|error|rejected|stuck|缺少|不足|断开|掉线|死亡)/iu;
+const PENDING_TEXT_RE = /(?:还没回来|等待播放|已受理|尚未播放)/u;
+const INCOMING_REQUEST_RE = /^\[(?:弹幕|私聊|MC 私聊|console|whisper)[^\]]*\]/u;
+
+function cardFromEntries(entries: readonly Entry[], speechTools: ReadonlySet<string>): HandoffStateCard {
+  let goal: string | undefined;
+  const receipts: string[] = [];
+  const blockers: string[] = [];
+  const pending: string[] = [];
+
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i]!;
+    const bodyLine = oneLinePreview(e.body, 110);
+    if (!bodyLine) continue;
+
+    if (!goal && e.call?.name === 'mc_goal' && e.body !== '(还没回来)') {
+      goal = `${e.call.name}: ${bodyLine}`;
+    }
+
+    if (receipts.length < 3 && e.call && e.body !== '(还没回来)') {
+      const label = e.call ? `${e.call.name} -> ${bodyLine}` : bodyLine;
+      if (!receipts.includes(label)) receipts.push(label);
+    }
+
+    if (blockers.length < 2 && BLOCKER_TEXT_RE.test(e.body)) {
+      const label = e.call ? `${e.call.name}: ${bodyLine}` : bodyLine;
+      if (!blockers.includes(label)) blockers.push(label);
+    }
+
+    if (pending.length < 2) {
+      if (PENDING_TEXT_RE.test(e.body) || (e.call && speechTools.has(e.call.name) && e.body === '(还没回来)')) {
+        const argPreview = e.call?.args && e.call.args !== '{}' ? ` ${oneLinePreview(e.call.args, 60)}` : '';
+        const label = e.call ? `待完成 ${e.call.name}${argPreview} -> ${bodyLine}` : bodyLine;
+        if (!pending.includes(label)) pending.push(label);
+      } else if (!e.call && INCOMING_REQUEST_RE.test(e.body)) {
+        if (!pending.includes(bodyLine)) pending.push(bodyLine);
+      }
+    }
+
+    if (goal && receipts.length >= 3 && blockers.length >= 2 && pending.length >= 2) break;
+  }
+
+  return {
+    ...(goal ? { goal } : {}),
+    receipts: receipts.reverse(),
+    blockers: blockers.reverse(),
+    pending: pending.reverse(),
+  };
+}
+
+export function extractHandoffStateCard(snapshot: readonly ContextRecord[], opts: HandoffNoteOptions): HandoffStateCard {
+  const { entries } = collectHandoffEntries(snapshot, opts);
+  return cardFromEntries(entries, opts.speechTools);
+}
+
+function renderStateCardText(card: HandoffStateCard, archive?: HandoffArchiveRef): string {
+  const lines = ['# 交接状态卡'];
+  if (card.goal) lines.push(`- 目标/阶段回执: ${card.goal}`);
+  if (card.receipts.length > 0) lines.push(`- 最近工具回执: ${card.receipts.join(' | ')}`);
+  if (card.blockers.length > 0) lines.push(`- 卡点与恢复线索: ${card.blockers.join(' | ')}`);
+  if (card.pending.length > 0) lines.push(`- 未完成线索/最近请求: ${card.pending.join(' | ')}`);
+  if (archive) lines.splice(1, 0, `- 原文索引: ${archive.path} (version=${archive.version})`);
+  return `${lines.join('\n')}\n`;
+}
+
+/** Hard bound in the runtime's approximate token units, including the truncation mark. */
+export function clipHandoffText(text: string, budget: number, tail = false): string {
+  if (budget < 1) return '';
+  if (estimateTokens(text) <= budget) return text;
+  const chars = [...text];
+  const candidate = (n: number): string => tail
+    ? `…\n${chars.slice(chars.length - n).join('')}`
+    : `${chars.slice(0, n).join('')}…`;
+  let low = 0;
+  let high = chars.length;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (estimateTokens(candidate(middle)) <= budget) low = middle;
+    else high = middle - 1;
+  }
+  return candidate(low);
+}
+
+export function renderHandoffDelivery(
+  snapshot: readonly ContextRecord[],
+  opts: HandoffNoteOptions,
+  archive?: HandoffArchiveRef,
+): HandoffDelivery {
+  const prepared = collectHandoffEntries(snapshot, opts);
+  const stateCard = cardFromEntries(prepared.entries, opts.speechTools);
+  const hasCardContent = Boolean(stateCard.goal || stateCard.receipts.length || stateCard.blockers.length || stateCard.pending.length);
+  const deliveryBudget = Math.max(0, opts.budgetTokens ?? HANDOFF_DELIVERY_TOKENS);
+  const cardText = hasCardContent || archive
+    ? clipHandoffText(renderStateCardText(stateCard, archive), deliveryBudget)
+    : '';
+  let remainingBudget = deliveryBudget - estimateTokens(cardText);
+  const note = renderPreparedHandoffNote(prepared, {
+    ...opts,
+    budgetTokens: remainingBudget,
+    foldTokens: Math.min(opts.foldTokens ?? HANDOFF_FOLD_TOKENS, 768),
+  });
+  const parts: HandoffNotePart[] = [];
+  for (const part of [...note.parts].reverse()) {
+    if (remainingBudget <= 0) break;
+    // When the oldest part no longer fits, keep the newest evidence within that part.
+    const text = clipHandoffText(part.text, remainingBudget, true);
+    parts.unshift({ ...part, text });
+    remainingBudget -= estimateTokens(text);
+  }
+  return {
+    stateCard,
+    cardText,
+    parts,
+    note,
   };
 }
