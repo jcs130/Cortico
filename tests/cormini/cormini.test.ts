@@ -261,6 +261,16 @@ describe('Cormini 交接压不回软阈值时的前缀清单', () => {
     expect(ws).toContain('- notes/a.md');
   });
 
+  it('archive/ 在前缀清单中固定折叠为一行计数', async () => {
+    mkdirSync(join(wsDir, 'archive', 'sessions'), { recursive: true });
+    writeFileSync(join(wsDir, 'archive', 'sessions', 's1.md'), 'x', 'utf8');
+    writeFileSync(join(wsDir, 'archive', 'old.md'), 'x', 'utf8');
+    const ws = await workspace();
+    expect(ws).toContain('- archive/ (2 份归档文件;list_files 指定 dir 为 archive 可列出全部)');
+    expect(ws).not.toContain('archive/old.md');
+    expect(ws).not.toContain('archive/sessions/s1.md');
+  });
+
   it('交接后第一次请求的输入仍超软阈值:只列顶层再交接一次并记 warn,仍超就不再提醒和请求交接并记 error;整理记忆只请一次', async () => {
     attach(900);
     p.onBatchEnd();

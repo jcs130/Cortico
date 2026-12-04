@@ -619,6 +619,10 @@ export class Cormini implements Persona {
         prefix: BLOBS_DIR,
         line: (n) => `${BLOBS_DIR} (${n} 份二进制;list_files 指定 dir 为 ${BLOBS_DIR.replace(/\/$/, '')} 可列出全部,read_file 看图)`,
       },
+      {
+        prefix: 'archive/',
+        line: (n) => `archive/ (${n} 份归档文件;list_files 指定 dir 为 archive 可列出全部)`,
+      },
     ];
   }
 
