@@ -191,16 +191,6 @@ export class ReadCycleTracker {
     }
   }
 
-  invalidatePrefix(dir: string): void {
-    const clean = dir.replace(/\/+$/, '');
-    if (!clean) { this.entries.clear(); return; }
-    const exactPrefix = `${clean}\0`;
-    const subPrefix = `${clean}/`;
-    for (const k of this.entries.keys()) {
-      if (k.startsWith(exactPrefix) || k.startsWith(subPrefix)) this.entries.delete(k);
-    }
-  }
-
   clear(): void {
     this.entries.clear();
   }
@@ -220,6 +210,8 @@ export interface WorkspaceHost {
   prefixResidentFiles(): string[];
   /** 可选：当前上下文周期内的 read_file 去重追踪器（交接清空）。 */
   readDedup?: ReadCycleTracker;
+  /** Only the session that received the earlier result may reuse it. */
+  readDedupRole?: string;
 }
 
 function isResident(host: WorkspaceHost, rel: string): boolean {
@@ -239,7 +231,7 @@ const READ_FILE: Omit<ToolDef, 'handler'> = {
       path: { type: 'string', description: 'Path relative to your workspace.' },
       offset: { type: 'integer', description: 'First line to read, 1-indexed. Negative counts from the end (-1 is the last line). Omit to start at the top.' },
       limit: { type: 'integer', description: 'How many lines to read. Omit to read to the end.' },
-      force: { type: 'boolean', description: 'Return full text even if this exact path and range was already read unchanged in this cycle.' },
+      force: { type: 'boolean', description: 'Read this range again even if unchanged in this cycle. The usual page limit still applies.' },
     },
     required: ['path'],
   },
@@ -430,11 +422,11 @@ function readTool(host: WorkspaceHost): ToolDef {
   };
   return {
     ...READ_FILE, parameters,
-    handler: async (args) => {
+    handler: async (args, ctx) => {
       const path = String(args.path ?? '');
       const label = budget === null ? path : path.slice(0, 180);
       const force = args.force === true;
-      const tracker = host.readDedup;
+      const tracker = host.readDedupRole === undefined || ctx.role === host.readDedupRole ? host.readDedup : undefined;
       const rangeKey = ReadCycleTracker.rangeKey(args);
 
       const virtual = host.readOverride(path);

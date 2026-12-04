@@ -399,8 +399,6 @@ function oneLinePreview(text: string, maxChars: number): string {
   return `${clean.slice(0, Math.max(0, maxChars - 1))}…`;
 }
 
-const GOAL_TOOL_RE = /^(?:mc_goal|mc_blueprint(?:_submit)?|mc_script)$/u;
-const GOAL_TEXT_RE = /(?:当前目标|阶段目标|目标|任务#\d+|milestone|goal|phase)/iu;
 const BLOCKER_TEXT_RE = /(?:失败|拒绝|未通过|超时|卡住|blocked|failed|timeout|error|rejected|stuck|缺少|不足|断开|掉线|死亡)/iu;
 const PENDING_TEXT_RE = /(?:还没回来|等待播放|已受理|尚未播放)/u;
 const INCOMING_REQUEST_RE = /^\[(?:弹幕|私聊|MC 私聊|console|whisper)[^\]]*\]/u;
@@ -416,11 +414,11 @@ function cardFromEntries(entries: readonly Entry[], speechTools: ReadonlySet<str
     const bodyLine = oneLinePreview(e.body, 110);
     if (!bodyLine) continue;
 
-    if (!goal && ((e.call && GOAL_TOOL_RE.test(e.call.name)) || GOAL_TEXT_RE.test(e.body))) {
-      goal = e.call ? `${e.call.name}: ${bodyLine}` : bodyLine;
+    if (!goal && e.call?.name === 'mc_goal' && e.body !== '(还没回来)') {
+      goal = `${e.call.name}: ${bodyLine}`;
     }
 
-    if (receipts.length < 3 && (e.call || /^\[(?:MC|世界|状态|背包|观察)/u.test(e.body))) {
+    if (receipts.length < 3 && e.call && e.body !== '(还没回来)') {
       const label = e.call ? `${e.call.name} -> ${bodyLine}` : bodyLine;
       if (!receipts.includes(label)) receipts.push(label);
     }
@@ -458,14 +456,30 @@ export function extractHandoffStateCard(snapshot: readonly ContextRecord[], opts
 
 function renderStateCardText(card: HandoffStateCard, archive?: HandoffArchiveRef): string {
   const lines = ['# 交接状态卡'];
-  if (card.goal) lines.push(`- 当前目标/阶段: ${card.goal}`);
-  if (card.receipts.length > 0) lines.push(`- 最近原生回执: ${card.receipts.join(' | ')}`);
+  if (card.goal) lines.push(`- 目标/阶段回执: ${card.goal}`);
+  if (card.receipts.length > 0) lines.push(`- 最近工具回执: ${card.receipts.join(' | ')}`);
   if (card.blockers.length > 0) lines.push(`- 卡点与恢复线索: ${card.blockers.join(' | ')}`);
-  if (card.pending.length > 0) lines.push(`- 待处理承诺/请求: ${card.pending.join(' | ')}`);
-  if (archive) {
-    lines.push(`- 原文索引: ${archive.path} (version=${archive.version}; 状态卡与近期摘要已送达，无需用 read_file 整份重读，查早前细节请用 offset/limit 或 force: true)`);
-  }
+  if (card.pending.length > 0) lines.push(`- 未完成线索/最近请求: ${card.pending.join(' | ')}`);
+  if (archive) lines.splice(1, 0, `- 原文索引: ${archive.path} (version=${archive.version})`);
   return `${lines.join('\n')}\n`;
+}
+
+/** Hard bound in the runtime's approximate token units, including the truncation mark. */
+export function clipHandoffText(text: string, budget: number, tail = false): string {
+  if (budget < 1) return '';
+  if (estimateTokens(text) <= budget) return text;
+  const chars = [...text];
+  const candidate = (n: number): string => tail
+    ? `…\n${chars.slice(chars.length - n).join('')}`
+    : `${chars.slice(0, n).join('')}…`;
+  let low = 0;
+  let high = chars.length;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (estimateTokens(candidate(middle)) <= budget) low = middle;
+    else high = middle - 1;
+  }
+  return candidate(low);
 }
 
 export function renderHandoffDelivery(
@@ -476,18 +490,28 @@ export function renderHandoffDelivery(
   const prepared = collectHandoffEntries(snapshot, opts);
   const stateCard = cardFromEntries(prepared.entries, opts.speechTools);
   const hasCardContent = Boolean(stateCard.goal || stateCard.receipts.length || stateCard.blockers.length || stateCard.pending.length);
-  const cardText = hasCardContent ? renderStateCardText(stateCard, archive) : '';
-  const deliveryBudget = opts.budgetTokens ?? HANDOFF_DELIVERY_TOKENS;
-  const remainingBudget = Math.max(160, deliveryBudget - estimateTokens(cardText));
+  const deliveryBudget = Math.max(0, opts.budgetTokens ?? HANDOFF_DELIVERY_TOKENS);
+  const cardText = hasCardContent || archive
+    ? clipHandoffText(renderStateCardText(stateCard, archive), deliveryBudget)
+    : '';
+  let remainingBudget = deliveryBudget - estimateTokens(cardText);
   const note = renderPreparedHandoffNote(prepared, {
     ...opts,
     budgetTokens: remainingBudget,
     foldTokens: Math.min(opts.foldTokens ?? HANDOFF_FOLD_TOKENS, 768),
   });
+  const parts: HandoffNotePart[] = [];
+  for (const part of [...note.parts].reverse()) {
+    if (remainingBudget <= 0) break;
+    // When the oldest part no longer fits, keep the newest evidence within that part.
+    const text = clipHandoffText(part.text, remainingBudget, true);
+    parts.unshift({ ...part, text });
+    remainingBudget -= estimateTokens(text);
+  }
   return {
     stateCard,
     cardText,
-    parts: note.parts,
+    parts,
     note,
   };
 }

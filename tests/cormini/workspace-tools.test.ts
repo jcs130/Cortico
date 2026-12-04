@@ -76,6 +76,15 @@ describe('read_file:整份或行区间', () => {
     expect(await run('read_file', { path: 'a.md', offset: 1, limit: 2 })).toBe('[a.md 第 1-2 行,共 2 行]\n甲\n乙');
   });
 
+  it('background sessions can read text independently of the main session', async () => {
+    const tool = p.declareSessions()[0].tools().find((entry) => entry.name === 'read_file')!;
+    const args = { path: 'a.md' };
+    expect(await tool.handler(args, { role: 'dream', log: nullLogger() })).toBe('一\n二\n三\n');
+    expect(await run('read_file', args)).toBe('一\n二\n三\n');
+    expect(await run('read_file', args)).toContain('未修改');
+    expect(await tool.handler(args, { role: 'dream', log: nullLogger() })).toBe('一\n二\n三\n');
+  });
+
   it('offset + limit 取一段,抬头说清第几到第几行、共几行', async () => {
     expect(await run('read_file', { path: 'a.md', offset: 2, limit: 1 })).toBe('[a.md 第 2-2 行,共 3 行]\n二');
     expect(await run('read_file', { path: 'a.md', offset: 2 })).toBe('[a.md 第 2-3 行,共 3 行]\n二\n三');

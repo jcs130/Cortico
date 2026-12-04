@@ -11,7 +11,8 @@ import { renderSections, renderTemplate } from 'cortico/core/template.ts';
 import type { Language } from 'cortico/core/language.ts';
 import { historyPanelDecl, workspaceInvoke, workspacePanelDecl } from './webUiSurface.ts';
 import { webUiText } from './strings.ts';
-import { HANDOFF_DELIVERY_TOKENS, HANDOFF_NOTE_TYPE, deliveryNotice, handoffNoteStamp, renderHandoffDelivery, renderHandoffNote } from './handoffNote.ts';
+import { HANDOFF_DELIVERY_TOKENS, HANDOFF_NOTE_TYPE, clipHandoffText, deliveryNotice, handoffNoteStamp, renderHandoffDelivery, renderHandoffNote } from './handoffNote.ts';
+import { estimateTokens } from 'cortico/core/util.ts';
 import { SAVE_BLOB_DECL, saveBlobTool } from './blobs.ts';
 import { BLOBS_DIR, GitWorkspaceMemory, LIST_DIR_CAP, type WorkspaceBlobStore } from './memory.ts';
 import { ReadCycleTracker, WORKSPACE_TOOL_DECLS, workspaceTools } from './workspaceTools.ts';
@@ -272,8 +273,6 @@ export class Cormini implements Persona {
   protected lastHandoffFile: string | null = null;
   /** 最近一份交接档案的内容版本短哈希 */
   protected lastHandoffVersion: string | null = null;
-  /** 最近一份交接提取的结构化状态卡正文 */
-  protected lastHandoffCardText: string | null = null;
   /** 当前上下文周期内的 read_file 已读去重状态（交接时清空） */
   private readonly readCycleState = new ReadCycleTracker();
   /** 交接之后还没投递过 */
@@ -687,7 +686,7 @@ export class Cormini implements Persona {
     const minHeadroom = Math.min(6000, Math.floor(this.context().maxTokens * 0.12));
     if (opening !== null && opening <= soft && soft - opening < minHeadroom && this.lowHeadroomWarnedAt !== soft) {
       this.lowHeadroomWarnedAt = soft;
-      core.log.warn('交接后首轮剩余余量偏紧（不足 6000 token），建议精简常驻内容或适当提高上下文阶段预算。', {
+      core.log.warn(`交接后首轮剩余余量偏紧（不足 ${minHeadroom} token），建议精简常驻内容或适当提高上下文阶段预算。`, {
         openingTokens: opening,
         softThreshold: soft,
         headroom: soft - opening,
@@ -808,10 +807,7 @@ export class Cormini implements Persona {
     };
     const archiveBudget = Math.min(4000, Math.floor(maxTokens * keepRatio));
     const note = renderHandoffNote(snapshot, { ...noteOpts, budgetTokens: archiveBudget });
-    const file = `${HANDOFF_DIR}${handoffNoteStamp(now)}.md`;
-    const abs = join(this.memoryDir, file);
-    mkdirSync(dirname(abs), { recursive: true });
-    writeFileSync(abs, note.text, 'utf8');
+    const file = this.archiveHandoff(now, note.text);
     const sha256 = createHash('sha256').update(note.text).digest('hex');
     const version = sha256.slice(0, 12);
     this.lastHandoffFile = file;
@@ -819,26 +815,51 @@ export class Cormini implements Persona {
     this.pressureWarned = false;
     this.pressureSplitAt = null;
     this.handedOff = true;
-    // 清空上一轮期内的已读表，并登记刚投递的这份交接档案以防交接首轮重复整份读取。
-    this.readCycleState.clear();
-    const archiveLines = note.text === '' ? 0 : note.text.split('\n').length - (note.text.endsWith('\n') ? 1 : 0);
-    this.readCycleState.record(file, 'whole', {
-      sha256,
-      lines: archiveLines,
-      chars: note.text.length,
-      note: '已随本次交接状态卡送达；查早前详情请传 offset/limit 或 force: true',
-    });
     const deliveryBudget = Math.min(HANDOFF_DELIVERY_TOKENS, Math.floor(maxTokens * keepRatio));
-    const delivery = renderHandoffDelivery(snapshot, { ...noteOpts, budgetTokens: deliveryBudget }, {
+    // The internal notice and external frame metadata also consume context.
+    const frameTokens = 64;
+    const textBudget = Math.max(0, deliveryBudget - frameTokens);
+    const wake = clipHandoffText(this.handoffNote(), Math.floor(textBudget / 2));
+    const delivery = renderHandoffDelivery(snapshot, { ...noteOpts, budgetTokens: textBudget - estimateTokens(wake) }, {
       path: file,
       version,
     });
-    this.lastHandoffCardText = delivery.cardText || null;
-    // 醒来那句话读 lastHandoffFile / lastHandoffVersion / lastHandoffCardText,所以先写文件并生成状态卡。
-    this.core?.injectInternal(this.handoffNote(), 'handoff');
-    // 摘要分段投递(状态卡随醒来内文一起到达，不改变外部 handoff-note 分段数)。
-    for (const part of delivery.parts) this.core?.injectExternal(part.text, HANDOFF_NOTE_TYPE);
+    const parts = delivery.parts.map((part) => part.text);
+    if (delivery.cardText) parts[0] = delivery.cardText + (parts[0] ?? '');
+    this.readCycleState.clear();
+    if (parts.length > 0) {
+      const archiveLines = note.text === '' ? 0 : note.text.split('\n').length - (note.text.endsWith('\n') ? 1 : 0);
+      this.readCycleState.record(file, 'whole', {
+        sha256,
+        lines: archiveLines,
+        chars: note.text.length,
+        note: '本次交接已送达摘要；读完整档案请传 offset/limit 或 force: true',
+      });
+    }
+    if (wake) this.core?.injectInternal(wake, 'handoff');
+    // State cards use the same provenance as the summaries so the next handoff can exclude both.
+    for (const part of parts) this.core?.injectExternal(part, HANDOFF_NOTE_TYPE);
+    this.core?.log.emit('info', '交接状态卡投递', { event: 'handoff-delivery', data: {
+      archivePath: file, version, budgetTokens: deliveryBudget,
+      estimatedTokens: (wake || parts.length > 0 ? frameTokens : 0) + estimateTokens(wake) +
+        parts.reduce((sum, part) => sum + estimateTokens(part), 0),
+      parts: parts.length,
+    } });
     return { tail: this.handoffTail(snapshot) };
+  }
+
+  private archiveHandoff(now: Date, text: string): string {
+    const stamp = handoffNoteStamp(now);
+    mkdirSync(join(this.memoryDir, HANDOFF_DIR), { recursive: true });
+    for (let suffix = 0; ; suffix++) {
+      const file = `${HANDOFF_DIR}${stamp}${suffix ? `-${suffix}` : ''}.md`;
+      try {
+        writeFileSync(join(this.memoryDir, file), text, { encoding: 'utf8', flag: 'wx' });
+        return file;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      }
+    }
   }
 
   /** 交接后带进新 session 的尾巴。空:新 session 只有前缀、醒来那句话和交接笔记。 */
@@ -857,7 +878,6 @@ export class Cormini implements Persona {
   protected handoffNoteLines(): string[] {
     const ref = this.lastHandoffFile ?? HANDOFF_DIR;
     const ver = this.lastHandoffVersion ? ` (version=${this.lastHandoffVersion})` : '';
-    const card = this.lastHandoffCardText ? `\n${this.lastHandoffCardText.trimEnd()}\n` : '';
     return [
       '[system] 交接完了。之前的上下文已经全部清空,工作区的文件都还在。',
       `当前状态卡与近期摘要已随这一批送到,完整档案在 ${ref}${ver},无需再整份重读它:`,
@@ -866,7 +886,7 @@ export class Cormini implements Persona {
       '入参是当时拟发出的内容,对方是否收到、收到多少要看回执和后续事件;已受理不代表已经送达。',
       '自然接续当前话题或动作,不必口头表示意识到暂停、清空或交接。旧发言和折叠后的片段不作句式或长短的范本。',
       '对外交流的工具不要输出空内容,空的一个字也发不出去。',
-      `想说话就把话直接写进调用里。这轮不想说,就调 end_turn。${card}`,
+      '想说话就把话直接写进调用里。这轮不想说,就调 end_turn。',
     ];
   }
 
@@ -947,6 +967,7 @@ export class Cormini implements Persona {
         readOverride: (path) => this.readOverride(path),
         prefixResidentFiles: () => this.prefixResidentFiles(),
         readDedup: this.readCycleState,
+        readDedupRole: MAIN,
       }),
       saveBlobTool({
         blobs: this.blobs,

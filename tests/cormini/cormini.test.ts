@@ -1,6 +1,6 @@
 import { records } from '../core/fixture-protocol.ts';
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Core } from "../core/fixture-core.ts";
@@ -10,6 +10,7 @@ import { ConsoleWorld } from '../../src/worlds/console/world.ts';
 import { Cormini } from '../../bots/cormini/persona/persona.ts';
 import { makeCfg, FakeLLM, toolReply, sleep, makeFakeHarnessApi } from '../core/helpers.ts';
 import { nullLogger } from '../core/fixture-util.ts';
+import { estimateTokens } from '../../src/core/util.ts';
 
 let dir: string;
 let memoryDir: string;
@@ -359,27 +360,36 @@ describe('Cormini 交接压不回软阈值时的前缀清单', () => {
       context: () => ({ maxTokens: 112000, softRatio: 0.85, keepRatio: 0.25, firstTurn: false }),
     });
     const extInjected: string[] = [];
+    const wakes: string[] = [];
     big.attach(makeFakeHarnessApi({
+      injectInternal: (text) => { wakes.push(text); },
       injectExternal: (text) => { extInjected.push(text); },
     }));
     const bigFile = 'line\n'.repeat(2500);
     writeFileSync(join(wsDir, 'big.md'), bigFile, 'utf8');
     const readTool = big.declareSessions()[0].tools().find((t) => t.name === 'read_file')!;
-    const out = await readTool.handler({ path: 'big.md' }, {} as never) as string;
+    const ctx = { role: 'main', log: nullLogger() };
+    const out = await readTool.handler({ path: 'big.md' }, ctx) as string;
     expect(out.length).toBeLessThanOrEqual(6800);
     expect(out).toContain('整份太长');
 
     const hugeMsg = '这是一条超长的游戏事件记录用于测试交接笔记预算封顶。'.repeat(500);
     await big.onHandoff(records([{ role: 'user', content: hugeMsg }]), { hardTokens: null });
-    expect(extInjected.join('').length).toBeLessThan(6500);
+    const delivered = [...wakes, ...extInjected].reduce((sum, text) => sum + estimateTokens(text), 0);
+    expect(delivered + 64).toBeLessThanOrEqual(1800);
+    expect(extInjected.join('\n')).toContain('# 交接状态卡');
+    expect(wakes.join('\n')).not.toContain('# 交接状态卡');
 
     // 刚交接完立刻整份 read_file 同一份交接档案时走版本去重；带 offset/limit 或 force:true 可展开。
-    const archivedRel = big.declareSessions()[0] ? (big as unknown as { lastHandoffFile: string }).lastHandoffFile : '';
+    const archivedRel = `handoffs/${readdirSync(join(wsDir, 'handoffs'))[0]}`;
     expect(archivedRel).toMatch(/^handoffs\/.*\.md$/);
-    const reread = await readTool.handler({ path: archivedRel }, {} as never) as string;
+    const reread = await readTool.handler({ path: archivedRel }, ctx) as string;
     expect(reread).toContain('未修改');
     expect(reread).toContain('force: true');
-    expect(await readTool.handler({ path: archivedRel, offset: 1, limit: 1 }, {} as never) as string).toContain('第 1-1 行');
+    expect(await readTool.handler({ path: archivedRel, offset: 1, limit: 1 }, ctx) as string).toContain('第 1-1 行');
+    const restarted = new Cormini({ memoryDir: wsDir });
+    const readAfterRestart = restarted.declareSessions()[0].tools().find((t) => t.name === 'read_file')!;
+    expect(await readAfterRestart.handler({ path: archivedRel }, ctx) as string).toContain('这是一条超长的游戏事件记录');
   });
 
   it('onGeneratedToolArgumentsRejected 将 Core 传来的机械字段与声明约束成文并隔离未声明工具名', () => {
