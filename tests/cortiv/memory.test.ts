@@ -607,11 +607,11 @@ describe('CortiV 软阈值提醒与交接', () => {
 
     attach(p, 900);
     p.onBatchEnd();
-    expect(injected.filter((t) => t.includes('很早以前'))).toHaveLength(1);
+    expect(injected.filter((t) => t.includes('交接快来了'))).toHaveLength(1);
     expect(handoffRequests).toBe(0);
 
     p.onBatchEnd();
-    expect(injected.filter((t) => t.includes('很早以前'))).toHaveLength(1); // 不重复提醒
+    expect(injected.filter((t) => t.includes('交接快来了'))).toHaveLength(1); // 不重复提醒
     expect(handoffRequests).toBe(1);
   });
 
@@ -625,7 +625,7 @@ describe('CortiV 软阈值提醒与交接', () => {
     p.onBatchEnd();
     attach(p, 900, 100);
     p.onBatchEnd();
-    expect(injected.filter((t) => t.includes('很早以前'))).toHaveLength(2);
+    expect(injected.filter((t) => t.includes('交接快来了'))).toHaveLength(2);
     expect(handoffRequests).toBe(0);
   });
 

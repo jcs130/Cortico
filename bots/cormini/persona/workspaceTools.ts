@@ -148,6 +148,64 @@ function batchReceipt(ok: string, failed: string, done: string[], skipped: strin
  * 文件工具要问Persona的那几件事。Cormini 用自己的 protected 方法接进来,变体覆写
  * 哪一个就改哪一处行为(写纪律、虚拟文件、删不得的常驻文件),工具本身不必知道。
  */
+export interface ReadCycleEntry {
+  sha256: string;
+  lines: number;
+  chars: number;
+  note?: string;
+}
+
+/** 当前上下文周期内的 read_file 已读记录，按 `(相对路径, 区间)` 与正文 SHA-256 识别复读。 */
+export class ReadCycleTracker {
+  private readonly entries = new Map<string, ReadCycleEntry>();
+
+  static digest(text: string): string {
+    return createHash('sha256').update(text).digest('hex');
+  }
+
+  static rangeKey(args: Record<string, unknown>): string {
+    if (args.cursor !== undefined) return `cursor:${String(args.cursor)}`;
+    const offset = intArg(args.offset);
+    const limit = intArg(args.limit);
+    return offset === undefined && limit === undefined ? 'whole' : `range:${offset ?? ''}:${limit ?? ''}`;
+  }
+
+  private compositeKey(rel: string, rangeKey: string): string {
+    return `${rel}\0${rangeKey}`;
+  }
+
+  check(rel: string, rangeKey: string, sha256: string, force: boolean): ReadCycleEntry | null {
+    if (force) return null;
+    const hit = this.entries.get(this.compositeKey(rel, rangeKey));
+    return hit && hit.sha256 === sha256 ? hit : null;
+  }
+
+  record(rel: string, rangeKey: string, entry: ReadCycleEntry): void {
+    this.entries.set(this.compositeKey(rel, rangeKey), entry);
+  }
+
+  invalidate(rel: string): void {
+    const prefix = `${rel}\0`;
+    for (const k of this.entries.keys()) {
+      if (k.startsWith(prefix)) this.entries.delete(k);
+    }
+  }
+
+  invalidatePrefix(dir: string): void {
+    const clean = dir.replace(/\/+$/, '');
+    if (!clean) { this.entries.clear(); return; }
+    const exactPrefix = `${clean}\0`;
+    const subPrefix = `${clean}/`;
+    for (const k of this.entries.keys()) {
+      if (k.startsWith(exactPrefix) || k.startsWith(subPrefix)) this.entries.delete(k);
+    }
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+}
+
 export interface WorkspaceHost {
   /** 这份记忆在磁盘上是什么(路径安全、读写、遍历、检索、blobs、版本历史) */
   memory: GitWorkspaceMemory;
@@ -160,6 +218,8 @@ export interface WorkspaceHost {
   moveGuard(from: string, to: string, role: string): string | null;
   readOverride(path: string): string | null;
   prefixResidentFiles(): string[];
+  /** 可选：当前上下文周期内的 read_file 去重追踪器（交接清空）。 */
+  readDedup?: ReadCycleTracker;
 }
 
 function isResident(host: WorkspaceHost, rel: string): boolean {
@@ -179,6 +239,7 @@ const READ_FILE: Omit<ToolDef, 'handler'> = {
       path: { type: 'string', description: 'Path relative to your workspace.' },
       offset: { type: 'integer', description: 'First line to read, 1-indexed. Negative counts from the end (-1 is the last line). Omit to start at the top.' },
       limit: { type: 'integer', description: 'How many lines to read. Omit to read to the end.' },
+      force: { type: 'boolean', description: 'Return full text even if this exact path and range was already read unchanged in this cycle.' },
     },
     required: ['path'],
   },
@@ -341,6 +402,23 @@ export const WORKSPACE_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
   GREP_FILES,
 ];
 
+function safeRelOf(host: WorkspaceHost, path: string): string {
+  try {
+    return relOf(host.memory, path);
+  } catch {
+    return path.replace(/\\/g, '/').replace(/^\.\//, '');
+  }
+}
+
+function invalidateFile(host: WorkspaceHost, path: string): void {
+  host.readDedup?.invalidate(safeRelOf(host, path));
+}
+
+function dedupHitReceipt(label: string, totalLines: number, chars: number, sha256: string, customNote?: string): string {
+  const hint = customNote ?? '本周期已读过相同区间，内容沿用上文';
+  return `[${label} 未修改 (${totalLines} 行, ${chars} 字符, 版本 ${sha256.slice(0, 12)})，${hint}；如需重读请传 force: true]`;
+}
+
 function readTool(host: WorkspaceHost): ToolDef {
   const budget = host.boundedReadChars?.() ?? null;
   const parameters = budget === null ? READ_FILE.parameters : {
@@ -355,8 +433,21 @@ function readTool(host: WorkspaceHost): ToolDef {
     handler: async (args) => {
       const path = String(args.path ?? '');
       const label = budget === null ? path : path.slice(0, 180);
+      const force = args.force === true;
+      const tracker = host.readDedup;
+      const rangeKey = ReadCycleTracker.rangeKey(args);
+
       const virtual = host.readOverride(path);
-      if (virtual !== null) return budget === null ? virtual : readBoundedPage(path, virtual, args, budget);
+      if (virtual !== null) {
+        const vKey = `virtual:${path.replace(/\\/g, '/').replace(/^\.\//, '')}`;
+        const sha256 = ReadCycleTracker.digest(virtual);
+        const { total } = splitLines(virtual);
+        const hit = tracker?.check(vKey, rangeKey, sha256, force);
+        if (hit) return dedupHitReceipt(label, hit.lines, hit.chars, sha256, hit.note);
+        const out = budget === null ? virtual : readBoundedPage(path, virtual, args, budget);
+        if (!out.startsWith('[read failed]')) tracker?.record(vKey, rangeKey, { sha256, lines: total, chars: virtual.length });
+        return out;
+      }
       // blobs/ 下是二进制:不回正文,回执附上句柄,渲染层决定她看到的是分片还是那一行
       const rel = path.replace(/\\/g, '/').replace(/^\.\//, '');
       if (rel.startsWith(BLOBS_DIR)) {
@@ -364,23 +455,39 @@ function readTool(host: WorkspaceHost): ToolDef {
         if (!got) return `[not found] ${label}`;
         return { text: '', blobs: [{ handle: memHandle(rel), fallbackText: `${got.mime} ${got.bytes.byteLength} 字节` }] };
       }
+      let canonicalRel = rel;
       let text: string;
       try {
-        text = readTextFile(host.memory.insideWorkspace(path));
+        const abs = host.memory.insideWorkspace(path);
+        canonicalRel = relative(host.memory.memoryDir, abs).split(sep).join('/');
+        text = readTextFile(abs);
       } catch {
         return `[not found] ${label}`;
       }
-      if (budget !== null) return readBoundedPage(path, text, args, budget);
+      const sha256 = ReadCycleTracker.digest(text);
+      const { lines, total } = splitLines(text);
+      const hit = tracker?.check(canonicalRel, rangeKey, sha256, force);
+      if (hit) return dedupHitReceipt(label, hit.lines, hit.chars, sha256, hit.note);
+
+      if (budget !== null) {
+        const out = readBoundedPage(path, text, args, budget);
+        if (!out.startsWith('[read failed]') && total > 0 && !(out.startsWith(`[${label} 共 `) && out.includes('没有第'))) {
+          tracker?.record(canonicalRel, rangeKey, { sha256, lines: total, chars: text.length });
+        }
+        return out;
+      }
       const offset = intArg(args.offset);
       const limit = intArg(args.limit);
       if (offset === undefined && limit === undefined) {
         const max = host.wholeReadFallbackChars();
-        return text.length <= max ? text : readHeadFallback(path, text, max);
+        const out = text.length <= max ? text : readHeadFallback(path, text, max);
+        tracker?.record(canonicalRel, rangeKey, { sha256, lines: total, chars: text.length });
+        return out;
       }
-      const { lines, total } = splitLines(text);
       if (total === 0) return `[${path} 是空文件]`;
       const { start, end } = lineSpan(total, offset, limit);
       if (start > total) return `[${path} 共 ${total} 行,没有第 ${start} 行]`;
+      tracker?.record(canonicalRel, rangeKey, { sha256, lines: total, chars: text.length });
       return `[${path} 第 ${start}-${end} 行,共 ${total} 行]\n${lines.slice(start - 1, end).join('\n')}`;
     },
   };
@@ -396,6 +503,7 @@ function writeTool(host: WorkspaceHost): ToolDef {
       if (denied) return `[write failed] ${denied}`;
       try {
         host.memory.writeFileAtomic(path, content);
+        invalidateFile(host, path);
         return `[written] ${path}`;
       } catch (e) {
         return `[write failed] ${errText(e)}`;
@@ -437,6 +545,7 @@ function editTool(host: WorkspaceHost): ToolDef {
       } catch (e) {
         return `[edit failed] ${errText(e)}`;
       }
+      invalidateFile(host, path);
       const line = prev.slice(0, prev.indexOf(oldText)).split('\n').length;
       return `[edited] ${path} 第 ${line} 行起换了 ${all ? count : 1} 处,现在 ${next.length} 字符`;
     },
@@ -467,6 +576,7 @@ function deleteTool(host: WorkspaceHost): ToolDef {
       } catch (e) {
         return `[delete failed] ${errText(e)}`;
       }
+      host.readDedup?.invalidate(rel);
       return `[deleted] ${path}`;
     },
   };
@@ -488,6 +598,8 @@ function moveTool(host: WorkspaceHost): ToolDef {
     } catch (e) {
       return errText(e);
     }
+    host.readDedup?.invalidate(src);
+    host.readDedup?.invalidate(dest);
     return null;
   };
   return {
@@ -566,6 +678,8 @@ function moveLines(
   } catch (e) {
     return `[move failed] ${errText(e)}`;
   }
+  host.readDedup?.invalidate(src);
+  host.readDedup?.invalidate(dest);
   const destChars = readTextFile(join(host.memory.memoryDir, dest)).length;
   return `[moved] ${src} 第 ${start}-${end} 行(${moved.length} 字符)→ ${dest};`
     + `${src} 剩 ${total - (end - start + 1)} 行、${kept.length} 字符,${dest} 现在 ${destChars} 字符`;
@@ -596,6 +710,7 @@ function appendTool(host: WorkspaceHost): ToolDef {
         padded = prev !== null && prev.length > 0 && !prev.endsWith('\n');
         const payload = padded ? `\n${content}` : content;
         host.memory.appendFile(path, content);
+        invalidateFile(host, path);
         added = payload.length;
         size = (prev?.length ?? 0) + payload.length;
       } catch (e) {

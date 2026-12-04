@@ -231,7 +231,7 @@ describe('Cormini 交接压不回软阈值时的前缀清单', () => {
   const workspace = async (): Promise<string> =>
     (await p.systemSegments({ now: new Date(), timezone: 'Asia/Shanghai', worlds: [] }))
       .find((s) => s.title === 'WORKSPACE')!.text;
-  const pressure = (): number => injected.filter((t) => t.includes('很早以前')).length;
+  const pressure = (): number => injected.filter((t) => t.includes('交接快来了')).length;
   const tidy = (): string[] => injected.filter((t) => t.includes('整理一下记忆'));
   /** 写给操作者的做法;两步的日志都带它。 */
   const advised = (level: 'warn' | 'error'): number =>
@@ -371,7 +371,15 @@ describe('Cormini 交接压不回软阈值时的前缀清单', () => {
 
     const hugeMsg = '这是一条超长的游戏事件记录用于测试交接笔记预算封顶。'.repeat(500);
     await big.onHandoff(records([{ role: 'user', content: hugeMsg }]), { hardTokens: null });
-    expect(extInjected.join('').length).toBeLessThan(12000);
+    expect(extInjected.join('').length).toBeLessThan(6500);
+
+    // 刚交接完立刻整份 read_file 同一份交接档案时走版本去重；带 offset/limit 或 force:true 可展开。
+    const archivedRel = big.declareSessions()[0] ? (big as unknown as { lastHandoffFile: string }).lastHandoffFile : '';
+    expect(archivedRel).toMatch(/^handoffs\/.*\.md$/);
+    const reread = await readTool.handler({ path: archivedRel }, {} as never) as string;
+    expect(reread).toContain('未修改');
+    expect(reread).toContain('force: true');
+    expect(await readTool.handler({ path: archivedRel, offset: 1, limit: 1 }, {} as never) as string).toContain('第 1-1 行');
   });
 
   it('onGeneratedToolArgumentsRejected 将 Core 传来的机械字段与声明约束成文并隔离未声明工具名', () => {

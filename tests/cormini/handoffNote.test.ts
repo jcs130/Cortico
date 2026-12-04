@@ -6,8 +6,10 @@ import { describe, it, expect } from 'vitest';
 import {
   HANDOFF_NOTE_TYPE,
   deliveryNotice,
+  extractHandoffStateCard,
   foldToBudget,
   handoffNoteStamp,
+  renderHandoffDelivery,
   renderHandoffNote,
 } from "./fixture-handoff.ts";
 import type { ChatMessage } from '../core/fixture-types.ts';
@@ -593,5 +595,32 @@ describe('renderHandoffNote', () => {
 
   it('文件名时间戳是 UTC,不含冒号', () => {
     expect(handoffNoteStamp(now)).toBe('2026-09-03T06-24-42Z');
+  });
+
+  it('extractHandoffStateCard 与 renderHandoffDelivery 提取当前状态卡、档案版本索引并收紧投递预算', () => {
+    const bigBody = '详情'.repeat(1200);
+    const snapshot: ChatMessage[] = [
+      ...frameMsg('ev_chat', [{ text: '[弹幕|阿七] 今晚屋顶能封顶吗？', ts: '2026-09-03T14:21:00+08:00' }]),
+      call('g1', 'mc_goal', '{"action":"set","title":"屋顶封顶"}'),
+      result('g1', `[目标] 屋顶封顶 (phase: building) ${bigBody}`),
+      call('d1', 'mc_do', '{"steps":[{"skill":"place"}]}'),
+      result('d1', 'failed: 缺少云杉木台阶，已退回仓库补给'),
+      call('s1', 'vtuber_act', '{"script":"我先去拿点台阶再来"}'),
+    ];
+    const card = extractHandoffStateCard(snapshot, { speechTools: speech, now });
+    expect(card.goal).toContain('mc_goal');
+    expect(card.goal).toContain('屋顶封顶');
+    expect(card.blockers.join('\n')).toContain('缺少云杉木台阶');
+    expect(card.pending.join('\n')).toContain('还没回来');
+
+    const delivery = renderHandoffDelivery(
+      snapshot,
+      { speechTools: speech, now, budgetTokens: 1200 },
+      { path: 'handoffs/2026-09-03T06-24-42Z.md', version: 'abc123def456' },
+    );
+    expect(delivery.cardText).toContain('# 交接状态卡');
+    expect(delivery.cardText).toContain('handoffs/2026-09-03T06-24-42Z.md');
+    expect(delivery.cardText).toContain('version=abc123def456');
+    expect(estimateTokens(delivery.cardText + delivery.parts.map((p) => p.text).join('\n'))).toBeLessThanOrEqual(1500);
   });
 });

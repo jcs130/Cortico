@@ -52,6 +52,30 @@ describe('read_file:整份或行区间', () => {
     expect(await run('read_file', { path: 'a.md' })).toBe('一\n二\n三\n');
   });
 
+  it('同周期同区间复读未改文件时返回短回执；force:true、换区间或磁盘改动后返回正文', async () => {
+    expect(await run('read_file', { path: 'a.md' })).toBe('一\n二\n三\n');
+    const deduped = await run('read_file', { path: 'a.md' });
+    expect(deduped).toContain('未修改');
+    expect(deduped).toContain('force: true');
+
+    // 不同行区间不受整份去重拦截
+    expect(await run('read_file', { path: 'a.md', offset: 2, limit: 1 })).toBe('[a.md 第 2-2 行,共 3 行]\n二');
+    expect(await run('read_file', { path: 'a.md', offset: 2, limit: 1 })).toContain('未修改');
+
+    // force:true 强制返回全文
+    expect(await run('read_file', { path: 'a.md', force: true })).toBe('一\n二\n三\n');
+
+    // 外部改盘后按新 SHA-256 失效并返回新全文
+    put('a.md', '一\n二\n三\n四\n');
+    expect(await run('read_file', { path: 'a.md' })).toBe('一\n二\n三\n四\n');
+
+    // write_file 改写也会使之前读过的区间失效
+    await run('read_file', { path: 'a.md', offset: 1, limit: 2 });
+    expect(await run('read_file', { path: 'a.md', offset: 1, limit: 2 })).toContain('未修改');
+    await run('write_file', { path: 'a.md', content: '甲\n乙\n' });
+    expect(await run('read_file', { path: 'a.md', offset: 1, limit: 2 })).toBe('[a.md 第 1-2 行,共 2 行]\n甲\n乙');
+  });
+
   it('offset + limit 取一段,抬头说清第几到第几行、共几行', async () => {
     expect(await run('read_file', { path: 'a.md', offset: 2, limit: 1 })).toBe('[a.md 第 2-2 行,共 3 行]\n二');
     expect(await run('read_file', { path: 'a.md', offset: 2 })).toBe('[a.md 第 2-3 行,共 3 行]\n二\n三');
