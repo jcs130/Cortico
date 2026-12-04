@@ -15,7 +15,13 @@ function check(condition: unknown, message: string): asserts condition {
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
   if (value !== null && typeof value === 'object') {
-    return `{${Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(',')}}`;
+    const fields = value as Record<string, unknown>;
+    const entries = Object.entries(fields);
+    // Output text can represent the absence of token probabilities with null.
+    const comparable = fields.type === 'output_text' && fields.logprobs === null
+      ? entries.filter(([key]) => key !== 'logprobs')
+      : entries;
+    return `{${comparable.sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(',')}}`;
   }
   return JSON.stringify(value);
 }
