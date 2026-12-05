@@ -1226,11 +1226,11 @@ export class CortiV extends Cormini {
     return join(this.memoryDir, 'PHANT.md');
   }
 
-  /** viewers/ 也折叠为计数(几百份档案会撑爆缓存前缀);recall_viewer 按 id 或名字取档。 */
+  /** viewers/ 也折叠为稳定目录行(不含动态计数，避免新增档案破坏前缀缓存);recall_viewer 按 id 或名字取档。 */
   protected override prefixFolds(): Array<{ prefix: string; line: (n: number) => string }> {
     return [
       ...super.prefixFolds(),
-      { prefix: `${VIEWERS_DIR}/`, line: (n) => `${VIEWERS_DIR}/ (${n} 份人物档案;recall_viewer 按 id 或名字取档)` },
+      { prefix: `${VIEWERS_DIR}/`, line: () => `${VIEWERS_DIR}/ (人物档案目录;recall_viewer 按 id 或名字取档)` },
     ];
   }
 

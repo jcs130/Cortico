@@ -120,9 +120,9 @@ describe('save_blob 与 read_file 的二进制回执', () => {
     expect(out.text).toBe('');
     expect(out.blobs).toEqual([{ handle: 'mem:blobs/cat.png', fallbackText: `image/png ${PNG.length} 字节` }]);
     expect(await read.handler({ path: 'blobs/missing.png' }, ctx)).toBe('[not found] blobs/missing.png');
-    // 工作区清单里 blobs/ 折叠为计数
+    // 工作区清单里 blobs/ 折叠为稳定目录行（不含易变计数）
     const seg = (await p.systemSegments({ now: new Date(), timezone: 'UTC', worlds: [] })).find((s) => s.title === 'WORKSPACE')!;
-    expect(seg.text).toContain('blobs/ (1 份二进制');
+    expect(seg.text).toContain('blobs/ (二进制目录');
     expect(seg.text).not.toContain('blobs/cat.png');
   });
 });

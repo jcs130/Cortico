@@ -398,10 +398,10 @@ describe('CortiV 观众档案唤起', () => {
     expect(recalls[0]).toContain('你记得');
   });
 
-  it('前缀树 viewers/ 折叠为计数;list_files 保持全量', async () => {
+  it('前缀树 viewers/ 折叠为稳定目录行;list_files 保持全量', async () => {
     const segs = await p.systemSegments({ now: new Date(), timezone: 'Asia/Shanghai', worlds: [] });
     const ws = segs.find((s) => s.title === 'WORKSPACE')!.text;
-    expect(ws).toContain('viewers/ (1 份人物档案');
+    expect(ws).toContain('viewers/ (人物档案目录');
     expect(ws).toContain('recall_viewer');
     expect(ws).not.toContain('viewers/bilibili/314544096.md');
     // 记忆说明段关联可编辑模板。

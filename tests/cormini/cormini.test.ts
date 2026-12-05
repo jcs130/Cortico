@@ -249,26 +249,31 @@ describe('Cormini 交接压不回软阈值时的前缀清单', () => {
   });
   afterEach(() => rmSync(wsDir, { recursive: true, force: true }));
 
-  it('每层只有几份的深树超过子树 fallback 时整棵折成一行计数', async () => {
+  it('每层只有几份的深树超过子树 fallback 时整棵折成一行稳定提示', async () => {
     for (let i = 0; i < 20; i++) {
       mkdirSync(join(wsDir, 'venv', 'lib', `pkg${i}`), { recursive: true });
       writeFileSync(join(wsDir, 'venv', 'lib', `pkg${i}`, 'a.py'), 'x', 'utf8');
       writeFileSync(join(wsDir, 'venv', 'lib', `pkg${i}`, 'b.py'), 'x', 'utf8');
     }
     const ws = await workspace();
-    expect(ws).toContain('- venv/ (40 份;list_files 指定 dir 为 venv 可列出全部)');
+    expect(ws).toContain('- venv/ (已折叠;list_files 指定 dir 为 venv 可列出全部)');
     expect(ws).not.toContain('venv/lib/');
     expect(ws).toContain('- notes/a.md');
   });
 
-  it('archive/ 在前缀清单中固定折叠为一行计数', async () => {
+  it('archive/ 与 handoffs/ 新增文件时前缀清单保持逐字节稳定，避免破坏 KV 缓存', async () => {
     mkdirSync(join(wsDir, 'archive', 'sessions'), { recursive: true });
+    mkdirSync(join(wsDir, 'handoffs'), { recursive: true });
     writeFileSync(join(wsDir, 'archive', 'sessions', 's1.md'), 'x', 'utf8');
+    writeFileSync(join(wsDir, 'handoffs', '2026-12-05T00-00-00Z.md'), 'x', 'utf8');
+    const wsBefore = await workspace();
+    expect(wsBefore).toContain('- archive/ (归档目录;list_files 指定 dir 为 archive 可列出全部)');
+    expect(wsBefore).toContain('- handoffs/ (交接笔记目录;list_files 指定 dir 为 handoffs 可列出全部)');
+    expect(wsBefore).not.toContain('archive/sessions/s1.md');
     writeFileSync(join(wsDir, 'archive', 'old.md'), 'x', 'utf8');
-    const ws = await workspace();
-    expect(ws).toContain('- archive/ (2 份归档文件;list_files 指定 dir 为 archive 可列出全部)');
-    expect(ws).not.toContain('archive/old.md');
-    expect(ws).not.toContain('archive/sessions/s1.md');
+    writeFileSync(join(wsDir, 'handoffs', '2026-12-05T01-00-00Z.md'), 'x', 'utf8');
+    const wsAfter = await workspace();
+    expect(wsAfter).toBe(wsBefore);
   });
 
   it('交接后第一次请求的输入仍超软阈值:只列顶层再交接一次并记 warn,仍超就不再提醒和请求交接并记 error;整理记忆只请一次', async () => {
@@ -284,7 +289,7 @@ describe('Cormini 交接压不回软阈值时的前缀清单', () => {
     expect(handoffRequests).toBe(1);
     p.onBatchEnd();
     expect(handoffRequests).toBe(2);
-    expect(await workspace()).toContain('- notes/ (1 份');
+    expect(await workspace()).toContain('- notes/ (已折叠');
     expect(tidy()).toHaveLength(1);
     // the bot hears what to do, not how its context works
     expect(tidy()[0]).not.toMatch(/前缀|token|上下文|交接|CONSTITUTION/);
@@ -330,7 +335,7 @@ describe('Cormini 交接压不回软阈值时的前缀清单', () => {
     attach(900, 900);
     p.onBatchEnd();
     expect(handoffRequests).toBe(2);
-    expect(await workspace()).toContain('- notes/ (1 份');
+    expect(await workspace()).toContain('- notes/ (已折叠');
   });
 
   it('批内登记的交接兑现后,同一批的批末不提醒、不请求交接,由下一批的批末判断下限', async () => {
@@ -343,7 +348,7 @@ describe('Cormini 交接压不回软阈值时的前缀清单', () => {
     p.onDelivery({ events: [] });
     p.onBatchEnd();
     expect(handoffRequests).toBe(1);
-    expect(await workspace()).toContain('- notes/ (1 份');
+    expect(await workspace()).toContain('- notes/ (已折叠');
   });
 
   it('交接压回了计数、交接后那一批跑长又越过软阈值:照常先提醒再交接,不改清单', async () => {
