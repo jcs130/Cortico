@@ -1308,6 +1308,7 @@ export class MainLoop {
     let repairContext: ContextRecord | undefined;
     const repairedTools = new Set<string>();
     let usedArgumentCorrection = false;
+    let usedTextOnlyNudge = false;
 
     for (let round = 1; ; round++) {
       if (!this.active(generation)) return;
@@ -1664,6 +1665,28 @@ export class MainLoop {
       }
 
       if (calls.length === 0) {
+        // Guard against text-only hallucination attractors (e.g., writing "[对话已发送]" or declaring movement without calling mc_do/avatar_voice).
+        if (!incomplete && !usedTextOnlyNudge && round < caps.hard && schemas.some(s => s.name === 'mc_do' || s.name === 'avatar_voice')) {
+          const assistantText = assistant
+            .flatMap((entry) => entry.item.type === 'message' ? entry.item.content : [])
+            .map((part) => ('text' in part && typeof part.text === 'string' ? part.text : ''))
+            .join('\n');
+          const hasFakeReceipt = /\[(?:对话已发送|mc_do|mc_chat|任务#\d+)\b|\[对话已发送\]/u.test(assistantText);
+          const recentBatchText = outbound.slice(-3).map((m) => textOf(m)).join('\n');
+          const idleCueNoTool = recentBatchText.includes('身体已原地空闲') && assistantText.trim().length > 0;
+          if (hasFakeReceipt || idleCueNoTool) {
+            usedTextOnlyNudge = true;
+            log.warn('模型纯文本回复未调用工具，注入一次纠正轮', { round, hasFakeReceipt, idleCueNoTool });
+            noteRound('text-only-nudge', { hasFakeReceipt, idleCueNoTool });
+            repairContext = message(
+              'developer',
+              '你刚才只输出了纯文本，没有调用任何工具——纯文本不会移动身体，也不会发出语音或游戏消息（严禁在纯文本中伪造「[对话已发送]」等回执）。请立即调用真实工具（如 mc_do 执行具体行动或 avatar_voice 对观众播报）；若确需停手等待，请明确调用 end_turn。',
+              { ephemeral: true },
+            );
+            this.takeReadyBeforeRequest = true;
+            continue;
+          }
+        }
         if (incomplete) noteRound('incomplete', { responseId: incomplete.responseId, incompleteReason: incomplete.incompleteReason });
         else noteRound('completed');
         this.finishTurn(incomplete);
