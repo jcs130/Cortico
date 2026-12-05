@@ -266,6 +266,10 @@ export interface ToolOutcome {
    * verified work, never elapsed time. Not serialized into the model context.
    */
   backgroundPoll?: { key: string; progress: number };
+  /** Same read scope, possibly different measurements. Advisory only, never a reason to stop. */
+  repeatReadKey?: string;
+  /** An outstanding asynchronous job with guaranteed terminal event delivery. */
+  pendingEventKey?: string;
   text: string;
   blobs?: BlobInput[];
   /** 执行失败；工具调用记录据此标记 failed。 */

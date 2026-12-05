@@ -1415,6 +1415,9 @@ export class MainLoop {
     let batchActionToolCalls = 0;
     // Local to one wake. A subsequent delivery may ask for a fresh report.
     const polls = new Map<string, number>();
+    const readCounts = new Map<string, number>();
+    const pendingJobs = new Set<string>();
+    let remindRead = false;
     let pollEpoch = this.deliveryEpoch;
 
     for (let round = 1; ; round++) {
@@ -1478,6 +1481,10 @@ export class MainLoop {
           outbound.push(message('developer', carryParts.join('\n'), { ephemeral: true }));
         }
       }
+      if (remindRead && pollEpoch === this.deliveryEpoch && !repairContext) {
+        outbound.push(message('developer', '本轮已多次读取同一范围。请根据最新结果决定下一步。仍缺证据时只查缺项，遮挡请换观察位置。若只是在等后台结果，可结束本轮。', { ephemeral: true }));
+      }
+      remindRead = false;
       // A new human message takes precedence over a stale correction.
       const repairingTextOnly = textRepairEpoch === this.deliveryEpoch;
       if (textRepairEpoch !== undefined && !repairingTextOnly) repairContext = undefined;
@@ -1904,7 +1911,9 @@ export class MainLoop {
       // endsTurn 工具真正执行过(没被屏障跳过、参数合法)才算数
       let turnEnded = false;
       let yieldedPoll = false;
-      if (this.deliveryEpoch !== pollEpoch) { polls.clear(); pollEpoch = this.deliveryEpoch; }
+      let yieldedPending = false;
+      const resetReads = () => { polls.clear(); pendingJobs.clear(); readCounts.clear(); };
+      if (this.deliveryEpoch !== pollEpoch) { resetReads(); pollEpoch = this.deliveryEpoch; }
       const toolsStart = Date.now();
 
       for (const call of calls) {
@@ -1965,11 +1974,29 @@ export class MainLoop {
           if (pastBarrier && !streamedNames.includes(def.name)) streamedNames.push(def.name);
           if (def.barrierAfter) barrierHit = true;
           if (def.endsTurn) turnEnded = true;
-          // Never end on a first read, mixed calls, failed results, attachments
-          // or a stalled job. Normal end-of-turn handling persists the receipt,
+          // A repeated pending subscription is distinct from measurable progress.
+          // Never yield on first reads, mixed calls, errors or attachments. Normal end-of-turn handling persists the receipt,
           // preserves pending replies and requeues events arriving during tools.
+          const singleRead = calls.length === 1 && !out.failed && !out.blobs?.length && !flight.interrupted;
+          const keyFor = (id?: string) => typeof id === 'string' && id.length > 0 && id.length <= 256
+            ? JSON.stringify([def.name, id]) : undefined;
+          const pending = keyFor(out.pendingEventKey);
+          const repeat = keyFor(out.repeatReadKey);
+          if (singleRead && pending) {
+            if (pendingJobs.has(pending)) {
+              yieldedPending = turnEnded = true;
+              out = { ...out, text: out.text + '\n[system] 同一后台请求仍在等待结果。终态将另行送达。' };
+            }
+            pendingJobs.add(pending);
+          }
           const poll = out.backgroundPoll;
-          if (calls.length === 1 && !out.failed && !out.blobs?.length && !flight.interrupted
+          const readKey = repeat ?? keyFor(poll?.key);
+          if (singleRead && readKey) {
+            const count = (readCounts.get(readKey) ?? 0) + 1;
+            readCounts.set(readKey, count);
+            remindRead = count === 3;
+          }
+          if (singleRead && !yieldedPending
               && poll && typeof poll.key === 'string' && poll.key.length > 0
               && poll.key.length <= 256 && Number.isFinite(poll.progress)) {
             const key = JSON.stringify([def.name, poll.key]);
@@ -1979,7 +2006,7 @@ export class MainLoop {
               yieldedPoll = turnEnded = true;
               out = { ...out, text: out.text + '\n[system] 后台任务仍在推进，可等待新事件，任务尚未完成。' };
             }
-          } else if (out.failed) polls.clear();
+          } else if (out.failed) resetReads();
           if (!out.failed && def.name === 'avatar_voice') {
             const voiceArgs = parseToolArgs(call.arguments);
             const spoken = typeof voiceArgs?.text === 'string' ? voiceArgs.text.trim() : '';
@@ -2054,7 +2081,7 @@ export class MainLoop {
           this.takeReadyBeforeRequest = true;
           continue;
         }
-        noteRound('ended', { toolCalls: calls.length, arrived: arrived.length, ...(yieldedPoll ? { backgroundPollYield: true } : {}) });
+        noteRound('ended', { toolCalls: calls.length, arrived: arrived.length, ...(yieldedPoll ? { backgroundPollYield: true } : {}), ...(yieldedPending ? { pendingEventYield: true } : {}) });
         this.finishTurn();
         return;
       }

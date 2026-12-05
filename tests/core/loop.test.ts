@@ -3433,6 +3433,45 @@ describe("MainLoop endsTurn", () => {
     assertPairing(rig.session.messages);
   });
 
+  it('waits for one promised event only after the same job repeats and still accepts its completion', async () => {
+    let n = 0;
+    const job: ToolDef = { ...makeTool('job',''), handler: async () => ({
+      text:'pending', pendingEventKey: ++n === 2 ? 'different' : 'same',
+    }) };
+    rig = makeRig({ worlds:[makeFakeIO('qq',[job,endTurn])] });
+    rig.start();
+    await until(()=>rig.llm.calls.length>=1);
+    const base=rig.llm.calls.length;
+    for(let i=1;i<=3;i++) rig.llm.script(toolReply([{name:'job',id:'job'+i}]));
+    rig.llm.script(toolReply([{name:'end_turn',id:'ack'}]));
+    rig.pushEvent('start');
+    await until(()=>rig.session.messages.some(m=>m.tool_call_id==='job3'));
+    await sleep(80);
+    expect(rig.llm.calls.length).toBe(base+3);
+    expect(rig.session.messages.find(m=>m.tool_call_id==='job3')?.content).toContain('仍在等待');
+    rig.pushEvent('completed');
+    await until(()=>rig.session.messages.some(m=>m.tool_call_id==='ack'));
+    assertPairing(rig.session.messages);
+  });
+
+  it('same scope reads get one transient reminder without suppressing new measurements', async () => {
+    let n=0;
+    const read: ToolDef = { ...makeTool('read',''), handler: async () => ({
+      text:'measurement-'+(++n), repeatReadKey:'area',
+    }) };
+    rig=makeRig({worlds:[makeFakeIO('qq',[read,endTurn])]});
+    rig.start();
+    await until(()=>rig.llm.calls.length>=1);
+    for(let i=1;i<=4;i++) rig.llm.script(toolReply([{name:'read',id:'read'+i}]));
+    rig.llm.script(toolReply([{name:'end_turn',id:'ack'}]));
+    rig.pushEvent('start');
+    await until(()=>rig.session.messages.some(m=>m.tool_call_id==='ack'));
+    expect(rig.llm.calls.filter(c=>JSON.stringify(c.messages).includes('本轮已多次读取'))).toHaveLength(1);
+    expect(JSON.stringify(rig.session.messages)).not.toContain('本轮已多次读取');
+    expect(JSON.stringify(rig.session.messages)).toContain('measurement-4');
+    assertPairing(rig.session.messages);
+  });
+
   it('newly delivered input invalidates earlier poll evidence without losing the new request', async () => {
     let n = 0;
     const poll: ToolDef = { ...makeTool('poll',''), handler: async () => {
