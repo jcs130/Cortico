@@ -4824,7 +4824,55 @@ describe('MainLoop · 弹幕口播回应提醒与交接衔接', () => {
     rig.pushEvent('到新路口了');
     await until(() => rig.llm.calls.length > callsBefore);
     const postHandoffReq = rig.llm.calls[rig.llm.calls.length - 1];
-    expect(JSON.stringify(postHandoffReq.messages)).toContain('前刚口播过');
+    expect(JSON.stringify(postHandoffReq.messages)).toContain('刚口播过');
     expect(JSON.stringify(postHandoffReq.messages)).toContain('收到啦扛枪！这就往南找林地府邸去~');
+  });
+
+  it('被 stage 跳过（accepted:false / status:skipped）的 avatar_voice 不会覆盖近期口播记录或误清未回弹幕', async () => {
+    const warns: string[] = [];
+    const calls: string[] = [];
+    rig = makeRig({
+      silent: true,
+      onHandoff: async () => ({ tail: [] }),
+      log: { ...nullLogger(), warn: (msg: string) => warns.push(msg), child: () => nullLogger() },
+      worlds: [
+        makeFakeIO('mc', [
+          makeArgTool('avatar_voice', (args) => {
+            const t = String(args.text ?? '');
+            calls.push(t);
+            if (calls.length === 2) {
+              return JSON.stringify({ accepted: false, status: 'skipped', reason: 'recent-speech-duplicate' });
+            }
+            return JSON.stringify({ accepted: true, status: 'queued' });
+          }),
+        ]),
+      ],
+    });
+    rig.llm.script(
+      toolReply([{ name: 'avatar_voice', args: { text: '第一条正式播报：看到远处的浅海珊瑚礁啦！' } }]),
+      textReply('继续前进。'),
+      toolReply([{ name: 'avatar_voice', args: { text: '扛枪哥我收到啦，刚才被 stage 拦截的是复读测试。' } }]),
+      textReply('好。'),
+      toolReply([{ name: 'avatar_voice', args: { text: '真的收到啦扛枪！这就去看看。' } }]),
+      textReply('继续。'),
+    );
+    rig.start();
+    rig.pushEvent('到岸礁边了');
+    await until(() => calls.length >= 1);
+
+    // 收到弹幕后模型发出一条被 stage skipped 的语音，应仍触发弹幕提醒轮
+    rig.pushEvent('[弹幕|扛枪KQ] 看看前面有没有神殿');
+    await until(() => calls.length >= 3);
+    expect(warns.filter((w) => w.includes('直播间弹幕尚未收到口播回应'))).toHaveLength(1);
+
+    // Handoff 后仅保留第 1 条与第 3 条 accepted 语音，不含第 2 条 skipped 文本
+    await rig.loop.handoffContext();
+    const callsBefore = rig.llm.calls.length;
+    rig.pushEvent('继续巡航');
+    await until(() => rig.llm.calls.length > callsBefore);
+    const postHandoffStr = JSON.stringify(rig.llm.calls[rig.llm.calls.length - 1].messages);
+    expect(postHandoffStr).toContain('第一条正式播报');
+    expect(postHandoffStr).toContain('真的收到啦扛枪');
+    expect(postHandoffStr).not.toContain('刚才被 stage 拦截');
   });
 });

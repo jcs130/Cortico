@@ -349,7 +349,7 @@ export class MainLoop {
   /** 跨唤醒批次单调递增的轮序号;每建一份工具 ctx 加一,透传给 ToolCallContext.round */
   private roundSeq = 0;
   private lastUsage: LLMUsage | null = null;
-  private lastSpokenVoice: { text: string; at: number } | null = null;
+  private recentSpokenVoices: Array<{ text: string; at: number }> = [];
   private pendingDanmaku: Array<{ user: string; text: string; at: number; reminded: boolean }> = [];
   private handoffVoiceCarryPending = false;
   /** 主session的观察句柄(tracker未接线时null) */
@@ -1438,10 +1438,16 @@ export class MainLoop {
         const now = Date.now();
         this.pendingDanmaku = this.pendingDanmaku.filter((d) => now - d.at <= 180_000);
         const carryParts: string[] = [];
-        if (this.lastSpokenVoice && now - this.lastSpokenVoice.at <= 90_000) {
-          const sec = Math.max(0, Math.round((now - this.lastSpokenVoice.at) / 1000));
-          const preview = this.lastSpokenVoice.text.replace(/\s+/g, ' ').trim().slice(0, 80);
-          carryParts.push(`你 ${sec} 秒前刚口播过：「${preview}」，请勿重复复述刚才说过的话。`);
+        const recentSpoken = this.recentSpokenVoices.filter((v) => now - v.at <= 90_000).slice(-2);
+        if (recentSpoken.length > 0) {
+          const items = recentSpoken
+            .map((v) => {
+              const sec = Math.max(0, Math.round((now - v.at) / 1000));
+              const preview = v.text.replace(/\s+/g, ' ').trim().slice(0, 80);
+              return `${sec} 秒前：「${preview}」`;
+            })
+            .join('；');
+          carryParts.push(`你刚才不久前刚口播过（${items}），请勿重复复述刚才说过的话。`);
         }
         const pendingCarry = this.pendingDanmaku.filter((d) => !d.reminded);
         if (pendingCarry.length > 0) {
@@ -1799,7 +1805,7 @@ export class MainLoop {
             noteRound('text-only-nudge', { hasFakeReceipt, idleCueNoTool, deferredIntentNoTool });
             repairContext = message(
               'developer',
-              '你刚才只输出了纯文本，没有调用任何行动工具——纯文本既不会移动身体，观众也听不到（严禁伪造「[对话已发送]」或说完“先歇会儿/先看看/等天亮”就空手结束）。请立即在本轮直接调用真实工具推进（如 mc_do 大步 80–150 格二维 goto、mc_review_view {"mode":"submap"}，或用 avatar_voice 面向观众自然分享但严禁念数字坐标）。',
+              '你刚才只输出了纯文本，没有调用任何行动工具——纯文本既不会移动身体，观众也听不到（严禁伪造「[对话已发送]」或说完“先歇会儿/先看看/等天亮”就空手结束）。请立即在本轮直接调用真实工具推进（如 mc_do 大步 80–150 格二维 goto 或 mc_review_view {"mode":"submap"}，无需刻意开口；直接继续安静行动即可）。',
               { ephemeral: true },
             );
             this.takeReadyBeforeRequest = true;
@@ -1870,8 +1876,18 @@ export class MainLoop {
               if (def.barrierAfter) barrierHit = true;
               continue;
             }
+            let effectiveArgs = args;
+            if (def.name === 'avatar_voice' && args.priority === undefined) {
+              const now = Date.now();
+              const hasUrgentContext = this.pendingDanmaku.some((d) => now - d.at <= 180_000)
+                || this.isInActiveEmergency(outbound);
+              const props = (def.parameters as { properties?: Record<string, unknown> } | undefined)?.properties;
+              if (hasUrgentContext && props && 'priority' in props) {
+                effectiveArgs = { ...args, priority: 'urgent' };
+              }
+            }
             out = await runToolHandler(
-              def, args, ctx, call.call_id, decl.id, log, this.d.toolLog,
+              def, effectiveArgs, ctx, call.call_id, decl.id, log, this.d.toolLog,
               () => this.active(generation), this.worldToolOwners.get(def.name), flight.interrupt.signal, this.toolStarted,
             );
             if (!this.active(generation)) return;
@@ -1882,9 +1898,13 @@ export class MainLoop {
           if (!out.failed && def.name === 'avatar_voice') {
             const voiceArgs = parseToolArgs(call.arguments);
             const spoken = typeof voiceArgs?.text === 'string' ? voiceArgs.text.trim() : '';
-            if (spoken) {
+            const skipped = /"accepted"\s*:\s*false|"status"\s*:\s*"skipped"/i.test(out.text);
+            if (spoken && !skipped) {
               const now = Date.now();
-              this.lastSpokenVoice = { text: spoken, at: now };
+              this.recentSpokenVoices = this.recentSpokenVoices
+                .filter((v) => now - v.at <= 120_000)
+                .slice(-3);
+              this.recentSpokenVoices.push({ text: spoken, at: now });
               this.pendingDanmaku = this.pendingDanmaku.filter(
                 (d) => now - d.at <= 180_000 && !d.reminded && !voiceAddressesDanmaku(spoken, d),
               );
