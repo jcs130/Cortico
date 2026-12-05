@@ -68,6 +68,34 @@ describe('scoped identity contacts', () => {
     expect(contacts.forEvent({ ...event, meta: { ...event.meta, replayed: true } }, now)).toBe('');
   });
 
+  it('binds verified adapter chat and handoffs to the speaker and rejects mismatched UUID, realm or channel', () => {
+    writeFileSync(registry, JSON.stringify({ schemaVersion: 1, links: [{ ...oldLink,
+      accounts: [...oldLink.accounts, { source:'minecraft', id:uuid, realm }] }] }));
+    const now = Date.now();
+    for (const suffix of ['chat','chat.intent']) {
+      const event = gameEvent(now, { source:'mc-task-agent', type:'mc-task-agent.'+suffix, senderKey:'FixturePlayer',
+        meta:{...gameEvent(now).meta, nativeType:'minecraft.'+suffix} });
+      expect(contacts.forEvent(event, now)).toContain('FixturePlayer');
+      expect(contacts.forEvent(event, now)).toContain('小虹');
+      for (const patch of [{senderUuid:otherUuid},{contactRealm:'other'},{nativeType:'minecraft.chat.reply'},
+        {contactIdentityVerified:false},{participants:[]},{replayed:true},{direction:'outgoing'}]) {
+        expect(contacts.forEvent({...event,meta:{...event.meta,...patch}},now)).toBe('');
+      }
+      expect(contacts.forEvent({...event,type:'mc-task-agent.chat.reply'},now)).toBe('');
+    }
+  });
+
+  it('does not enroll the adapter as a person when it emits snapshots or fast reply receipts', () => {
+    const folder = join(dir,'viewers','mc-task-agent');
+    mkdirSync(folder,{recursive:true});
+    writeFileSync(join(folder,'mc-task-agent.md'),'Wrong adapter profile');
+    const p = new CortiV({memoryDir:dir}), notes:string[]=[];
+    p.attach(makeFakeHarnessApi({injectInternal:value=>notes.push(value)}));
+    p.onDelivery({events:['snapshot','chat.reply'].map(type=>gameEvent(Date.now(),{
+      source:'mc-task-agent',type:'mc-task-agent.'+type,senderKey:'mc-task-agent'}))});
+    expect(notes.join(' ')).not.toContain('Wrong adapter profile');
+  });
+
   it('allows an explicit registered alias lookup and never accepts ambiguous or deleted bindings', () => {
     expect(contacts.lookup('rainbow', 'minecraft')).toContain('[历史通讯录');
     expect(contacts.lookup('FixturePlayer', 'minecraft', true)).toContain('小虹');

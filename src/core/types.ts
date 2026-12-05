@@ -259,6 +259,13 @@ export interface ToolCallContext {
  * 附件随回执保存，句柄由 Core 分配，文本说明附在正文后。
  */
 export interface ToolOutcome {
+  /**
+   * Optional advisory for a repeatable status read of autonomous work.
+   * Only set when a later event will report completion or blockage. Key must
+   * change across jobs, stages or actionable changes. Progress increases with
+   * verified work, never elapsed time. Not serialized into the model context.
+   */
+  backgroundPoll?: { key: string; progress: number };
   text: string;
   blobs?: BlobInput[];
   /** 执行失败；工具调用记录据此标记 failed。 */

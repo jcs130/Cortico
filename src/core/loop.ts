@@ -373,6 +373,8 @@ export class MainLoop {
    */
   private hardLimitUnreachable: number | null = null;
   /** onDelivery 执行期间（含其 Promise 完成前），injectInternal 的即时项加入当前批，不经过总线。 */
+  // Delivery and archive watermarks differ when snapshots are retained only for audit.
+  private deliveryEpoch = 0;
   private deliveryCollector: EventEnvelope[] | null = null;
   /** 已投递但前面仍有外部缺口的游标；水位只越过连续前缀。 */
   private readonly deliveredCursors = new Set<number>();
@@ -716,7 +718,21 @@ export class MainLoop {
    * 继承快照的 fork 保留相同的请求前缀；开头为空时仅复制原上下文。
    */
   outboundMessages(): ContextRecord[] {
-    const stored = this.d.session.records;
+    // Replayed assistant imitations of system notices are powerful few-shot
+    // examples. Suppress only repeated reserved-role prose in the projection.
+    // Raw history, real system/user messages and tool call pairs remain intact.
+    const records = this.d.session.records;
+    const seen = new Set<string>(), repeated = new Set<string>();
+    const notices = new Map<ContextRecord,string>();
+    for (const entry of records) {
+      if (!hasRole(entry, 'assistant')) continue;
+      const text = textOf(entry).trim();
+      if (!/^\[\[system\]\](?:\s|$)/iu.test(text)) continue;
+      notices.set(entry,text);
+      if (seen.has(text)) repeated.add(text);
+      seen.add(text);
+    }
+    const stored = repeated.size ? records.filter(row => !repeated.has(notices.get(row) ?? '')) : records;
     const msgs = this.eventDelivery() === 'user' ? userEventFrames(stored) : stored;
     const head = this.sessionHead();
     if (head.length === 0) return [...msgs];
@@ -852,6 +868,7 @@ export class MainLoop {
       }));
     }
     if (delivered.length > 0) {
+      this.deliveryEpoch++;
       // 捕获钩子完成前的即时注入；钩子完成后恢复总线投递。
       const injected: EventEnvelope[] = [];
       this.deliveryCollector = injected;
@@ -1393,8 +1410,12 @@ export class MainLoop {
     const repairedTools = new Set<string>();
     let usedArgumentCorrection = false;
     let usedTextOnlyNudge = false;
+    let textRepairEpoch: number | undefined;
     let usedDanmakuNudge = false;
     let batchActionToolCalls = 0;
+    // Local to one wake. A subsequent delivery may ask for a fresh report.
+    const polls = new Map<string, number>();
+    let pollEpoch = this.deliveryEpoch;
 
     for (let round = 1; ; round++) {
       if (!this.active(generation)) return;
@@ -1457,6 +1478,10 @@ export class MainLoop {
           outbound.push(message('developer', carryParts.join('\n'), { ephemeral: true }));
         }
       }
+      // A new human message takes precedence over a stale correction.
+      const repairingTextOnly = textRepairEpoch === this.deliveryEpoch;
+      if (textRepairEpoch !== undefined && !repairingTextOnly) repairContext = undefined;
+      textRepairEpoch = undefined;
       if (repairContext) {
         outbound.push(repairContext);
         repairContext = undefined;
@@ -1554,7 +1579,11 @@ export class MainLoop {
         const llmStart = Date.now();
         let res: Awaited<ReturnType<typeof llm.respond>>;
         try {
-          res = await llm.respond(responseRequest(spec, outbound, schemas), {
+          const request = responseRequest(spec, outbound, schemas);
+          // One correction only. Require a choice only when the model can
+          // explicitly remain silent without taking any external action.
+          if (repairingTextOnly && schemas.some(s => s.name === 'end_turn')) request.tool_choice = 'required';
+          res = await llm.respond(request, {
             context: outbound, nativeSpec: spec, onEvent,
             ...(persona.onToolGenerationRejected ? { toolGenerationRecovery: true } : {}),
             role: decl.id,
@@ -1802,6 +1831,7 @@ export class MainLoop {
           && (assistantText.trim().length > 0 || hasExplicitIdleWake);
         if (hasFakeReceipt || voidProseWhileIdle) {
           usedTextOnlyNudge = true;
+          textRepairEpoch = this.deliveryEpoch;
           this.newInput.length = 0;
           this.noteOpening(outbound, meters?.input ?? null);
           if (tap) {
@@ -1818,7 +1848,7 @@ export class MainLoop {
           noteRound('text-only-nudge', { hasFakeReceipt, voidProseWhileIdle, hasExplicitIdleWake });
           repairContext = message(
             'developer',
-            `你刚才只输出了纯文本${preview ? `「${preview}」` : ''}，没有调用任何工具——纯文本既不会移动游戏里的身体，观众也听不到！当前游戏身体正原地空闲，请立刻在本轮直接调用真实工具：想移动或探索立刻调 mc_do（优先二维大步 {"skill":"goto","at":[x,z]} 走 60–120 格，不要只走 4–6 格碎步）；想跟观众或刚进场/发弹幕的粉丝说话立刻调 avatar_voice；严禁只写纯文本旁白或反问就结束回合。`,
+            '上轮只有未送达的文字。依据最新事件选择实际工具。若任务在推进、需要等待或无需回应，可以用 end_turn，不要模拟系统通知或回执。',
             { ephemeral: true },
           );
           this.takeReadyBeforeRequest = true;
@@ -1827,9 +1857,15 @@ export class MainLoop {
       }
 
       this.pendingToolCalls = new Set(calls.map((call) => call.call_id));
-      for (const entry of assistant) session.append(entry);
+      // A provider may ignore tool_choice. Do not teach the next turn the
+      // rejected prose again. Preserve normal completion, metering and nudges.
+      const discardRepair = !calls.length && !incomplete && (repairingTextOnly ||
+        (schemas.some(s => s.name === 'mc_do') && assistant.some(row =>
+          hasRole(row, 'assistant') && /^\[\[system\]\](?:\s|$)/iu.test(textOf(row).trim()))));
+      if (discardRepair) log.warn('未送达的纠正回复或模拟系统通知未写入会话', { round });
+      else for (const entry of assistant) session.append(entry);
       this.newInput.length = 0;
-      if (meters && meters.input !== null && meters.output !== null) {
+      if (!discardRepair && meters && meters.input !== null && meters.output !== null) {
         this.anchor = { records: session.records.length, tokens: meters.input + meters.output, reasoningTokens: meters.reasoning ?? 0 };
       }
       this.noteOpening(outbound, meters?.input ?? null);
@@ -1867,6 +1903,8 @@ export class MainLoop {
       const streamedNames: string[] = [];
       // endsTurn 工具真正执行过(没被屏障跳过、参数合法)才算数
       let turnEnded = false;
+      let yieldedPoll = false;
+      if (this.deliveryEpoch !== pollEpoch) { polls.clear(); pollEpoch = this.deliveryEpoch; }
       const toolsStart = Date.now();
 
       for (const call of calls) {
@@ -1927,6 +1965,21 @@ export class MainLoop {
           if (pastBarrier && !streamedNames.includes(def.name)) streamedNames.push(def.name);
           if (def.barrierAfter) barrierHit = true;
           if (def.endsTurn) turnEnded = true;
+          // Never end on a first read, mixed calls, failed results, attachments
+          // or a stalled job. Normal end-of-turn handling persists the receipt,
+          // preserves pending replies and requeues events arriving during tools.
+          const poll = out.backgroundPoll;
+          if (calls.length === 1 && !out.failed && !out.blobs?.length && !flight.interrupted
+              && poll && typeof poll.key === 'string' && poll.key.length > 0
+              && poll.key.length <= 256 && Number.isFinite(poll.progress)) {
+            const key = JSON.stringify([def.name, poll.key]);
+            const previous = polls.get(key);
+            polls.set(key, Math.max(previous ?? -Infinity, poll.progress));
+            if (previous !== undefined && poll.progress > previous) {
+              yieldedPoll = turnEnded = true;
+              out = { ...out, text: out.text + '\n[system] 后台任务仍在推进，可等待新事件，任务尚未完成。' };
+            }
+          } else if (out.failed) polls.clear();
           if (!out.failed && def.name === 'avatar_voice') {
             const voiceArgs = parseToolArgs(call.arguments);
             const spoken = typeof voiceArgs?.text === 'string' ? voiceArgs.text.trim() : '';
@@ -2001,7 +2054,7 @@ export class MainLoop {
           this.takeReadyBeforeRequest = true;
           continue;
         }
-        noteRound('ended', { toolCalls: calls.length, arrived: arrived.length });
+        noteRound('ended', { toolCalls: calls.length, arrived: arrived.length, ...(yieldedPoll ? { backgroundPollYield: true } : {}) });
         this.finishTurn();
         return;
       }
