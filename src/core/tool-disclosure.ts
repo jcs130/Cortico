@@ -46,6 +46,7 @@ const MC_WORLD_IDS = new Set(['mc-task-agent', 'minecraft', 'mymc']);
 const MC_LIVE_CORE_TOOLS: readonly string[] = [
   'mc_do',
   'mc_observe',
+  'mc_review_view',
   'mc_bag',
   'mc_queue',
   'mc_stop',
@@ -58,6 +59,7 @@ const MC_LIVE_CORE_TOOLS: readonly string[] = [
   'mc_help',
   'mymc_do',
   'mymc_observe',
+  'mymc_review_view',
   'mymc_bag',
   'mymc_queue',
   'mymc_stop',
