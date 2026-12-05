@@ -125,9 +125,9 @@ export const CORMINI_TOOL_SUMMARIES: Readonly<Record<string, DescribeText>> = {
   end_turn: { zh: '结束这一轮,等新事件或心跳再醒。', en: 'Ends the turn until a new event or the heartbeat wakes the bot.' },
 };
 
-/** 目录在前缀清单里折成的那一行。 */
-function foldLine(dir: string, n: number): string {
-  return `${dir} (${n} 份;list_files 指定 dir 为 ${dir.slice(0, -1)} 可列出全部)`;
+/** 目录在前缀清单里折成的那一行（不含动态计数，避免每次交接或归档导致前缀缓存失效）。 */
+function foldLine(dir: string, _n?: number): string {
+  return `${dir} (已折叠;list_files 指定 dir 为 ${dir.slice(0, -1)} 可列出全部)`;
 }
 
 /** `f` 的各级上级目录(带末尾 `/`),由浅到深。 */
@@ -608,16 +608,20 @@ export class Cormini implements Persona {
     return `Files in your workspace:\n${shown.map((f) => `- ${f}`).join('\n')}`;
   }
 
-  /** 前缀清单里折叠为计数的目录;变体覆写时先取 super 再追加。 */
+  /** 前缀清单里折叠为稳定目录行的子目录(不含动态计数，保持跨交接 KV 前缀缓存稳定);变体覆写时先取 super 再追加。 */
   protected prefixFolds(): Array<{ prefix: string; line: (n: number) => string }> {
     return [
       {
         prefix: HANDOFF_DIR,
-        line: (n) => `${HANDOFF_DIR} (${n} 份交接笔记;list_files 指定 dir 为 ${HANDOFF_DIR.replace(/\/$/, '')} 可列出全部)`,
+        line: () => `${HANDOFF_DIR} (交接笔记目录;list_files 指定 dir 为 ${HANDOFF_DIR.replace(/\/$/, '')} 可列出全部)`,
       },
       {
         prefix: BLOBS_DIR,
-        line: (n) => `${BLOBS_DIR} (${n} 份二进制;list_files 指定 dir 为 ${BLOBS_DIR.replace(/\/$/, '')} 可列出全部,read_file 看图)`,
+        line: () => `${BLOBS_DIR} (二进制目录;list_files 指定 dir 为 ${BLOBS_DIR.replace(/\/$/, '')} 可列出全部,read_file 看图)`,
+      },
+      {
+        prefix: 'archive/',
+        line: () => `archive/ (归档目录;list_files 指定 dir 为 archive 可列出全部)`,
       },
     ];
   }

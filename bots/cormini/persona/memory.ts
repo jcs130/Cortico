@@ -152,13 +152,15 @@ function listDirLines(abs: string, prefix: string, full: boolean): string[] {
   return out;
 }
 
-function walkFilesAbs(dir: string, prefix: string): string[] {
-  const out: string[] = [];
-  for (const name of readdirSync(dir).sort()) {
-    if (name.startsWith('.')) continue;
-    const abs = join(dir, name);
-    const rel = prefix ? `${prefix}/${name}` : name;
-    if (statSync(abs).isDirectory()) out.push(...walkFilesAbs(abs, rel));
+function walkFilesAbs(dir: string, prefix: string, out: string[] = []): string[] {
+  const entries = readdirSync(dir, { withFileTypes: true })
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  for (const entry of entries) {
+    if (entry.name.startsWith('.')) continue;
+    const abs = join(dir, entry.name);
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const isDir = entry.isDirectory() || (entry.isSymbolicLink() && statSync(abs).isDirectory());
+    if (isDir) walkFilesAbs(abs, rel, out);
     else out.push(rel);
   }
   return out;
@@ -224,9 +226,15 @@ export class WorkspaceBlobStore implements BlobStore {
     if (!existsSync(root) || !statSync(root).isDirectory()) return [];
     const out: Array<{ handle: string; mime: string; size: number }> = [];
     const walk = (dir: string): void => {
-      for (const name of readdirSync(dir).sort()) {
-        if (name.startsWith('.')) continue;
-        const abs = join(dir, name);
+      const entries = readdirSync(dir, { withFileTypes: true })
+        .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      for (const entry of entries) {
+        if (entry.name.startsWith('.')) continue;
+        const abs = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(abs);
+          continue;
+        }
         const st = statSync(abs);
         if (st.isDirectory()) walk(abs);
         else {
