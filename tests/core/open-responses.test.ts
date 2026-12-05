@@ -12,6 +12,19 @@ function stream() {
   return { accumulator, response, send };
 }
 
+function closedTextPart() {
+  const fixture = stream();
+  const { send } = fixture;
+  const part = { type: 'output_text', text: 'Ready', annotations: [] };
+  const message = { type: 'message', id: 'm1', role: 'assistant', status: 'in_progress', content: [] };
+  send({ type: 'response.output_item.added', output_index: 0, item: message });
+  send({ type: 'response.content_part.added', output_index: 0, item_id: message.id, content_index: 0, part: { ...part, text: '' } });
+  send({ type: 'response.output_text.delta', output_index: 0, item_id: message.id, content_index: 0, delta: part.text });
+  send({ type: 'response.output_text.done', output_index: 0, item_id: message.id, content_index: 0, text: part.text });
+  send({ type: 'response.content_part.done', output_index: 0, item_id: message.id, content_index: 0, part });
+  return { ...fixture, part, message: { ...message, status: 'completed', content: [part] } };
+}
+
 describe('Open Responses stream lifecycle', () => {
   it('rejects an event outside the pinned protocol before changing Items', () => {
     const { accumulator, send } = stream();
@@ -42,6 +55,25 @@ describe('Open Responses stream lifecycle', () => {
     const final = { ...response, status: 'completed', completed_at: 1, output: [reasoning, completeCall, completeMessage], usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14, input_tokens_details: { cached_tokens: 2 }, output_tokens_details: { reasoning_tokens: 1 } } } as Response;
     send({ type: 'response.completed', response: final });
     expect(accumulator.finish()).toEqual(final);
+  });
+
+  it('accepts omitted and null output text logprobs across the closing events', () => {
+    const { accumulator, response, send, part, message } = closedTextPart();
+    send({ type: 'response.output_item.done', output_index: 0, item: { ...message, content: [{ ...part, logprobs: null }] } });
+    send({ type: 'response.completed', response: { ...response, status: 'completed', output: [message] } });
+    expect(accumulator.finish().output).toEqual([message]);
+  });
+
+  it.each([
+    { text: 'Changed' },
+    { annotations: [{ type: 'url_citation', url: 'https://example.test/', title: 'Fixture', start_index: 0, end_index: 5 }] },
+    { logprobs: [{ token: 'Ready', logprob: -0.1, bytes: [82, 101, 97, 100, 121], top_logprobs: [] }] },
+  ])('rejects changes to completed output text content (%j)', difference => {
+    const { send, part, message } = closedTextPart();
+    expect(() => send({
+      type: 'response.output_item.done', output_index: 0,
+      item: { ...message, content: [{ ...part, ...difference }] },
+    })).toThrow('Final content disagrees with deltas');
   });
 
   it('preserves incomplete arguments without pretending transport EOF completed them', () => {
