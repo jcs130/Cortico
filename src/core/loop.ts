@@ -1804,7 +1804,7 @@ export class MainLoop {
             noteRound('text-only-nudge', { hasFakeReceipt, idleCueNoTool, deferredIntentNoTool });
             repairContext = message(
               'developer',
-              '你刚才只输出了纯文本，没有调用任何行动工具——纯文本既不会移动身体，观众也听不到（严禁伪造「[对话已发送]」或说完“先歇会儿/先看看/等天亮”就空手结束）。请立即在本轮直接调用真实工具推进（如 mc_do 大步 80–150 格二维 goto 或 mc_review_view {"mode":"submap"}，无需刻意开口；直接继续安静行动即可）。',
+              '你刚才只输出了纯文本，没有调用任何行动工具——纯文本既不会移动身体，观众也听不到（严禁伪造「[对话已发送]」或说完“先歇会儿/先看看/等天亮”就空手结束）。请立即在本轮直接调用真实工具推进（如 mc_do 大步 80–150 格二维 goto 或 mc_review_view {"mode":"submap"}，不必空写纯文本）。',
               { ephemeral: true },
             );
             this.takeReadyBeforeRequest = true;
