@@ -946,7 +946,7 @@ export class MainLoop {
 
   private buildPendingDanmakuNudge(
     outbound: readonly ContextRecord[],
-    schemas: readonly LLMToolSchema[],
+    schemas: readonly ToolSchema[],
     usedDanmakuNudge: boolean,
     round: number,
     hardCap: number,
@@ -1779,8 +1779,7 @@ export class MainLoop {
         // (e.g., "[对话已发送]", or writing "先歇会儿/先看看/等天亮" with 0 action tools while idle).
         if (!incomplete && !usedTextOnlyNudge && round < caps.hard && schemas.some(s => s.name === 'mc_do' || s.name === 'avatar_voice')) {
           const assistantText = assistant
-            .flatMap((entry) => entry.item.type === 'message' ? entry.item.content : [])
-            .map((part) => ('text' in part && typeof part.text === 'string' ? part.text : ''))
+            .map((entry) => textOf(entry))
             .join('\n');
           const hasFakeReceipt = /\[(?:对话已发送|mc_do|mc_chat|任务#\d+)\b|\[对话已发送\]/u.test(assistantText);
           const recentBatchText = outbound.slice(-4).map((m) => textOf(m)).join('\n');
@@ -1880,7 +1879,7 @@ export class MainLoop {
             if (def.name === 'avatar_voice' && args.priority === undefined) {
               const now = Date.now();
               const hasUrgentContext = this.pendingDanmaku.some((d) => now - d.at <= 180_000)
-                || this.isInActiveEmergency(outbound);
+                || this.isInActiveEmergency(outbound.slice(-6).map((m) => textOf(m)).join('\n'));
               const props = (def.parameters as { properties?: Record<string, unknown> } | undefined)?.properties;
               if (hasUrgentContext && props && 'priority' in props) {
                 effectiveArgs = { ...args, priority: 'urgent' };
