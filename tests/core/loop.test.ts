@@ -4876,3 +4876,118 @@ describe('MainLoop · 弹幕口播回应提醒与交接衔接', () => {
     expect(postHandoffStr).not.toContain('刚才被 stage 拦截');
   });
 });
+
+describe('MainLoop · 空闲纯文本独白结构化纠正（防原地静止与 few-shot 污染）', () => {
+  let rig: ReturnType<typeof makeRig>;
+  afterEach(async () => {
+    if (rig) await rig.cleanup();
+  });
+
+  const makeArgTool = (name: string, fn: (args: Record<string, unknown>) => string): ToolDef => ({
+    name,
+    description: `测试工具${name}`,
+    tags: [],
+    parameters: { type: 'object', properties: {}, additionalProperties: true },
+    handler: async (args) => fn(args),
+  });
+
+  it('收到「当前无执行中或排队的身体任务」后，即便先调了只读工具再写纯文本独白，仍触发纠正且不污染 session', async () => {
+    const actions: string[] = [];
+    const warns: string[] = [];
+    rig = makeRig({
+      silent: true,
+      log: { ...nullLogger(), warn: (msg: string) => warns.push(msg), child: () => nullLogger() },
+      worlds: [
+        makeFakeIO('mc', [
+          makeArgTool('mc_observe', () => '{"status":"complete","mode":"summary"}'),
+          makeArgTool('mc_memory', () => '{"saved":true}'),
+          makeArgTool('mc_do', (args) => { actions.push(JSON.stringify(args)); return '任务#73 收下了,排在第 1/1 步'; }),
+          makeArgTool('avatar_voice', () => '{"accepted":true}'),
+        ]),
+      ],
+    });
+    rig.llm.script(
+      toolReply([{ name: 'mc_observe', args: { mode: 'summary' } }]),
+      toolReply([{ name: 'mc_memory', args: { action: 'remember', content: 'test' } }]),
+      textReply('四下看了一圈，先往林子里走，看看能不能找个背风的地方歇脚。'),
+      toolReply([{ name: 'mc_do', args: { steps: [{ skill: 'goto', at: [-620, 880] }] } }]),
+      textReply('已出发。'),
+    );
+    rig.start();
+    rig.pushEvent('[Minecraft · TIG] 当前无执行中或排队的身体任务，距首次空闲采样约 3 分钟。');
+    await until(() => actions.length >= 1);
+    expect(warns.some((w) => w.includes('丢弃空转独白并注入一次纠正轮'))).toBe(true);
+    // Discarded void-prose reply must NOT remain in session history to poison subsequent turns
+    expect(JSON.stringify(rig.session.messages)).not.toContain('先往林子里走，看看能不能找个背风的地方歇脚');
+  });
+
+  it('身体空闲时遇到观众进场或任务完成却只写纯文本问候/反问，立刻触发纠正去调真实工具', async () => {
+    const spoken: string[] = [];
+    const actions: string[] = [];
+    const warns: string[] = [];
+    rig = makeRig({
+      silent: true,
+      log: { ...nullLogger(), warn: (msg: string) => warns.push(msg), child: () => nullLogger() },
+      worlds: [
+        makeFakeIO('mc', [
+          makeArgTool('mc_do', (args) => { actions.push(JSON.stringify(args)); return '任务#80 收下了,排在第 1/1 步'; }),
+          makeArgTool('avatar_voice', (args) => { spoken.push(String(args.text ?? '')); return '{"accepted":true}'; }),
+        ]),
+      ],
+    });
+    rig.llm.script(
+      textReply('欢迎扛枪！这会儿正踩在冰面上往南边探路呢。'),
+      toolReply([{ name: 'avatar_voice', args: { text: '欢迎扛枪！我正踩在冰面上往南探路呢！' } }]),
+      textReply('好。'),
+      textReply('站在 (-542, 102, 103)，继续往前走走看？'),
+      toolReply([{ name: 'mc_do', args: { steps: [{ skill: 'goto', at: [-640, 103] }] } }]),
+      textReply('走起来。'),
+    );
+    rig.start();
+    rig.pushEvent('[Minecraft] 我站着没动。\n[进场|扛枪KQ] 进入了直播间');
+    await until(() => spoken.length >= 1);
+    expect(spoken[0]).toContain('欢迎扛枪');
+
+    rig.pushEvent('[Minecraft] {"kind":"task","phase":"completed","steps":[{"skill":"goto","outcome":"ok"}]}');
+    await until(() => actions.length >= 1);
+    expect(warns.filter((w) => w.includes('丢弃空转独白并注入一次纠正轮'))).toHaveLength(2);
+  });
+
+  it('当任务正在执行中或后台环视尚未完成时，纯文本结束不误触纠正', async () => {
+    const warns: string[] = [];
+    rig = makeRig({
+      silent: true,
+      log: { ...nullLogger(), warn: (msg: string) => warns.push(msg), child: () => nullLogger() },
+      worlds: [
+        makeFakeIO('mc', [
+          makeArgTool('mc_do', () => '任务#86 收下了,排在第 1/1 步:去水平坐标 (-660,438) 附近。'),
+          makeArgTool('mc_review_view', () => '后台分析 job-1 已受理。结果将随事件送达。'),
+        ]),
+      ],
+    });
+    rig.llm.script(
+      toolReply([{ name: 'mc_do', args: { steps: [{ skill: 'goto', at: [-660, 438] }] } }]),
+      textReply('正在往东赶路。'),
+      textReply('继续稳步前进，先不打断原路。'),
+      toolReply([{ name: 'mc_review_view', args: { mode: 'submap' } }]),
+      textReply('先等周围环视回来。'),
+      textReply('马上就好。'),
+    );
+    rig.start();
+    rig.pushEvent('[Minecraft] 手上没有在做的事');
+    await until(() => rig.llm.calls.length >= 2);
+    // Event while task #86 is still running (no completed/blocked yet)
+    rig.pushEvent('[Minecraft] 往东走了 12 格');
+    await until(() => rig.llm.calls.length >= 3);
+    await sleep(40);
+    expect(warns.filter((w) => w.includes('丢弃空转独白并注入一次纠正轮'))).toHaveLength(0);
+
+    // After task completes, call mc_review_view and receive a minor tick while visual analysis is still in flight
+    rig.pushEvent('[Minecraft] {"kind":"task","phase":"completed"}');
+    await until(() => rig.llm.calls.length >= 5);
+    rig.pushEvent('[system] 已安静 5 秒。');
+    await until(() => rig.llm.calls.length >= 6);
+    await sleep(40);
+    expect(warns.filter((w) => w.includes('丢弃空转独白并注入一次纠正轮'))).toHaveLength(0);
+  });
+});

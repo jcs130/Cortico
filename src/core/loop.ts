@@ -1759,6 +1759,73 @@ export class MainLoop {
       if (!this.active(generation)) return;
       assistant = this.dropReservedCalls(assistant);
       const calls = assistant.flatMap(entry => entry.item.type === 'function_call' ? [entry.item] : []);
+
+      // Structural guard against pure-text "Roleplay Novel Mode" stalls and fake receipts:
+      // evaluate BEFORE appending to session so discarded void-prose replies never poison
+      // subsequent turns via in-context few-shot imitation.
+      if (calls.length === 0 && !incomplete && !usedTextOnlyNudge && round < caps.hard
+        && schemas.some(s => s.name === 'mc_do' || s.name === 'avatar_voice')) {
+        const assistantText = assistant.map((entry) => textOf(entry)).join('\n');
+        const hasFakeReceipt = /\[(?:对话已发送|mc_do|mc_chat|任务#\d+)\b|\[对话已发送\]/u.test(assistantText);
+        const recentWindow = outbound.slice(-24).map((m) => textOf(m)).join('\n');
+        const latestUserText = outbound.slice(-4).map((m) => textOf(m)).join('\n');
+        const lastAcceptedIdx = Math.max(
+          recentWindow.lastIndexOf('收下了,排在'),
+          recentWindow.lastIndexOf('正在做任务'),
+          recentWindow.lastIndexOf('排进队尾'),
+        );
+        const lastTerminalIdx = Math.max(
+          recentWindow.lastIndexOf('"phase":"completed"'),
+          recentWindow.lastIndexOf('"phase":"blocked"'),
+          recentWindow.lastIndexOf('"phase":"cancelled"'),
+          recentWindow.lastIndexOf('当前无执行中或排队的身体任务'),
+          recentWindow.lastIndexOf('身体已原地空闲'),
+          recentWindow.lastIndexOf('手上没有在做的事'),
+          recentWindow.lastIndexOf('goto 已达成'),
+        );
+        const hasActiveTaskInContext = lastAcceptedIdx > lastTerminalIdx;
+        const lastViewStartedIdx = Math.max(
+          recentWindow.lastIndexOf('已受理。结果将随事件送达'),
+          recentWindow.lastIndexOf('同类观察正在进行'),
+        );
+        const lastViewCompletedIdx = recentWindow.lastIndexOf('[view completed]');
+        const hasPendingVisualAnalysis = lastViewStartedIdx > lastViewCompletedIdx;
+        const hasMcContext = /\[Minecraft|当前无执行中或排队的身体任务|身体已原地空闲|手上没有在做的事|我站着没动|"phase":"(?:completed|blocked|cancelled)"|goto 已达成|\[system\] 已安静|\[进场\||mc_observe|mc_options|mc_memory|mc_queue/u.test(recentWindow);
+        const hasExplicitIdleWake = latestUserText.includes('当前无执行中或排队的身体任务')
+          || latestUserText.includes('身体已原地空闲')
+          || (latestUserText.includes('[system] 已安静') && !hasActiveTaskInContext);
+        const voidProseWhileIdle = batchActionToolCalls === 0
+          && hasMcContext
+          && !hasActiveTaskInContext
+          && !hasPendingVisualAnalysis
+          && schemas.some(s => s.name === 'mc_do')
+          && (assistantText.trim().length > 0 || hasExplicitIdleWake);
+        if (hasFakeReceipt || voidProseWhileIdle) {
+          usedTextOnlyNudge = true;
+          this.newInput.length = 0;
+          this.noteOpening(outbound, meters?.input ?? null);
+          if (tap) {
+            try {
+              tap.onRoundEnd?.();
+            } catch (e) {
+              log.warn('outputTap.onRoundEnd异常', { err: e });
+            }
+          }
+          const preview = assistantText.trim().replace(/\s+/g, ' ').slice(0, 48);
+          log.warn('模型纯文本回复未调用工具，丢弃空转独白并注入一次纠正轮', {
+            round, hasFakeReceipt, voidProseWhileIdle, hasExplicitIdleWake, preview,
+          });
+          noteRound('text-only-nudge', { hasFakeReceipt, voidProseWhileIdle, hasExplicitIdleWake });
+          repairContext = message(
+            'developer',
+            `你刚才只输出了纯文本${preview ? `「${preview}」` : ''}，没有调用任何工具——纯文本既不会移动游戏里的身体，观众也听不到！当前游戏身体正原地空闲，请立刻在本轮直接调用真实工具：想移动或探索立刻调 mc_do（优先二维大步 {"skill":"goto","at":[x,z]} 走 60–120 格，不要只走 4–6 格碎步）；想跟观众或刚进场/发弹幕的粉丝说话立刻调 avatar_voice；严禁只写纯文本旁白或反问就结束回合。`,
+            { ephemeral: true },
+          );
+          this.takeReadyBeforeRequest = true;
+          continue;
+        }
+      }
+
       this.pendingToolCalls = new Set(calls.map((call) => call.call_id));
       for (const entry of assistant) session.append(entry);
       this.newInput.length = 0;
@@ -1775,41 +1842,7 @@ export class MainLoop {
       }
 
       if (calls.length === 0) {
-        // Guard against text-only hallucination attractors and passive 60s stalls
-        // (e.g., "[对话已发送]", or writing "先歇会儿/先看看/等天亮" with 0 action tools while idle).
-        if (!incomplete && !usedTextOnlyNudge && round < caps.hard && schemas.some(s => s.name === 'mc_do' || s.name === 'avatar_voice')) {
-          const assistantText = assistant
-            .map((entry) => textOf(entry))
-            .join('\n');
-          const hasFakeReceipt = /\[(?:对话已发送|mc_do|mc_chat|任务#\d+)\b|\[对话已发送\]/u.test(assistantText);
-          const recentBatchText = outbound.slice(-4).map((m) => textOf(m)).join('\n');
-          const lastAcceptedIdx = Math.max(recentBatchText.lastIndexOf('收下了,排在'), recentBatchText.lastIndexOf('正在做任务'));
-          const lastTerminalIdx = Math.max(
-            recentBatchText.lastIndexOf('"phase":"completed"'),
-            recentBatchText.lastIndexOf('"phase":"blocked"'),
-            recentBatchText.lastIndexOf('身体已原地空闲'),
-            recentBatchText.lastIndexOf('手上没有在做的事'),
-          );
-          const hasActiveTaskInContext = lastAcceptedIdx > lastTerminalIdx;
-          const idleCueNoTool = batchActionToolCalls === 0
-            && (recentBatchText.includes('身体已原地空闲')
-              || (recentBatchText.includes('[system] 已安静') && !hasActiveTaskInContext))
-            && assistantText.trim().length > 0;
-          const deferredIntentNoTool = batchActionToolCalls === 0
-            && !hasActiveTaskInContext
-            && /(?:先歇会|歇会儿|等天亮|先看看|先找个|想想接下来|再考虑下一步|得换个思路|去看看|去睡觉|找个安全的地方|找个合适的地方|继续往[东西南北]|先观察|先确认一下)/u.test(assistantText);
-          if (hasFakeReceipt || idleCueNoTool || deferredIntentNoTool) {
-            usedTextOnlyNudge = true;
-            log.warn('模型纯文本回复未调用工具，注入一次纠正轮', { round, hasFakeReceipt, idleCueNoTool, deferredIntentNoTool });
-            noteRound('text-only-nudge', { hasFakeReceipt, idleCueNoTool, deferredIntentNoTool });
-            repairContext = message(
-              'developer',
-              '你刚才只输出了纯文本，没有调用任何行动工具——纯文本既不会移动身体，观众也听不到（严禁伪造「[对话已发送]」或说完“先歇会儿/先看看/等天亮”就空手结束）。请立即在本轮直接调用真实工具推进（如 mc_do 大步 80–150 格二维 goto 或 mc_review_view {"mode":"submap"}，不必空写纯文本）。',
-              { ephemeral: true },
-            );
-            this.takeReadyBeforeRequest = true;
-            continue;
-          }
+        if (!incomplete && round < caps.hard && schemas.some(s => s.name === 'mc_do' || s.name === 'avatar_voice')) {
           const danmakuPrompt = this.buildPendingDanmakuNudge(outbound, schemas, usedDanmakuNudge, round, caps.hard);
           if (danmakuPrompt) {
             usedDanmakuNudge = true;
