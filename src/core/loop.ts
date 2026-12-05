@@ -1309,6 +1309,7 @@ export class MainLoop {
     const repairedTools = new Set<string>();
     let usedArgumentCorrection = false;
     let usedTextOnlyNudge = false;
+    let batchActionToolCalls = 0;
 
     for (let round = 1; ; round++) {
       if (!this.active(generation)) return;
@@ -1665,22 +1666,37 @@ export class MainLoop {
       }
 
       if (calls.length === 0) {
-        // Guard against text-only hallucination attractors (e.g., writing "[对话已发送]" or declaring movement without calling mc_do/avatar_voice).
+        // Guard against text-only hallucination attractors and passive 60s stalls
+        // (e.g., "[对话已发送]", or writing "先歇会儿/先看看/等天亮" with 0 action tools while idle).
         if (!incomplete && !usedTextOnlyNudge && round < caps.hard && schemas.some(s => s.name === 'mc_do' || s.name === 'avatar_voice')) {
           const assistantText = assistant
             .flatMap((entry) => entry.item.type === 'message' ? entry.item.content : [])
             .map((part) => ('text' in part && typeof part.text === 'string' ? part.text : ''))
             .join('\n');
           const hasFakeReceipt = /\[(?:对话已发送|mc_do|mc_chat|任务#\d+)\b|\[对话已发送\]/u.test(assistantText);
-          const recentBatchText = outbound.slice(-3).map((m) => textOf(m)).join('\n');
-          const idleCueNoTool = recentBatchText.includes('身体已原地空闲') && assistantText.trim().length > 0;
-          if (hasFakeReceipt || idleCueNoTool) {
+          const recentBatchText = outbound.slice(-4).map((m) => textOf(m)).join('\n');
+          const lastAcceptedIdx = Math.max(recentBatchText.lastIndexOf('收下了,排在'), recentBatchText.lastIndexOf('正在做任务'));
+          const lastTerminalIdx = Math.max(
+            recentBatchText.lastIndexOf('"phase":"completed"'),
+            recentBatchText.lastIndexOf('"phase":"blocked"'),
+            recentBatchText.lastIndexOf('身体已原地空闲'),
+            recentBatchText.lastIndexOf('手上没有在做的事'),
+          );
+          const hasActiveTaskInContext = lastAcceptedIdx > lastTerminalIdx;
+          const idleCueNoTool = batchActionToolCalls === 0
+            && (recentBatchText.includes('身体已原地空闲')
+              || (recentBatchText.includes('[system] 已安静') && !hasActiveTaskInContext))
+            && assistantText.trim().length > 0;
+          const deferredIntentNoTool = batchActionToolCalls === 0
+            && !hasActiveTaskInContext
+            && /(?:先歇会|歇会儿|等天亮|先看看|先找个|想想接下来|再考虑下一步|得换个思路|去看看|去睡觉|找个安全的地方|找个合适的地方|继续往[东西南北]|先观察|先确认一下)/u.test(assistantText);
+          if (hasFakeReceipt || idleCueNoTool || deferredIntentNoTool) {
             usedTextOnlyNudge = true;
-            log.warn('模型纯文本回复未调用工具，注入一次纠正轮', { round, hasFakeReceipt, idleCueNoTool });
-            noteRound('text-only-nudge', { hasFakeReceipt, idleCueNoTool });
+            log.warn('模型纯文本回复未调用工具，注入一次纠正轮', { round, hasFakeReceipt, idleCueNoTool, deferredIntentNoTool });
+            noteRound('text-only-nudge', { hasFakeReceipt, idleCueNoTool, deferredIntentNoTool });
             repairContext = message(
               'developer',
-              '你刚才只输出了纯文本，没有调用任何工具——纯文本不会移动身体，也不会发出语音或游戏消息（严禁在纯文本中伪造「[对话已发送]」等回执）。请立即调用真实工具（如 mc_do 执行具体行动或 avatar_voice 对观众播报）；若确需停手等待，请明确调用 end_turn。',
+              '你刚才只输出了纯文本，没有调用任何行动工具——纯文本既不会移动身体，观众也听不到（严禁伪造「[对话已发送]」或说完“先歇会儿/先看看/等天亮”就空手结束）。请立即在本轮直接调用真实工具推进（如 mc_do 大步 80–150 格二维 goto、mc_review_view {"mode":"submap"}，或用 avatar_voice 面向观众自然分享但严禁念数字坐标）。',
               { ephemeral: true },
             );
             this.takeReadyBeforeRequest = true;
@@ -1751,6 +1767,9 @@ export class MainLoop {
           if (pastBarrier && !streamedNames.includes(def.name)) streamedNames.push(def.name);
           if (def.barrierAfter) barrierHit = true;
           if (def.endsTurn) turnEnded = true;
+          if (!out.failed && ['mc_do', 'mc_escape', 'mc_stop', 'mc_command', 'mc_chat', 'mc_review_view', 'avatar_voice', 'avatar_music', 'aigc_create', 'end_turn', 'call_deferred_tool'].includes(def.name)) {
+            batchActionToolCalls++;
+          }
         }
         if (out.text.length > LARGE_RESULT_WARN_CHARS) {
           log.warn('工具回执过长,体积归 World 管', { tool: call.name, chars: out.text.length, limit: LARGE_RESULT_WARN_CHARS });
