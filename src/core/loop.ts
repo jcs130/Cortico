@@ -257,6 +257,38 @@ function eventBlobs(events: readonly EventEnvelope[]): BlobRef[] {
   return events.flatMap((e) => e.blobs ?? []);
 }
 
+const DANMAKU_LINE_RE = /\[弹幕\|([^\]|\r\n]+)\]\s*([^\r\n]+)/gu;
+const DANMAKU_STOPWORDS = new Set([
+  '可以', '一下', '怎么', '什么', '这个', '那个', '去找', '看看', '我们', '你们', '还是', '或者', '现在', '这里', '那里', '大家', '知道',
+]);
+
+function extractDanmakuLines(text: string): Array<{ user: string; text: string }> {
+  const found: Array<{ user: string; text: string }> = [];
+  for (const match of text.matchAll(DANMAKU_LINE_RE)) {
+    const user = (match[1] ?? '').trim();
+    const body = (match[2] ?? '').trim();
+    if (user && body) found.push({ user, text: body });
+  }
+  return found;
+}
+
+function voiceAddressesDanmaku(voiceText: string, item: { user: string; text: string }): boolean {
+  const spoken = voiceText.toLowerCase();
+  const userLower = item.user.trim().toLowerCase();
+  if (!spoken || !userLower) return false;
+  if (spoken.includes(userLower)) return true;
+  // Match any 2+ char CJK or alphanumeric chunk of the username (e.g. "扛枪" inside "扛枪KQ").
+  const userChunks = item.user.match(/[\u4e00-\u9fff]{2,}|[a-z0-9_]{2,}/giu) ?? [];
+  if (userChunks.some((chunk) => spoken.includes(chunk.toLowerCase()))) return true;
+  // Fallback: share any 2-char CJK content bigram with the danmaku body (excluding generic stopwords).
+  const cjk = item.text.replace(/[^\u4e00-\u9fff]/gu, '');
+  for (let i = 0; i + 1 < cjk.length; i++) {
+    const bigram = cjk.slice(i, i + 2);
+    if (!DANMAKU_STOPWORDS.has(bigram) && voiceText.includes(bigram)) return true;
+  }
+  return false;
+}
+
 /** 撤回记录的事件类型；meta.cursor 指向被撤回的事件。 */
 const WITHDRAWAL_TYPE = 'core.withdrawal';
 
@@ -317,6 +349,9 @@ export class MainLoop {
   /** 跨唤醒批次单调递增的轮序号;每建一份工具 ctx 加一,透传给 ToolCallContext.round */
   private roundSeq = 0;
   private lastUsage: LLMUsage | null = null;
+  private lastSpokenVoice: { text: string; at: number } | null = null;
+  private pendingDanmaku: Array<{ user: string; text: string; at: number; reminded: boolean }> = [];
+  private handoffVoiceCarryPending = false;
   /** 主session的观察句柄(tracker未接线时null) */
   private mainTrack: SessionHandle | null = null;
   /** 截断是单实例事务；手动触发和阈值检查并发时复用同一个Promise。 */
@@ -875,8 +910,57 @@ export class MainLoop {
     this.noteHandled(delivered, generation);
     this.notifySettled(delivered, 'delivered');
     const changed = lines.length > 0 || events.length > 0 || ephemeralInternals.length > 0;
-    if (changed) this.batchesHandled++;
+    if (changed) {
+      this.batchesHandled++;
+      this.trackDeliveredDanmaku(delivered);
+    }
     return changed;
+  }
+
+  private trackDeliveredDanmaku(delivered: readonly EventEnvelope[], now = Date.now()): void {
+    this.pendingDanmaku = this.pendingDanmaku.filter((d) => now - d.at <= 180_000);
+    for (const e of delivered) {
+      if (e.origin !== 'external') continue;
+      for (const parsed of extractDanmakuLines(e.text)) {
+        const dup = this.pendingDanmaku.some((d) => d.user === parsed.user && d.text === parsed.text && now - d.at <= 30_000);
+        if (!dup) {
+          this.pendingDanmaku.push({ user: parsed.user, text: parsed.text, at: now, reminded: false });
+          while (this.pendingDanmaku.length > 3) this.pendingDanmaku.shift();
+        }
+      }
+    }
+  }
+
+  private isInActiveEmergency(recentText: string): boolean {
+    const envTakeover = recentText.lastIndexOf('环境危机接管');
+    const envRelease = recentText.lastIndexOf('环境冻结解除');
+    if (envTakeover > envRelease) return true;
+    const drownStart = recentText.lastIndexOf('快溺水了');
+    const recover = Math.max(
+      recentText.lastIndexOf('传送到home'),
+      recentText.lastIndexOf('环境冻结解除'),
+      recentText.lastIndexOf('状态很好'),
+    );
+    return drownStart > recover;
+  }
+
+  private buildPendingDanmakuNudge(
+    outbound: readonly ContextRecord[],
+    schemas: readonly LLMToolSchema[],
+    usedDanmakuNudge: boolean,
+    round: number,
+    hardCap: number,
+    now = Date.now(),
+  ): string | null {
+    if (usedDanmakuNudge || round >= hardCap || !schemas.some((s) => s.name === 'avatar_voice')) return null;
+    this.pendingDanmaku = this.pendingDanmaku.filter((d) => now - d.at <= 180_000);
+    const unreplied = this.pendingDanmaku.filter((d) => !d.reminded);
+    if (!unreplied.length) return null;
+    const recentBatchText = outbound.slice(-6).map((m) => textOf(m)).join('\n');
+    if (this.isInActiveEmergency(recentBatchText)) return null;
+    for (const item of unreplied) item.reminded = true;
+    const itemsStr = unreplied.map((d) => `[弹幕|${d.user}] ${d.text}`).join('；');
+    return `直播间观众刚发了弹幕尚未收到你的口播回应：${itemsStr}。观众听不到你的文字思考，请立刻调用 avatar_voice 直接喊对方名字简短回应，并结合上下文调整你的行动（勿重复复述刚才已播报过的脱险细节）。`;
   }
 
   /** 候选选择由来源 World 决定；Core 组批、校验来源引用并收集输出。 */
@@ -1309,6 +1393,7 @@ export class MainLoop {
     const repairedTools = new Set<string>();
     let usedArgumentCorrection = false;
     let usedTextOnlyNudge = false;
+    let usedDanmakuNudge = false;
     let batchActionToolCalls = 0;
 
     for (let round = 1; ; round++) {
@@ -1348,6 +1433,24 @@ export class MainLoop {
       this.currentRound = flight;
       this.enterPhase('model', { round });
       const outbound = this.outboundMessages();
+      if (round === 1 && this.handoffVoiceCarryPending) {
+        this.handoffVoiceCarryPending = false;
+        const now = Date.now();
+        this.pendingDanmaku = this.pendingDanmaku.filter((d) => now - d.at <= 180_000);
+        const carryParts: string[] = [];
+        if (this.lastSpokenVoice && now - this.lastSpokenVoice.at <= 90_000) {
+          const sec = Math.max(0, Math.round((now - this.lastSpokenVoice.at) / 1000));
+          const preview = this.lastSpokenVoice.text.replace(/\s+/g, ' ').trim().slice(0, 80);
+          carryParts.push(`你 ${sec} 秒前刚口播过：「${preview}」，请勿重复复述刚才说过的话。`);
+        }
+        const pendingCarry = this.pendingDanmaku.filter((d) => !d.reminded);
+        if (pendingCarry.length > 0) {
+          carryParts.push(`尚未口播回应的近期弹幕：${pendingCarry.map((d) => `[弹幕|${d.user}] ${d.text}`).join('；')}。请尽快用 avatar_voice 直接喊对方名字回应并同步行动。`);
+        }
+        if (carryParts.length > 0) {
+          outbound.push(message('developer', carryParts.join('\n'), { ephemeral: true }));
+        }
+      }
       if (repairContext) {
         outbound.push(repairContext);
         repairContext = undefined;
@@ -1702,6 +1805,15 @@ export class MainLoop {
             this.takeReadyBeforeRequest = true;
             continue;
           }
+          const danmakuPrompt = this.buildPendingDanmakuNudge(outbound, schemas, usedDanmakuNudge, round, caps.hard);
+          if (danmakuPrompt) {
+            usedDanmakuNudge = true;
+            log.warn('直播间弹幕尚未收到口播回应，注入一次提醒轮', { round });
+            noteRound('danmaku-reply-nudge', { round });
+            repairContext = message('developer', danmakuPrompt, { ephemeral: true });
+            this.takeReadyBeforeRequest = true;
+            continue;
+          }
         }
         if (incomplete) noteRound('incomplete', { responseId: incomplete.responseId, incompleteReason: incomplete.incompleteReason });
         else noteRound('completed');
@@ -1767,6 +1879,17 @@ export class MainLoop {
           if (pastBarrier && !streamedNames.includes(def.name)) streamedNames.push(def.name);
           if (def.barrierAfter) barrierHit = true;
           if (def.endsTurn) turnEnded = true;
+          if (!out.failed && def.name === 'avatar_voice') {
+            const voiceArgs = parseToolArgs(call.arguments);
+            const spoken = typeof voiceArgs?.text === 'string' ? voiceArgs.text.trim() : '';
+            if (spoken) {
+              const now = Date.now();
+              this.lastSpokenVoice = { text: spoken, at: now };
+              this.pendingDanmaku = this.pendingDanmaku.filter(
+                (d) => now - d.at <= 180_000 && !d.reminded && !voiceAddressesDanmaku(spoken, d),
+              );
+            }
+          }
           if (!out.failed && ['mc_do', 'mc_escape', 'mc_stop', 'mc_command', 'mc_chat', 'mc_review_view', 'avatar_voice', 'avatar_music', 'aigc_create', 'end_turn', 'call_deferred_tool'].includes(def.name)) {
             batchActionToolCalls++;
           }
@@ -1815,8 +1938,17 @@ export class MainLoop {
         }
       }
 
-      // endsTurn 与自然结束使用同一出口；事件已退回总线。
+      // endsTurn 与自然结束使用同一出口；若刚有直播间弹幕且未在危机中，追加一次口播回应提醒。
       if (turnEnded) {
+        const danmakuPrompt = this.buildPendingDanmakuNudge(outbound, schemas, usedDanmakuNudge, round, caps.hard);
+        if (danmakuPrompt) {
+          usedDanmakuNudge = true;
+          log.warn('直播间弹幕尚未收到口播回应，注入一次提醒轮', { round, afterEndTurn: true });
+          noteRound('danmaku-reply-nudge', { round, afterEndTurn: true });
+          repairContext = message('developer', danmakuPrompt, { ephemeral: true });
+          this.takeReadyBeforeRequest = true;
+          continue;
+        }
         noteRound('ended', { toolCalls: calls.length, arrived: arrived.length });
         this.finishTurn();
         return;
@@ -2088,6 +2220,7 @@ export class MainLoop {
     state.data.lastTruncateAt = nowIso(cfg.timezone);
     state.save();
     const summary = { beforeTokens: before, afterTokens: this.estTokens(), kept: newTail.length, dropped: Math.max(0, snapshot.length - newTail.length) };
+    this.handoffVoiceCarryPending = true;
     this.d.transcript?.boundary('handoff', summary);
     log.emit('info', '上下文交接完成', { event: 'handoff', data: summary });
   }

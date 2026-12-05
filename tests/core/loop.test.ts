@@ -4742,3 +4742,89 @@ describe('MainLoop · World 读取失败只卸载该 World', () => {
     expect(names).not.toContain('bad_act');
   });
 });
+
+describe('MainLoop · 弹幕口播回应提醒与交接衔接', () => {
+  let rig: ReturnType<typeof makeRig>;
+  afterEach(async () => {
+    if (rig) await rig.cleanup();
+  });
+
+  const makeArgTool = (name: string, fn: (args: Record<string, unknown>) => string): ToolDef => ({
+    name,
+    description: `测试工具${name}`,
+    tags: [],
+    parameters: { type: 'object', properties: {}, additionalProperties: true },
+    handler: async (args) => fn(args),
+  });
+
+  it('收到 [弹幕|...] 后若本批未调 avatar_voice 就结束，仅注入 1 次提醒且不重复唠叨', async () => {
+    const spoken: string[] = [];
+    const actions: string[] = [];
+    const warns: string[] = [];
+    rig = makeRig({
+      silent: true,
+      log: { ...nullLogger(), warn: (msg: string) => warns.push(msg), child: () => nullLogger() },
+      worlds: [
+        makeFakeIO('mc', [
+          makeArgTool('mc_do', (args) => { actions.push(JSON.stringify(args)); return 'ok'; }),
+          makeArgTool('avatar_voice', (args) => { spoken.push(String(args.text ?? '')); return 'ok'; }),
+        ]),
+      ],
+    });
+    // 1) Receives danmaku, only moves via mc_do -> 2) LLM ends with text (triggers 1-shot danmaku nudge)
+    // -> 3) LLM calls avatar_voice -> 4) Subsequent quiet batch must NOT nag again!
+    rig.llm.script(
+      toolReply([{ name: 'mc_do', args: { skill: 'goto' } }]),
+      textReply('先往南走看看。'),
+      toolReply([{ name: 'avatar_voice', args: { text: '扛枪哥我收到啦，这就去找林地府邸！' } }]),
+      textReply('继续赶路。'),
+    );
+    rig.start();
+    rig.pushEvent('[弹幕|扛枪KQ] 去找找林地府邸？');
+    await until(() => spoken.length >= 1);
+    expect(actions.length).toBe(1);
+    expect(spoken[0]).toContain('扛枪');
+    expect(warns.filter((w) => w.includes('直播间弹幕尚未收到口播回应'))).toHaveLength(1);
+    const nudgeReq = rig.llm.calls[2];
+    expect(JSON.stringify(nudgeReq.messages)).toContain('[弹幕|扛枪KQ] 去找找林地府邸？');
+
+    // Follow-up event without new danmaku should NOT trigger another danmaku nudge
+    const callsBefore = rig.llm.calls.length;
+    rig.pushEvent('路边有只羊');
+    await until(() => rig.llm.calls.length > callsBefore);
+    await sleep(40);
+    expect(warns.filter((w) => w.includes('直播间弹幕尚未收到口播回应'))).toHaveLength(1);
+  });
+
+  it('若本批已直接调用 avatar_voice 回应弹幕，不注入提醒；且 64K 交接后在下一批携带最近口播防复述', async () => {
+    const spoken: string[] = [];
+    const warns: string[] = [];
+    rig = makeRig({
+      silent: true,
+      onHandoff: async () => ({ tail: [] }),
+      log: { ...nullLogger(), warn: (msg: string) => warns.push(msg), child: () => nullLogger() },
+      worlds: [
+        makeFakeIO('mc', [
+          makeArgTool('avatar_voice', (args) => { spoken.push(String(args.text ?? '')); return 'ok'; }),
+        ]),
+      ],
+    });
+    rig.llm.script(
+      toolReply([{ name: 'avatar_voice', args: { text: '收到啦扛枪！这就往南找林地府邸去~' } }]),
+      textReply('明白，不重复刚才说过的脱险和回复。'),
+    );
+    rig.start();
+    rig.pushEvent('[弹幕|扛枪KQ] 去找找林地府邸？');
+    await until(() => spoken.length >= 1);
+    expect(warns.filter((w) => w.includes('直播间弹幕尚未收到口播回应'))).toHaveLength(0);
+
+    // Perform handoff, then deliver a new event -> round 1 must include recent lastSpokenVoice anti-repeat carry note!
+    await rig.loop.handoffContext();
+    const callsBefore = rig.llm.calls.length;
+    rig.pushEvent('到新路口了');
+    await until(() => rig.llm.calls.length > callsBefore);
+    const postHandoffReq = rig.llm.calls[rig.llm.calls.length - 1];
+    expect(JSON.stringify(postHandoffReq.messages)).toContain('前刚口播过');
+    expect(JSON.stringify(postHandoffReq.messages)).toContain('收到啦扛枪！这就往南找林地府邸去~');
+  });
+});
