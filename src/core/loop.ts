@@ -1418,6 +1418,9 @@ export class MainLoop {
     const readCounts = new Map<string, number>();
     const pendingJobs = new Set<string>();
     let remindRead = false;
+    // The body can move between identical follow-camera reads. Compare the
+    // request as well as the observed scope, without suppressing fresh data.
+    let streak: { signature: string; name: string; count: number } | undefined;
     let pollEpoch = this.deliveryEpoch;
 
     for (let round = 1; ; round++) {
@@ -1481,8 +1484,21 @@ export class MainLoop {
           outbound.push(message('developer', carryParts.join('\n'), { ephemeral: true }));
         }
       }
-      if (remindRead && pollEpoch === this.deliveryEpoch && !repairContext) {
-        outbound.push(message('developer', '本轮已多次读取同一范围。请根据最新结果决定下一步。仍缺证据时只查缺项，遮挡请换观察位置。若只是在等后台结果，可结束本轮。', { ephemeral: true }));
+      if (pollEpoch !== this.deliveryEpoch || repairContext) streak = undefined;
+      // After a fourth consecutive identical opted-in read despite feedback,
+      // offer alternatives for exactly one decision. Never change the registry,
+      // drop the fourth measurement, manufacture progress or end a turn here.
+      const repeatedName = streak && streak.count >= 4 ? streak.name : undefined;
+      const rotateRead = repeatedName && schemas.some(s => s.name === 'end_turn')
+        && schemas.some(s => s.name !== 'end_turn' && s.name !== repeatedName)
+        ? repeatedName : undefined;
+      if (rotateRead) {
+        outbound.push(message('developer', '已连续四次用相同参数读取，最新结果已保留。请先决定下一步或等待事件。' +
+          rotateRead + ' 只在这一次选择中暂不列出，下一次恢复。', { ephemeral: true }));
+        log.info('重复读取后临时提供其他选择', { event: 'repeat-read-rotation', tool: rotateRead, round });
+        streak = undefined;
+      } else if ((remindRead || streak?.count === 3) && pollEpoch === this.deliveryEpoch && !repairContext) {
+        outbound.push(message('developer', '本轮已多次读取相同或相近的范围。请根据最新结果决定下一步。仍缺证据时只查缺项，遮挡请换观察位置。若只是在等后台结果，可结束本轮。', { ephemeral: true }));
       }
       remindRead = false;
       // A new human message takes precedence over a stale correction.
@@ -1586,7 +1602,7 @@ export class MainLoop {
         const llmStart = Date.now();
         let res: Awaited<ReturnType<typeof llm.respond>>;
         try {
-          const request = responseRequest(spec, outbound, schemas);
+          const request = responseRequest(spec, outbound, rotateRead ? schemas.filter(s => s.name !== rotateRead) : schemas);
           // One correction only. Require a choice only when the model can
           // explicitly remain silent without taking any external action.
           if (repairingTextOnly && schemas.some(s => s.name === 'end_turn')) request.tool_choice = 'required';
@@ -1911,6 +1927,8 @@ export class MainLoop {
       // endsTurn 工具真正执行过(没被屏障跳过、参数合法)才算数
       let turnEnded = false;
       let yieldedPoll = false;
+      const priorRead: { signature: string; count: number } | undefined = streak;
+      streak = undefined;
       let yieldedPending = false;
       const resetReads = () => { polls.clear(); pendingJobs.clear(); readCounts.clear(); };
       if (this.deliveryEpoch !== pollEpoch) { resetReads(); pollEpoch = this.deliveryEpoch; }
@@ -1982,6 +2000,9 @@ export class MainLoop {
             ? JSON.stringify([def.name, id]) : undefined;
           const pending = keyFor(out.pendingEventKey);
           const repeat = keyFor(out.repeatReadKey);
+          const signature = singleRead && repeat ? JSON.stringify([def.name, parseToolArgs(call.arguments)]) : undefined;
+          const previousCount: number = priorRead && priorRead.signature === signature ? priorRead.count : 0;
+          streak = signature ? { signature, name: def.name, count: previousCount + 1 } : undefined;
           if (singleRead && pending) {
             if (pendingJobs.has(pending)) {
               yieldedPending = turnEnded = true;

@@ -3472,6 +3472,41 @@ describe("MainLoop endsTurn", () => {
     assertPairing(rig.session.messages);
   });
 
+  it('rotates only the next offer after four identical moving reads, keeping receipts and restoring the tool', async () => {
+    let n=0;
+    const read: ToolDef={...makeTool('scan',''),handler:async()=>({text:'position-'+(++n),repeatReadKey:'cell-'+n})};
+    rig=makeRig({worlds:[makeFakeIO('qq',[read,makeTool('other','ok'),endTurn])]});
+    rig.start();
+    await until(()=>rig.llm.calls.length>=1);
+    const base=rig.llm.calls.length;
+    for(let i=1;i<=4;i++) rig.llm.script(toolReply([{name:'scan',id:'scan'+i}]));
+    rig.llm.script(toolReply([{name:'other',id:'different'}]),toolReply([{name:'end_turn',id:'ack'}]));
+    rig.pushEvent('start');
+    await until(()=>rig.session.messages.some(m=>m.tool_call_id==='ack'));
+    const offered=rig.llm.calls.slice(base).map(c=>c.tools?.some(t=>t.name==='scan'));
+    expect(offered).toEqual([true,true,true,true,false,true]);
+    expect(JSON.stringify(rig.llm.calls[base+4].messages)).toContain('position-4');
+    expect(JSON.stringify(rig.session.messages)).not.toContain('下一次恢复');
+    assertPairing(rig.session.messages);
+  });
+
+  it('keeps the read available when new input arrives on the fourth sample', async () => {
+    let n=0;
+    const read: ToolDef={...makeTool('scan',''),handler:async()=>{
+      if(++n===4) rig.pushEvent('new request for latest position');
+      return {text:'position-'+n,repeatReadKey:'cell-'+n};
+    }};
+    rig=makeRig({worlds:[makeFakeIO('qq',[read,makeTool('other','ok'),endTurn])]});
+    rig.start();
+    await until(()=>rig.llm.calls.length>=1);
+    for(let i=1;i<=4;i++) rig.llm.script(toolReply([{name:'scan',id:'scan'+i}]));
+    rig.llm.script(toolReply([{name:'end_turn',id:'ack'}]));
+    rig.pushEvent('start');
+    await until(()=>rig.session.messages.some(m=>m.tool_call_id==='ack'));
+    expect(rig.llm.calls.at(-1)?.tools?.some(t=>t.name==='scan')).toBe(true);
+    expect(JSON.stringify(rig.llm.calls.at(-1)?.messages)).toContain('new request for latest position');
+  });
+
   it('newly delivered input invalidates earlier poll evidence without losing the new request', async () => {
     let n = 0;
     const poll: ToolDef = { ...makeTool('poll',''), handler: async () => {
