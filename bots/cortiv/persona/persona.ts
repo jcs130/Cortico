@@ -32,9 +32,6 @@ import type {
   CognitionResult,
   ContextHandoffResult,
   EventEnvelope,
-  HostFastChatContact,
-  HostFastChatContext,
-  HostFastChatContextRequest,
   PersonaCognition,
   PersonaWebUiDecl,
   SessionDecl,
@@ -49,7 +46,7 @@ import { AUTHOR_SELF, type WorkspaceGit } from '../../cormini/persona/workspaceG
 import { personaWebUiDecl } from './webUiSurface.ts';
 import { DEFAULT_REFLECTION_POLICY, PeriodicReflection, REFLECTION_SESSION, type ReflectionPolicy } from './periodicReflection.ts';
 import { VIEWERS_DIR, VIEWER_MEMORY_NOTE_FILE, viewerMemoryNote } from './viewers.ts';
-import { IdentityContacts } from './identity-contacts.ts';
+import { IdentityContacts, type HostFastChatContext, type HostFastChatContact, type HostFastChatContextRequest } from './identity-contacts.ts';
 
 export { HANDOFF_DIR, VIEWERS_DIR, VIEWER_MEMORY_NOTE_FILE, viewerMemoryNote };
 
@@ -519,31 +516,42 @@ export class CortiV extends Cormini {
     }
   }
 
-  /** From the same workspace persona source as the main loop, derive a versioned 150-250 char summary for fast replies. */
+  /** Only read the short override or constitution. Building the full prefix also walks the workspace. */
   fastChatPersonaSummary(): { version: string; summary: string } | null {
     const readOptional = (file: string): string => {
       try { return readTextFile(file).trim(); } catch { return ''; }
     };
     const explicit = readOptional(join(this.memoryDir, 'FAST_CHAT_PERSONA.md'));
-    const vars = this.promptVarValues();
-    const raw = explicit || [vars['persona.orientation'], vars['persona.constitution']].filter(Boolean).join('\n');
+    const raw = explicit || readOptional(join(this.memoryDir, 'CONSTITUTION.md'));
     const clean = raw
       .replace(/^={3,}.*={3,}$/gmu, ' ')
       .replace(/^#+\s*/gmu, '')
       .replace(/\s+/gu, ' ')
       .trim();
     if (!clean) return null;
-    const summary = clean.length > 240 ? `${clean.slice(0, 237)}…` : clean;
+    const short = clean.slice(0, 239).replace(/[\uD800-\uDBFF]$/u, '');
+    const summary = clean.length > 240 ? `${short}…` : clean;
     const version = createHash('sha256').update(summary).digest('hex').slice(0, 12);
     return { version, summary };
   }
 
   /** Bounded host-owned persona summary and per-message verified contacts for fast game chat. */
-  fastChatContext(request: HostFastChatContextRequest): HostFastChatContext {
+  fastChatContext(worldId: string, raw: unknown): HostFastChatContext | null {
+    if (worldId !== 'mc-task-agent' && worldId !== 'minecraft') return null;
+    const request = raw as HostFastChatContextRequest | null;
+    if (!Array.isArray(request?.messages)) return null;
     const persona = this.fastChatPersonaSummary();
-    const contacts: Record<string, HostFastChatContact> = {};
+    const contacts: Record<string, HostFastChatContact> = Object.create(null);
+    const seen = new Set<string>();
     for (const msg of request.messages) {
-      if (!msg.verified || !msg.speakerUuid || msg.replyEligibility === 'bystander') continue;
+      if (!msg || typeof msg.messageId !== 'string' || !msg.messageId) continue;
+      if (seen.has(msg.messageId)) {
+        delete contacts[msg.messageId];
+        continue;
+      }
+      seen.add(msg.messageId);
+      if (msg.verified !== true || !msg.speakerUuid || msg.replyEligibility !== 'eligible'
+        || (msg.address !== 'self' && msg.address !== 'none')) continue;
       const contact = this.identityContacts.resolveVerifiedMinecraftContact({
         account: msg.speaker,
         uuid: msg.speakerUuid,

@@ -243,6 +243,10 @@ describe('scoped identity contacts', () => {
           },
         ],
       }));
+      writeFileSync(join(dir, 'CONSTITUTION.md'), '# Friendly\n' + 'hello'.repeat(90));
+      const fallback = new CortiV({ memoryDir: dir });
+      expect(fallback.fastChatPersonaSummary()?.summary).toMatch(/^Friendly hello/);
+      expect(fallback.fastChatPersonaSummary()?.summary.length).toBeLessThanOrEqual(240);
       writeFileSync(join(dir, 'FAST_CHAT_PERSONA.md'), '性格活泼爽朗，说话简短接地气，会认真记住熟人朋友的约定。');
       const p = new CortiV({ memoryDir: dir });
       const summary = p.fastChatPersonaSummary();
@@ -251,21 +255,27 @@ describe('scoped identity contacts', () => {
       expect(summary!.summary.length).toBeLessThanOrEqual(240);
       expect(summary!.version).toMatch(/^[a-f0-9]{12}$/);
 
-      const ctx = p.fastChatContext({
+      expect(p.fastChatContext('unrelated', { messages: [] })).toBeNull();
+      const ctx = p.fastChatContext('mc-task-agent', {
         channel: 'public',
         serverRealm: 'realm.alpha:25565',
         worldKey: 'overworld',
         connectionGeneration: 1,
         messages: [
           { messageId: 'm-ok', speaker: 'StarFish', speakerUuid: uuid, verified: true, address: 'self', replyEligibility: 'eligible' },
+          ...['system', 'ambiguous'].map(replyEligibility => ({ messageId: replyEligibility, speaker: 'StarFish', speakerUuid: uuid, verified: true, address: 'self', replyEligibility })),
+          ...['twice', 'twice'].map(messageId => ({ messageId, speaker: 'StarFish', speakerUuid: uuid, verified: true, address: 'self', replyEligibility: 'eligible' })),
           { messageId: 'm-bystander', speaker: 'StarFish', speakerUuid: uuid, verified: true, address: 'other', replyEligibility: 'bystander' },
           { messageId: 'm-unverified', speaker: 'StarFish', verified: false, address: 'self', replyEligibility: 'eligible' },
         ],
       });
-      expect(ctx.persona).toEqual(summary);
-      expect(ctx.contacts?.['m-ok']?.name).toBe('星星鱼');
-      expect(ctx.contacts?.['m-bystander']).toBeUndefined();
-      expect(ctx.contacts?.['m-unverified']).toBeUndefined();
+      expect(ctx).not.toBeNull();
+      expect(JSON.stringify(ctx)).not.toContain('fixture');
+      expect(ctx!.persona).toEqual(summary);
+      expect(Object.keys(ctx!.contacts!)).toEqual(['m-ok']);
+      expect(ctx!.contacts?.['m-ok']?.name).toBe('星星鱼');
+      expect(ctx!.contacts?.['m-bystander']).toBeUndefined();
+      expect(ctx!.contacts?.['m-unverified']).toBeUndefined();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

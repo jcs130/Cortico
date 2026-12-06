@@ -14,12 +14,33 @@ const mcSource = (source: string) => ['minecraft', 'mymc', 'mc', 'mc-task-agent'
 const uuid = (value: string) => value.replaceAll('-', '').toLowerCase();
 
 interface Account { source: string; id: string; realm?: string }
-export interface VerifiedMinecraftContact {
+export interface HostFastChatContextRequest {
+  channel: 'public' | 'private' | 'nearby';
+  serverRealm: string;
+  worldKey: string | null;
+  connectionGeneration: number;
+  messages: ReadonlyArray<{
+    messageId: string;
+    speaker: string;
+    speakerUuid?: string;
+    displayName?: string;
+    verified: boolean;
+    address: 'self' | 'other' | 'none';
+    replyEligibility: 'eligible' | 'bystander' | 'ambiguous' | 'system';
+  }>;
+}
+
+export interface HostFastChatContact {
   name?: string;
   aliases?: string[];
   confirmedAt: string;
-  reference: string;
 }
+
+export interface HostFastChatContext {
+  persona?: { version: string; summary: string } | null;
+  contacts?: Readonly<Record<string, HostFastChatContact>>;
+}
+
 interface IdentityLink {
   accounts: Account[];
   name?: string;
@@ -151,8 +172,8 @@ export class IdentityContacts {
   }
 
   /** Strict operator-verified lookup for one authenticated in-game speaker; returns null on ambiguity, missing UUID pin, or revocation. */
-  resolveVerifiedMinecraftContact(input: { account: string; uuid: string; realm: string }): VerifiedMinecraftContact | null {
-    if (!validToken(input.account) || !validToken(input.realm, 512) || !/^[0-9a-f]{32}$/u.test(uuid(input.uuid))) {
+  resolveVerifiedMinecraftContact(input: { account: string; uuid: string; realm: string }): HostFastChatContact | null {
+    if (!validToken(input.account) || !validToken(input.realm, 512) || !validToken(input.uuid, 36) || !/^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/iu.test(input.uuid) || /^0+$/u.test(uuid(input.uuid))) {
       return null;
     }
     const accounts: Account[] = [
@@ -174,7 +195,6 @@ export class IdentityContacts {
       ...(link.name ? { name: link.name } : {}),
       ...(link.aliases?.length ? { aliases: [...link.aliases] } : {}),
       confirmedAt: new Date(link.confirmedAt).toISOString(),
-      reference: link.evidence.reference,
     };
   }
 }
