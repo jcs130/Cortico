@@ -10,10 +10,37 @@ const validToken = (value: unknown, max = 160): value is string =>
   typeof value === 'string' && value.length > 0 && value.length <= max && value.trim() === value
   && !/[\p{Cc}\p{Cf}]/u.test(value);
 const normalize = (value: string) => value.normalize('NFKC').toLowerCase();
-const mcSource = (source: string) => ['minecraft', 'mymc', 'mc'].includes(source);
+const mcSource = (source: string) => ['minecraft', 'mymc', 'mc', 'mc-task-agent'].includes(source);
 const uuid = (value: string) => value.replaceAll('-', '').toLowerCase();
 
 interface Account { source: string; id: string; realm?: string }
+export interface HostFastChatContextRequest {
+  channel: 'public' | 'private' | 'nearby';
+  serverRealm: string;
+  worldKey: string | null;
+  connectionGeneration: number;
+  messages: ReadonlyArray<{
+    messageId: string;
+    speaker: string;
+    speakerUuid?: string;
+    displayName?: string;
+    verified: boolean;
+    address: 'self' | 'other' | 'none';
+    replyEligibility: 'eligible' | 'bystander' | 'ambiguous' | 'system';
+  }>;
+}
+
+export interface HostFastChatContact {
+  name?: string;
+  aliases?: string[];
+  confirmedAt: string;
+}
+
+export interface HostFastChatContext {
+  persona?: { version: string; summary: string } | null;
+  contacts?: Readonly<Record<string, HostFastChatContact>>;
+}
+
 interface IdentityLink {
   accounts: Account[];
   name?: string;
@@ -113,19 +140,61 @@ export class IdentityContacts {
     const occurrence = typeof observed === 'number' ? observed : typeof observed === 'string' ? Date.parse(observed) : NaN;
     if (!Number.isFinite(occurrence) || occurrence > now + 2_000 || occurrence < now - FRESH_EVENT_MS) return '';
     let accounts: Account[];
-    if (event.source === 'minecraft' && ['minecraft.chat', 'minecraft.chat.intent'].includes(event.type)
+    const native = event.source === 'minecraft' && ['minecraft.chat', 'minecraft.chat.intent'].includes(event.type);
+    const adapted = event.source === 'mc-task-agent' &&
+      ((event.type === 'mc-task-agent.chat' && meta?.nativeType === 'minecraft.chat') ||
+       (event.type === 'mc-task-agent.chat.intent' && meta?.nativeType === 'minecraft.chat.intent'));
+    if ((native || adapted)
       && meta?.contactIdentityVerified === true && validToken(meta.contactRealm, 512)
       && validToken(meta.contactAccount) && typeof meta.senderUuid === 'string'
       && /^[0-9a-f]{32}$/u.test(uuid(meta.senderUuid))
       && (uuid(meta.senderUuid) === uuid(event.senderKey) ||
-        (event.type === 'minecraft.chat' && event.senderKey === meta.contactAccount))) {
+        ((adapted || event.type === 'minecraft.chat') && event.senderKey === meta.contactAccount))) {
       accounts = [{ source: 'minecraft', id: meta.senderUuid, realm: meta.contactRealm },
         { source: 'minecraft', id: meta.contactAccount, realm: meta.contactRealm }];
     } else if (event.source === 'bilibili' && event.type === 'bilibili.danmaku' && validToken(event.senderKey)) {
       accounts = [{ source: 'bilibili', id: event.senderKey }];
     } else return '';
     const links = this.load();
-    return this.describe(links.filter(link => link.accounts.some(binding =>
-      accounts.some(account => sameAccount(binding, account)))), links);
+    const matches = links.filter(link => link.accounts.some(binding =>
+      accounts.some(account => sameAccount(binding, account))));
+    // Preserve name-only legacy links. Once a realm has a UUID binding, a
+    // recycled username alone must never resolve that person's identity.
+    if (native || adapted) {
+      for (const link of matches) {
+        const pins = link.accounts.filter(a => mcSource(a.source) && a.realm === accounts[0].realm
+          && /^[0-9a-f]{32}$/u.test(uuid(a.id)));
+        if (pins.length && !pins.some(pin => sameAccount(pin, accounts[0]))) return '';
+      }
+    }
+    const summary = this.describe(matches, links);
+    return adapted && summary ? `当前发言账号「${accounts[1].id}」。${summary}` : summary;
+  }
+
+  /** Strict operator-verified lookup for one authenticated in-game speaker; returns null on ambiguity, missing UUID pin, or revocation. */
+  resolveVerifiedMinecraftContact(input: { account: string; uuid: string; realm: string }): HostFastChatContact | null {
+    if (!validToken(input.account) || !validToken(input.realm, 512) || !validToken(input.uuid, 36) || !/^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/iu.test(input.uuid) || /^0+$/u.test(uuid(input.uuid))) {
+      return null;
+    }
+    const accounts: Account[] = [
+      { source: 'minecraft', id: input.uuid, realm: input.realm },
+      { source: 'minecraft', id: input.account, realm: input.realm },
+    ];
+    const links = this.load();
+    const matches = links.filter(link => link.accounts.some(binding =>
+      accounts.some(account => sameAccount(binding, account))));
+    if (matches.length !== 1) return null;
+    const [link] = matches;
+    const pins = link.accounts.filter(a => mcSource(a.source) && a.realm === input.realm
+      && /^[0-9a-f]{32}$/u.test(uuid(a.id)));
+    if (!pins.length || !pins.some(pin => sameAccount(pin, accounts[0]))) return null;
+    if (link.accounts.some(account => links.some(other => other !== link
+      && other.accounts.some(candidate => sameAccount(account, candidate))))) return null;
+    if (!link.name && !link.aliases?.length) return null;
+    return {
+      ...(link.name ? { name: link.name } : {}),
+      ...(link.aliases?.length ? { aliases: [...link.aliases] } : {}),
+      confirmedAt: new Date(link.confirmedAt).toISOString(),
+    };
   }
 }

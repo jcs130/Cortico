@@ -68,6 +68,34 @@ describe('scoped identity contacts', () => {
     expect(contacts.forEvent({ ...event, meta: { ...event.meta, replayed: true } }, now)).toBe('');
   });
 
+  it('binds verified adapter chat and handoffs to the speaker and rejects mismatched UUID, realm or channel', () => {
+    writeFileSync(registry, JSON.stringify({ schemaVersion: 1, links: [{ ...oldLink,
+      accounts: [...oldLink.accounts, { source:'minecraft', id:uuid, realm }] }] }));
+    const now = Date.now();
+    for (const suffix of ['chat','chat.intent']) {
+      const event = gameEvent(now, { source:'mc-task-agent', type:'mc-task-agent.'+suffix, senderKey:'FixturePlayer',
+        meta:{...gameEvent(now).meta, nativeType:'minecraft.'+suffix} });
+      expect(contacts.forEvent(event, now)).toContain('FixturePlayer');
+      expect(contacts.forEvent(event, now)).toContain('小虹');
+      for (const patch of [{senderUuid:otherUuid},{contactRealm:'other'},{nativeType:'minecraft.chat.reply'},
+        {contactIdentityVerified:false},{participants:[]},{replayed:true},{direction:'outgoing'}]) {
+        expect(contacts.forEvent({...event,meta:{...event.meta,...patch}},now)).toBe('');
+      }
+      expect(contacts.forEvent({...event,type:'mc-task-agent.chat.reply'},now)).toBe('');
+    }
+  });
+
+  it('does not enroll the adapter as a person when it emits snapshots or fast reply receipts', () => {
+    const folder = join(dir,'viewers','mc-task-agent');
+    mkdirSync(folder,{recursive:true});
+    writeFileSync(join(folder,'mc-task-agent.md'),'Wrong adapter profile');
+    const p = new CortiV({memoryDir:dir}), notes:string[]=[];
+    p.attach(makeFakeHarnessApi({injectInternal:value=>notes.push(value)}));
+    p.onDelivery({events:['snapshot','chat.reply'].map(type=>gameEvent(Date.now(),{
+      source:'mc-task-agent',type:'mc-task-agent.'+type,senderKey:'mc-task-agent'}))});
+    expect(notes.join(' ')).not.toContain('Wrong adapter profile');
+  });
+
   it('allows an explicit registered alias lookup and never accepts ambiguous or deleted bindings', () => {
     expect(contacts.lookup('rainbow', 'minecraft')).toContain('[历史通讯录');
     expect(contacts.lookup('FixturePlayer', 'minecraft', true)).toContain('小虹');
@@ -118,5 +146,138 @@ describe('scoped identity contacts', () => {
     expect(bounded).toContain('Synthetic Bilibili file.');
     expect(bounded).toContain('Latest scoped entry.');
     expect(bounded).not.toContain('Unrelated source');
+  });
+
+  it('resolves verified UUID-pinned Minecraft contacts without cross-realm leakage and reloads on revocation', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'identity-contacts-mc-'));
+    try {
+      mkdirSync(join(dir, 'social'), { recursive: true });
+      const contactsFile = join(dir, 'social', 'identity-links.json');
+      writeFileSync(contactsFile, JSON.stringify({
+        schemaVersion: 2,
+        links: [
+          {
+            name: '星星鱼',
+            aliases: ['小星星'],
+            accounts: [
+              { source: 'minecraft', id: uuid, realm: 'realm.alpha:25565' },
+              { source: 'minecraft', id: 'StarFish', realm: 'realm.alpha:25565' },
+            ],
+            confirmedAt: '2026-12-06T00:00:00.000Z',
+            evidence: { kind: 'operator-confirmation', reference: 'contacts/starfish.md' },
+          },
+          {
+            name: '小小星星鱼',
+            aliases: ['小二'],
+            accounts: [
+              { source: 'minecraft', id: otherUuid, realm: 'realm.alpha:25565' },
+              { source: 'minecraft', id: 'LittleStarFish', realm: 'realm.alpha:25565' },
+            ],
+            confirmedAt: '2026-12-06T00:00:00.000Z',
+            evidence: { kind: 'operator-confirmation', reference: 'contacts/little.md' },
+          },
+          {
+            name: '未绑UUID',
+            accounts: [
+              { source: 'minecraft', id: 'LegacyNameOnly', realm: 'realm.alpha:25565' },
+              { source: 'bilibili', id: '999999' },
+            ],
+            confirmedAt: '2026-12-06T00:00:00.000Z',
+            evidence: { kind: 'operator-confirmation', reference: 'contacts/legacy.md' },
+          },
+        ],
+      }));
+      const ic = new IdentityContacts(dir);
+      // Strict match with matching account + uuid + realm
+      expect(ic.resolveVerifiedMinecraftContact({ account: 'StarFish', uuid, realm: 'realm.alpha:25565' }))
+        .toMatchObject({ name: '星星鱼', aliases: ['小星星'] });
+      // Recycled username / swapped UUID must be rejected
+      expect(ic.resolveVerifiedMinecraftContact({ account: 'StarFish', uuid: otherUuid, realm: 'realm.alpha:25565' }))
+        .toBeNull();
+      // Name-only link without UUID pin must be rejected for fast chat
+      expect(ic.resolveVerifiedMinecraftContact({ account: 'LegacyNameOnly', uuid, realm: 'realm.alpha:25565' }))
+        .toBeNull();
+      // Cross-realm lookup must be rejected
+      expect(ic.resolveVerifiedMinecraftContact({ account: 'StarFish', uuid, realm: 'realm.beta:25565' }))
+        .toBeNull();
+      // Revocation / edit reloads automatically without restarting process
+      writeFileSync(contactsFile, JSON.stringify({
+        schemaVersion: 2,
+        links: [
+          {
+            name: '小小星星鱼',
+            accounts: [
+              { source: 'minecraft', id: otherUuid, realm: 'realm.alpha:25565' },
+              { source: 'minecraft', id: 'LittleStarFish', realm: 'realm.alpha:25565' },
+            ],
+            confirmedAt: '2026-12-06T00:00:00.000Z',
+            evidence: { kind: 'operator-confirmation', reference: 'contacts/little.md' },
+          },
+        ],
+      }));
+      expect(ic.resolveVerifiedMinecraftContact({ account: 'StarFish', uuid, realm: 'realm.alpha:25565' }))
+        .toBeNull();
+      expect(ic.resolveVerifiedMinecraftContact({ account: 'LittleStarFish', uuid: otherUuid, realm: 'realm.alpha:25565' }))
+        .toMatchObject({ name: '小小星星鱼' });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('derives versioned fastChatPersonaSummary from shared source and scopes fastChatContext away from bystanders', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fast-chat-persona-'));
+    try {
+      mkdirSync(join(dir, 'social'), { recursive: true });
+      writeFileSync(join(dir, 'social', 'identity-links.json'), JSON.stringify({
+        schemaVersion: 2,
+        links: [
+          {
+            name: '星星鱼',
+            aliases: ['小星星'],
+            accounts: [
+              { source: 'minecraft', id: uuid, realm: 'realm.alpha:25565' },
+              { source: 'minecraft', id: 'StarFish', realm: 'realm.alpha:25565' },
+            ],
+            confirmedAt: '2026-12-06T00:00:00.000Z',
+            evidence: { kind: 'operator-confirmation', reference: 'fixture' },
+          },
+        ],
+      }));
+      writeFileSync(join(dir, 'CONSTITUTION.md'), '# Friendly\n' + 'hello'.repeat(90));
+      const fallback = new CortiV({ memoryDir: dir });
+      expect(fallback.fastChatPersonaSummary()?.summary).toMatch(/^Friendly hello/);
+      expect(fallback.fastChatPersonaSummary()?.summary.length).toBeLessThanOrEqual(240);
+      writeFileSync(join(dir, 'FAST_CHAT_PERSONA.md'), '性格活泼爽朗，说话简短接地气，会认真记住熟人朋友的约定。');
+      const p = new CortiV({ memoryDir: dir });
+      const summary = p.fastChatPersonaSummary();
+      expect(summary).not.toBeNull();
+      expect(summary!.summary).toContain('性格活泼爽朗');
+      expect(summary!.summary.length).toBeLessThanOrEqual(240);
+      expect(summary!.version).toMatch(/^[a-f0-9]{12}$/);
+
+      expect(p.fastChatContext('unrelated', { messages: [] })).toBeNull();
+      const ctx = p.fastChatContext('mc-task-agent', {
+        channel: 'public',
+        serverRealm: 'realm.alpha:25565',
+        worldKey: 'overworld',
+        connectionGeneration: 1,
+        messages: [
+          { messageId: 'm-ok', speaker: 'StarFish', speakerUuid: uuid, verified: true, address: 'self', replyEligibility: 'eligible' },
+          ...['system', 'ambiguous'].map(replyEligibility => ({ messageId: replyEligibility, speaker: 'StarFish', speakerUuid: uuid, verified: true, address: 'self', replyEligibility })),
+          ...['twice', 'twice'].map(messageId => ({ messageId, speaker: 'StarFish', speakerUuid: uuid, verified: true, address: 'self', replyEligibility: 'eligible' })),
+          { messageId: 'm-bystander', speaker: 'StarFish', speakerUuid: uuid, verified: true, address: 'other', replyEligibility: 'bystander' },
+          { messageId: 'm-unverified', speaker: 'StarFish', verified: false, address: 'self', replyEligibility: 'eligible' },
+        ],
+      });
+      expect(ctx).not.toBeNull();
+      expect(JSON.stringify(ctx)).not.toContain('fixture');
+      expect(ctx!.persona).toEqual(summary);
+      expect(Object.keys(ctx!.contacts!)).toEqual(['m-ok']);
+      expect(ctx!.contacts?.['m-ok']?.name).toBe('星星鱼');
+      expect(ctx!.contacts?.['m-bystander']).toBeUndefined();
+      expect(ctx!.contacts?.['m-unverified']).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

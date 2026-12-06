@@ -1074,6 +1074,9 @@ export class CortiV extends Cormini {
           }
         }
       }
+      // A World-generated snapshot or delivery receipt is not a viewer.
+      // Do not count those events towards enrolling the adapter itself.
+      if (e.source === 'mc-task-agent' && (e.senderKey === e.source || e.type === 'mc-task-agent.chat.reply')) continue;
       recallChanged = (isAudienceLimited(e)
         ? this.recallImportantViewers(e, limitedBudget)
         : this.recallViewers(e)) || recallChanged;
