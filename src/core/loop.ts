@@ -38,6 +38,7 @@ import type {
   ToolDef,
   ToolOutcome,
   ToolSchema,
+  TurnGuidance,
   ToolTag,
   UsageSources,
   WakeItem,
@@ -257,38 +258,6 @@ function eventBlobs(events: readonly EventEnvelope[]): BlobRef[] {
   return events.flatMap((e) => e.blobs ?? []);
 }
 
-const DANMAKU_LINE_RE = /\[弹幕\|([^\]|\r\n]+)\]\s*([^\r\n]+)/gu;
-const DANMAKU_STOPWORDS = new Set([
-  '可以', '一下', '怎么', '什么', '这个', '那个', '去找', '看看', '我们', '你们', '还是', '或者', '现在', '这里', '那里', '大家', '知道',
-]);
-
-function extractDanmakuLines(text: string): Array<{ user: string; text: string }> {
-  const found: Array<{ user: string; text: string }> = [];
-  for (const match of text.matchAll(DANMAKU_LINE_RE)) {
-    const user = (match[1] ?? '').trim();
-    const body = (match[2] ?? '').trim();
-    if (user && body) found.push({ user, text: body });
-  }
-  return found;
-}
-
-function voiceAddressesDanmaku(voiceText: string, item: { user: string; text: string }): boolean {
-  const spoken = voiceText.toLowerCase();
-  const userLower = item.user.trim().toLowerCase();
-  if (!spoken || !userLower) return false;
-  if (spoken.includes(userLower)) return true;
-  // Match any 2+ char CJK or alphanumeric chunk of the username (e.g. "扛枪" inside "扛枪KQ").
-  const userChunks = item.user.match(/[\u4e00-\u9fff]{2,}|[a-z0-9_]{2,}/giu) ?? [];
-  if (userChunks.some((chunk) => spoken.includes(chunk.toLowerCase()))) return true;
-  // Fallback: share any 2-char CJK content bigram with the danmaku body (excluding generic stopwords).
-  const cjk = item.text.replace(/[^\u4e00-\u9fff]/gu, '');
-  for (let i = 0; i + 1 < cjk.length; i++) {
-    const bigram = cjk.slice(i, i + 2);
-    if (!DANMAKU_STOPWORDS.has(bigram) && voiceText.includes(bigram)) return true;
-  }
-  return false;
-}
-
 /** 撤回记录的事件类型；meta.cursor 指向被撤回的事件。 */
 const WITHDRAWAL_TYPE = 'core.withdrawal';
 
@@ -349,9 +318,8 @@ export class MainLoop {
   /** 跨唤醒批次单调递增的轮序号;每建一份工具 ctx 加一,透传给 ToolCallContext.round */
   private roundSeq = 0;
   private lastUsage: LLMUsage | null = null;
-  private recentSpokenVoices: Array<{ text: string; at: number }> = [];
-  private pendingDanmaku: Array<{ user: string; text: string; at: number; reminded: boolean }> = [];
-  private handoffVoiceCarryPending = false;
+  private readonly guidance: TurnGuidance | undefined;
+  private handoffCarryPending = false;
   /** 主session的观察句柄(tracker未接线时null) */
   private mainTrack: SessionHandle | null = null;
   /** 截断是单实例事务；手动触发和阈值检查并发时复用同一个Promise。 */
@@ -453,6 +421,7 @@ export class MainLoop {
 
   constructor(deps: MainLoopDeps) {
     this.d = deps;
+    this.guidance = deps.persona.createTurnGuidance?.();
     this.phase = { state: 'idle', running: [], enteredAt: nowIso(deps.cfg.timezone) };
     deps.session.onReset(() => { this.anchor = null; });
   }
@@ -929,55 +898,9 @@ export class MainLoop {
     const changed = lines.length > 0 || events.length > 0 || ephemeralInternals.length > 0;
     if (changed) {
       this.batchesHandled++;
-      this.trackDeliveredDanmaku(delivered);
+      this.guidance?.delivered(delivered);
     }
     return changed;
-  }
-
-  private trackDeliveredDanmaku(delivered: readonly EventEnvelope[], now = Date.now()): void {
-    this.pendingDanmaku = this.pendingDanmaku.filter((d) => now - d.at <= 180_000);
-    for (const e of delivered) {
-      if (e.origin !== 'external') continue;
-      for (const parsed of extractDanmakuLines(e.text)) {
-        const dup = this.pendingDanmaku.some((d) => d.user === parsed.user && d.text === parsed.text && now - d.at <= 30_000);
-        if (!dup) {
-          this.pendingDanmaku.push({ user: parsed.user, text: parsed.text, at: now, reminded: false });
-          while (this.pendingDanmaku.length > 3) this.pendingDanmaku.shift();
-        }
-      }
-    }
-  }
-
-  private isInActiveEmergency(recentText: string): boolean {
-    const envTakeover = recentText.lastIndexOf('环境危机接管');
-    const envRelease = recentText.lastIndexOf('环境冻结解除');
-    if (envTakeover > envRelease) return true;
-    const drownStart = recentText.lastIndexOf('快溺水了');
-    const recover = Math.max(
-      recentText.lastIndexOf('传送到home'),
-      recentText.lastIndexOf('环境冻结解除'),
-      recentText.lastIndexOf('状态很好'),
-    );
-    return drownStart > recover;
-  }
-
-  private buildPendingDanmakuNudge(
-    outbound: readonly ContextRecord[],
-    schemas: readonly ToolSchema[],
-    usedDanmakuNudge: boolean,
-    round: number,
-    hardCap: number,
-    now = Date.now(),
-  ): string | null {
-    if (usedDanmakuNudge || round >= hardCap || !schemas.some((s) => s.name === 'avatar_voice')) return null;
-    this.pendingDanmaku = this.pendingDanmaku.filter((d) => now - d.at <= 180_000);
-    const unreplied = this.pendingDanmaku.filter((d) => !d.reminded);
-    if (!unreplied.length) return null;
-    const recentBatchText = outbound.slice(-6).map((m) => textOf(m)).join('\n');
-    if (this.isInActiveEmergency(recentBatchText)) return null;
-    for (const item of unreplied) item.reminded = true;
-    const itemsStr = unreplied.map((d) => `[弹幕|${d.user}] ${d.text}`).join('；');
-    return `直播间观众刚发了弹幕尚未收到你的口播回应：${itemsStr}。观众听不到你的文字思考，请立刻调用 avatar_voice 直接喊对方名字简短回应，并结合上下文调整你的行动（勿重复复述刚才已播报过的脱险细节）。`;
   }
 
   /** 候选选择由来源 World 决定；Core 组批、校验来源引用并收集输出。 */
@@ -1399,6 +1322,7 @@ export class MainLoop {
   private async roundsInScope(generation: number): Promise<void> {
     const { llm, session, log, bus, decl, persona } = this.d;
     const schemas = this.getToolSchemas();
+    const endingTools = new Set(this.toolDefs.filter(def => def.endsTurn).map(def => def.name));
     const caps = decl.rounds();
     this.roundsLastBatch = 0;
     // tap 接收流式增量；其异常只记日志，不中断模型调用。
@@ -1411,7 +1335,7 @@ export class MainLoop {
     let usedArgumentCorrection = false;
     let usedTextOnlyNudge = false;
     let textRepairEpoch: number | undefined;
-    let usedDanmakuNudge = false;
+    let usedReplyNudge = false;
     let batchActionToolCalls = 0;
     // Local to one wake. A subsequent delivery may ask for a fresh report.
     const polls = new Map<string, number>();
@@ -1460,37 +1384,18 @@ export class MainLoop {
       this.currentRound = flight;
       this.enterPhase('model', { round });
       const outbound = this.outboundMessages();
-      if (round === 1 && this.handoffVoiceCarryPending) {
-        this.handoffVoiceCarryPending = false;
-        const now = Date.now();
-        this.pendingDanmaku = this.pendingDanmaku.filter((d) => now - d.at <= 180_000);
-        const carryParts: string[] = [];
-        const recentSpoken = this.recentSpokenVoices.filter((v) => now - v.at <= 90_000).slice(-2);
-        if (recentSpoken.length > 0) {
-          const items = recentSpoken
-            .map((v) => {
-              const sec = Math.max(0, Math.round((now - v.at) / 1000));
-              const preview = v.text.replace(/\s+/g, ' ').trim().slice(0, 80);
-              return `${sec} 秒前：「${preview}」`;
-            })
-            .join('；');
-          carryParts.push(`你刚才不久前刚口播过（${items}），请勿重复复述刚才说过的话。`);
-        }
-        const pendingCarry = this.pendingDanmaku.filter((d) => !d.reminded);
-        if (pendingCarry.length > 0) {
-          carryParts.push(`尚未口播回应的近期弹幕：${pendingCarry.map((d) => `[弹幕|${d.user}] ${d.text}`).join('；')}。请尽快用 avatar_voice 直接喊对方名字回应并同步行动。`);
-        }
-        if (carryParts.length > 0) {
-          outbound.push(message('developer', carryParts.join('\n'), { ephemeral: true }));
-        }
+      if (round === 1 && this.handoffCarryPending) {
+        this.handoffCarryPending = false;
+        const carry = this.guidance?.carry();
+        if (carry) outbound.push(message('developer', carry, { ephemeral: true }));
       }
       if (pollEpoch !== this.deliveryEpoch || repairContext) streak = undefined;
       // After a fourth consecutive identical opted-in read despite feedback,
       // offer alternatives for exactly one decision. Never change the registry,
       // drop the fourth measurement, manufacture progress or end a turn here.
       const repeatedName = streak && streak.count >= 4 ? streak.name : undefined;
-      const rotateRead = repeatedName && schemas.some(s => s.name === 'end_turn')
-        && schemas.some(s => s.name !== 'end_turn' && s.name !== repeatedName)
+      const rotateRead = repeatedName && endingTools.size > 0
+        && schemas.some(s => !endingTools.has(s.name) && s.name !== repeatedName)
         ? repeatedName : undefined;
       if (rotateRead) {
         outbound.push(message('developer', '已连续四次用相同参数读取，最新结果已保留。请先决定下一步或等待事件。' +
@@ -1605,7 +1510,7 @@ export class MainLoop {
           const request = responseRequest(spec, outbound, rotateRead ? schemas.filter(s => s.name !== rotateRead) : schemas);
           // One correction only. Require a choice only when the model can
           // explicitly remain silent without taking any external action.
-          if (repairingTextOnly && schemas.some(s => s.name === 'end_turn')) request.tool_choice = 'required';
+          if (repairingTextOnly && endingTools.size > 0) request.tool_choice = 'required';
           res = await llm.respond(request, {
             context: outbound, nativeSpec: spec, onEvent,
             ...(persona.onToolGenerationRejected ? { toolGenerationRecovery: true } : {}),
@@ -1812,47 +1717,9 @@ export class MainLoop {
       assistant = this.dropReservedCalls(assistant);
       const calls = assistant.flatMap(entry => entry.item.type === 'function_call' ? [entry.item] : []);
 
-      // Structural guard against pure-text "Roleplay Novel Mode" stalls and fake receipts:
-      // evaluate BEFORE appending to session so discarded void-prose replies never poison
-      // subsequent turns via in-context few-shot imitation.
-      if (calls.length === 0 && !incomplete && !usedTextOnlyNudge && round < caps.hard
-        && schemas.some(s => s.name === 'mc_do' || s.name === 'avatar_voice')) {
-        const assistantText = assistant.map((entry) => textOf(entry)).join('\n');
-        const hasFakeReceipt = /\[(?:对话已发送|mc_do|mc_chat|任务#\d+)\b|\[对话已发送\]/u.test(assistantText);
-        const recentWindow = outbound.slice(-24).map((m) => textOf(m)).join('\n');
-        const latestUserText = outbound.slice(-4).map((m) => textOf(m)).join('\n');
-        const lastAcceptedIdx = Math.max(
-          recentWindow.lastIndexOf('收下了,排在'),
-          recentWindow.lastIndexOf('正在做任务'),
-          recentWindow.lastIndexOf('排进队尾'),
-        );
-        const lastTerminalIdx = Math.max(
-          recentWindow.lastIndexOf('"phase":"completed"'),
-          recentWindow.lastIndexOf('"phase":"blocked"'),
-          recentWindow.lastIndexOf('"phase":"cancelled"'),
-          recentWindow.lastIndexOf('当前无执行中或排队的身体任务'),
-          recentWindow.lastIndexOf('身体已原地空闲'),
-          recentWindow.lastIndexOf('手上没有在做的事'),
-          recentWindow.lastIndexOf('goto 已达成'),
-        );
-        const hasActiveTaskInContext = lastAcceptedIdx > lastTerminalIdx;
-        const lastViewStartedIdx = Math.max(
-          recentWindow.lastIndexOf('已受理。结果将随事件送达'),
-          recentWindow.lastIndexOf('同类观察正在进行'),
-        );
-        const lastViewCompletedIdx = recentWindow.lastIndexOf('[view completed]');
-        const hasPendingVisualAnalysis = lastViewStartedIdx > lastViewCompletedIdx;
-        const hasMcContext = /\[Minecraft|当前无执行中或排队的身体任务|身体已原地空闲|手上没有在做的事|我站着没动|"phase":"(?:completed|blocked|cancelled)"|goto 已达成|\[system\] 已安静|\[进场\||mc_observe|mc_options|mc_memory|mc_queue/u.test(recentWindow);
-        const hasExplicitIdleWake = latestUserText.includes('当前无执行中或排队的身体任务')
-          || latestUserText.includes('身体已原地空闲')
-          || (latestUserText.includes('[system] 已安静') && !hasActiveTaskInContext);
-        const voidProseWhileIdle = batchActionToolCalls === 0
-          && hasMcContext
-          && !hasActiveTaskInContext
-          && !hasPendingVisualAnalysis
-          && schemas.some(s => s.name === 'mc_do')
-          && (assistantText.trim().length > 0 || hasExplicitIdleWake);
-        if (hasFakeReceipt || voidProseWhileIdle) {
+      if (calls.length === 0 && !incomplete && !usedTextOnlyNudge && round < caps.hard) {
+        const repair = this.guidance?.repair(outbound, assistant, schemas, batchActionToolCalls);
+        if (repair) {
           usedTextOnlyNudge = true;
           textRepairEpoch = this.deliveryEpoch;
           this.newInput.length = 0;
@@ -1864,16 +1731,10 @@ export class MainLoop {
               log.warn('outputTap.onRoundEnd异常', { err: e });
             }
           }
-          const preview = assistantText.trim().replace(/\s+/g, ' ').slice(0, 48);
-          log.warn('模型纯文本回复未调用工具，丢弃空转独白并注入一次纠正轮', {
-            round, hasFakeReceipt, voidProseWhileIdle, hasExplicitIdleWake, preview,
-          });
-          noteRound('text-only-nudge', { hasFakeReceipt, voidProseWhileIdle, hasExplicitIdleWake });
-          repairContext = message(
-            'developer',
-            '上轮只有未送达的文字。依据最新事件选择实际工具。若任务在推进、需要等待或无需回应，可以用 end_turn，不要模拟系统通知或回执。',
-            { ephemeral: true },
-          );
+          const preview = assistant.map(entry => textOf(entry)).join(' ').trim().replace(/\s+/g, ' ').slice(0, 48);
+          log.warn('模型纯文本回复未调用工具，丢弃空转独白并注入一次纠正轮', { round, ...repair.details, preview });
+          noteRound('text-only-nudge', repair.details);
+          repairContext = message('developer', repair.prompt, { ephemeral: true });
           this.takeReadyBeforeRequest = true;
           continue;
         }
@@ -1882,9 +1743,7 @@ export class MainLoop {
       this.pendingToolCalls = new Set(calls.map((call) => call.call_id));
       // A provider may ignore tool_choice. Do not teach the next turn the
       // rejected prose again. Preserve normal completion, metering and nudges.
-      const discardRepair = !calls.length && !incomplete && (repairingTextOnly ||
-        (schemas.some(s => s.name === 'mc_do') && assistant.some(row =>
-          hasRole(row, 'assistant') && /^\[\[system\]\](?:\s|$)/iu.test(textOf(row).trim()))));
+      const discardRepair = !calls.length && !incomplete && (repairingTextOnly || this.guidance?.discard(assistant, schemas));
       if (discardRepair) log.warn('未送达的纠正回复或模拟系统通知未写入会话', { round });
       else for (const entry of assistant) session.append(entry);
       this.newInput.length = 0;
@@ -1901,13 +1760,13 @@ export class MainLoop {
       }
 
       if (calls.length === 0) {
-        if (!incomplete && round < caps.hard && schemas.some(s => s.name === 'mc_do' || s.name === 'avatar_voice')) {
-          const danmakuPrompt = this.buildPendingDanmakuNudge(outbound, schemas, usedDanmakuNudge, round, caps.hard);
-          if (danmakuPrompt) {
-            usedDanmakuNudge = true;
-            log.warn('直播间弹幕尚未收到口播回应，注入一次提醒轮', { round });
-            noteRound('danmaku-reply-nudge', { round });
-            repairContext = message('developer', danmakuPrompt, { ephemeral: true });
+        if (!incomplete && round < caps.hard) {
+          const replyNudge = this.guidance?.pendingReply(outbound, schemas, usedReplyNudge, round, caps.hard);
+          if (replyNudge) {
+            usedReplyNudge = true;
+            log.warn(replyNudge.warning, { round });
+            noteRound(replyNudge.event, { round });
+            repairContext = message('developer', replyNudge.prompt, { ephemeral: true });
             this.takeReadyBeforeRequest = true;
             continue;
           }
@@ -1959,12 +1818,12 @@ export class MainLoop {
           out = { text: UNKNOWN_TOOL };
           withAnchors({ call: call.call_id }, () => recordToolCall(this.d.toolLog, decl.id, call.name, null, Date.now(), out));
         } else {
+          const args = parseToolArgs(call.arguments);
           const eagerOut = eager?.take(call.call_id);
           if (eagerOut !== undefined) {
             out = await eagerOut;
             if (!this.active(generation)) return;
           } else {
-            const args = parseToolArgs(call.arguments);
             if (args === null) {
               out = { text: TOOL_FAILED_BAD_ARGS, failed: true };
               withAnchors({ call: call.call_id }, () =>
@@ -1973,16 +1832,7 @@ export class MainLoop {
               if (def.barrierAfter) barrierHit = true;
               continue;
             }
-            let effectiveArgs = args;
-            if (def.name === 'avatar_voice' && args.priority === undefined) {
-              const now = Date.now();
-              const hasUrgentContext = this.pendingDanmaku.some((d) => now - d.at <= 180_000)
-                || this.isInActiveEmergency(outbound.slice(-6).map((m) => textOf(m)).join('\n'));
-              const props = (def.parameters as { properties?: Record<string, unknown> } | undefined)?.properties;
-              if (hasUrgentContext && props && 'priority' in props) {
-                effectiveArgs = { ...args, priority: 'urgent' };
-              }
-            }
+            const effectiveArgs = this.guidance?.prepareArgs(def, args, outbound) ?? args;
             out = await runToolHandler(
               def, effectiveArgs, ctx, call.call_id, decl.id, log, this.d.toolLog,
               () => this.active(generation), this.worldToolOwners.get(def.name), flight.interrupt.signal, this.toolStarted,
@@ -2000,7 +1850,7 @@ export class MainLoop {
             ? JSON.stringify([def.name, id]) : undefined;
           const pending = keyFor(out.pendingEventKey);
           const repeat = keyFor(out.repeatReadKey);
-          const signature = singleRead && repeat ? JSON.stringify([def.name, parseToolArgs(call.arguments)]) : undefined;
+          const signature = singleRead && repeat ? JSON.stringify([def.name, args]) : undefined;
           const previousCount: number = priorRead && priorRead.signature === signature ? priorRead.count : 0;
           streak = signature ? { signature, name: def.name, count: previousCount + 1 } : undefined;
           if (singleRead && pending) {
@@ -2028,22 +1878,7 @@ export class MainLoop {
               out = { ...out, text: out.text + '\n[system] 后台任务仍在推进，可等待新事件，任务尚未完成。' };
             }
           } else if (out.failed) resetReads();
-          if (!out.failed && def.name === 'avatar_voice') {
-            const voiceArgs = parseToolArgs(call.arguments);
-            const spoken = typeof voiceArgs?.text === 'string' ? voiceArgs.text.trim() : '';
-            const skipped = /"accepted"\s*:\s*false|"status"\s*:\s*"skipped"/i.test(out.text);
-            if (spoken && !skipped) {
-              const now = Date.now();
-              this.recentSpokenVoices = this.recentSpokenVoices
-                .filter((v) => now - v.at <= 120_000)
-                .slice(-3);
-              this.recentSpokenVoices.push({ text: spoken, at: now });
-              this.pendingDanmaku = this.pendingDanmaku.filter(
-                (d) => now - d.at <= 180_000 && !d.reminded && !voiceAddressesDanmaku(spoken, d),
-              );
-            }
-          }
-          if (!out.failed && ['mc_do', 'mc_escape', 'mc_stop', 'mc_command', 'mc_chat', 'mc_review_view', 'avatar_voice', 'avatar_music', 'aigc_create', 'end_turn', 'call_deferred_tool'].includes(def.name)) {
+          if (!out.failed && this.guidance?.accepted(def, args, out.text)) {
             batchActionToolCalls++;
           }
         }
@@ -2091,14 +1926,14 @@ export class MainLoop {
         }
       }
 
-      // endsTurn 与自然结束使用同一出口；若刚有直播间弹幕且未在危机中，追加一次口播回应提醒。
+      // 工具主动结束与自然结束共用同一次提醒预算。
       if (turnEnded) {
-        const danmakuPrompt = this.buildPendingDanmakuNudge(outbound, schemas, usedDanmakuNudge, round, caps.hard);
-        if (danmakuPrompt) {
-          usedDanmakuNudge = true;
-          log.warn('直播间弹幕尚未收到口播回应，注入一次提醒轮', { round, afterEndTurn: true });
-          noteRound('danmaku-reply-nudge', { round, afterEndTurn: true });
-          repairContext = message('developer', danmakuPrompt, { ephemeral: true });
+        const replyNudge = this.guidance?.pendingReply(outbound, schemas, usedReplyNudge, round, caps.hard);
+        if (replyNudge) {
+          usedReplyNudge = true;
+          log.warn(replyNudge.warning, { round, afterEndTurn: true });
+          noteRound(replyNudge.event, { round, afterEndTurn: true });
+          repairContext = message('developer', replyNudge.prompt, { ephemeral: true });
           this.takeReadyBeforeRequest = true;
           continue;
         }
@@ -2373,7 +2208,7 @@ export class MainLoop {
     state.data.lastTruncateAt = nowIso(cfg.timezone);
     state.save();
     const summary = { beforeTokens: before, afterTokens: this.estTokens(), kept: newTail.length, dropped: Math.max(0, snapshot.length - newTail.length) };
-    this.handoffVoiceCarryPending = true;
+    this.handoffCarryPending = true;
     this.d.transcript?.boundary('handoff', summary);
     log.emit('info', '上下文交接完成', { event: 'handoff', data: summary });
   }

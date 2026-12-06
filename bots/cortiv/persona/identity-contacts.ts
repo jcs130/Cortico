@@ -14,6 +14,33 @@ const mcSource = (source: string) => ['minecraft', 'mymc', 'mc', 'mc-task-agent'
 const uuid = (value: string) => value.replaceAll('-', '').toLowerCase();
 
 interface Account { source: string; id: string; realm?: string }
+export interface HostFastChatContextRequest {
+  channel: 'public' | 'private' | 'nearby';
+  serverRealm: string;
+  worldKey: string | null;
+  connectionGeneration: number;
+  messages: ReadonlyArray<{
+    messageId: string;
+    speaker: string;
+    speakerUuid?: string;
+    displayName?: string;
+    verified: boolean;
+    address: 'self' | 'other' | 'none';
+    replyEligibility: 'eligible' | 'bystander' | 'ambiguous' | 'system';
+  }>;
+}
+
+export interface HostFastChatContact {
+  name?: string;
+  aliases?: string[];
+  confirmedAt: string;
+}
+
+export interface HostFastChatContext {
+  persona?: { version: string; summary: string } | null;
+  contacts?: Readonly<Record<string, HostFastChatContact>>;
+}
+
 interface IdentityLink {
   accounts: Account[];
   name?: string;
@@ -142,5 +169,32 @@ export class IdentityContacts {
     }
     const summary = this.describe(matches, links);
     return adapted && summary ? `当前发言账号「${accounts[1].id}」。${summary}` : summary;
+  }
+
+  /** Strict operator-verified lookup for one authenticated in-game speaker; returns null on ambiguity, missing UUID pin, or revocation. */
+  resolveVerifiedMinecraftContact(input: { account: string; uuid: string; realm: string }): HostFastChatContact | null {
+    if (!validToken(input.account) || !validToken(input.realm, 512) || !validToken(input.uuid, 36) || !/^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/iu.test(input.uuid) || /^0+$/u.test(uuid(input.uuid))) {
+      return null;
+    }
+    const accounts: Account[] = [
+      { source: 'minecraft', id: input.uuid, realm: input.realm },
+      { source: 'minecraft', id: input.account, realm: input.realm },
+    ];
+    const links = this.load();
+    const matches = links.filter(link => link.accounts.some(binding =>
+      accounts.some(account => sameAccount(binding, account))));
+    if (matches.length !== 1) return null;
+    const [link] = matches;
+    const pins = link.accounts.filter(a => mcSource(a.source) && a.realm === input.realm
+      && /^[0-9a-f]{32}$/u.test(uuid(a.id)));
+    if (!pins.length || !pins.some(pin => sameAccount(pin, accounts[0]))) return null;
+    if (link.accounts.some(account => links.some(other => other !== link
+      && other.accounts.some(candidate => sameAccount(account, candidate))))) return null;
+    if (!link.name && !link.aliases?.length) return null;
+    return {
+      ...(link.name ? { name: link.name } : {}),
+      ...(link.aliases?.length ? { aliases: [...link.aliases] } : {}),
+      confirmedAt: new Date(link.confirmedAt).toISOString(),
+    };
   }
 }

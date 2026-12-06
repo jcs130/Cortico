@@ -789,6 +789,8 @@ export interface WorldHost {
   llmStalls?(withinMs: number): Promise<number>;
   /** Persona 未实现、全局关闭或宿主未接入时为 undefined。 */
   cognition?: CognitionHost;
+  /** 可选：为 World 快速交流提供与主循环同源的人设摘要和经核验的联系人。 */
+  fastChatContext?(request: unknown): unknown;
   log: Logger;
 }
 
@@ -1056,7 +1058,20 @@ export type WorldLifecycleEvent =
  * Persona 定义上下文内容、session 和 Memory 操作。Core 在生命周期边界调用可选钩子。
  * 文本通过 CoreApi 的注入方法或有文本返回值的钩子提供；Core 不生成语义内容。
  */
+/** Optional per-loop policy. The engine owns scheduling and the persona interprets its channels. */
+export interface TurnGuidance {
+  delivered(events: readonly EventEnvelope[]): void;
+  carry(): string;
+  pendingReply(outbound: readonly ContextRecord[], schemas: readonly ToolSchema[], reminded: boolean, round: number, hardCap: number): { prompt: string; event: string; warning: string } | null;
+  repair(outbound: readonly ContextRecord[], assistant: readonly ContextRecord[], schemas: readonly ToolSchema[], actions: number): { prompt: string; details: Record<string, boolean> } | null;
+  discard(assistant: readonly ContextRecord[], schemas: readonly ToolSchema[]): boolean;
+  prepareArgs(def: ToolDef, args: Record<string, unknown>, outbound: readonly ContextRecord[]): Record<string, unknown>;
+  /** Return true if this receipt counts as an action for this batch. */
+  accepted(def: ToolDef, args: Record<string, unknown> | null, text: string): boolean;
+}
+
 export interface Persona {
+  createTurnGuidance?(): TurnGuidance;
   /** system 前缀的有序段；Core 按序拼接 text。 */
   systemSegments(ctx: SystemPrefixContext): Promise<PrefixSegment[]>;
   /** WebUI 预览使用的模板变量当前值；未实现时仅显示占位符声明。 */
@@ -1121,6 +1136,8 @@ export interface Persona {
    * 未实现时，WorldHost 不提供 cognition。
    */
   cognition?: PersonaCognition;
+  /** 可选：为 World 快速交流提供版本化短人设摘要与已核验联系人信息。 */
+  fastChatContext?(worldId: string, request: unknown): unknown;
   /**
    * Persona 的 WebUI 页面声明；Memory 和认知操作归此接口，跨组件部署操作归装配层。
    * 面板 id 在页内唯一、不带前缀；page id 由装配层生成。language 与 World.webUi 相同。

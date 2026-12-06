@@ -1,3 +1,4 @@
+import { LiveTurnGuidance } from './turn-guidance.ts';
 import { GenerationError } from 'cortico/core/generation.ts';
 import { message, type ContextRecord } from 'cortico/protocol/open-responses/context.ts';
 import { hasRole, textOf } from 'cortico/protocol/open-responses/context-helpers.ts';
@@ -46,7 +47,7 @@ import { AUTHOR_SELF, type WorkspaceGit } from '../../cormini/persona/workspaceG
 import { personaWebUiDecl } from './webUiSurface.ts';
 import { DEFAULT_REFLECTION_POLICY, PeriodicReflection, REFLECTION_SESSION, type ReflectionPolicy } from './periodicReflection.ts';
 import { VIEWERS_DIR, VIEWER_MEMORY_NOTE_FILE, viewerMemoryNote } from './viewers.ts';
-import { IdentityContacts } from './identity-contacts.ts';
+import { IdentityContacts, type HostFastChatContext, type HostFastChatContact, type HostFastChatContextRequest } from './identity-contacts.ts';
 
 export { HANDOFF_DIR, VIEWERS_DIR, VIEWER_MEMORY_NOTE_FILE, viewerMemoryNote };
 
@@ -514,6 +515,54 @@ export class CortiV extends Cormini {
     for (const [key, digest] of Object.entries(stored)) {
       if (typeof digest === 'string') this.recalledSummary.set(key, digest);
     }
+  }
+
+  createTurnGuidance() { return new LiveTurnGuidance(); }
+
+  /** Only read the short override or constitution. Building the full prefix also walks the workspace. */
+  fastChatPersonaSummary(): { version: string; summary: string } | null {
+    const readOptional = (file: string): string => {
+      try { return readTextFile(file).trim(); } catch { return ''; }
+    };
+    const explicit = readOptional(join(this.memoryDir, 'FAST_CHAT_PERSONA.md'));
+    const raw = explicit || readOptional(join(this.memoryDir, 'CONSTITUTION.md'));
+    const clean = raw
+      .replace(/^={3,}.*={3,}$/gmu, ' ')
+      .replace(/^#+\s*/gmu, '')
+      .replace(/\s+/gu, ' ')
+      .trim();
+    if (!clean) return null;
+    const short = clean.slice(0, 239).replace(/[\uD800-\uDBFF]$/u, '');
+    const summary = clean.length > 240 ? `${short}…` : clean;
+    const version = createHash('sha256').update(summary).digest('hex').slice(0, 12);
+    return { version, summary };
+  }
+
+  /** Bounded host-owned persona summary and per-message verified contacts for fast game chat. */
+  fastChatContext(worldId: string, raw: unknown): HostFastChatContext | null {
+    if (worldId !== 'mc-task-agent' && worldId !== 'minecraft') return null;
+    const request = raw as HostFastChatContextRequest | null;
+    if (!Array.isArray(request?.messages)) return null;
+    const persona = this.fastChatPersonaSummary();
+    const contacts: Record<string, HostFastChatContact> = Object.create(null);
+    const seen = new Set<string>();
+    for (const msg of request.messages) {
+      if (!msg || typeof msg.messageId !== 'string' || !msg.messageId) continue;
+      if (seen.has(msg.messageId)) {
+        delete contacts[msg.messageId];
+        continue;
+      }
+      seen.add(msg.messageId);
+      if (msg.verified !== true || !msg.speakerUuid || msg.replyEligibility !== 'eligible'
+        || (msg.address !== 'self' && msg.address !== 'none')) continue;
+      const contact = this.identityContacts.resolveVerifiedMinecraftContact({
+        account: msg.speaker,
+        uuid: msg.speakerUuid,
+        realm: request.serverRealm,
+      });
+      if (contact) contacts[msg.messageId] = contact;
+    }
+    return { persona, contacts };
   }
 
   /** World 提供 brief 与工具；Persona 提供上下文、工作区和执行预算。开关关闭时 World 的 cognition 句柄不可用。 */
