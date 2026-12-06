@@ -778,6 +778,8 @@ export interface WorldHost {
   llmStalls?(withinMs: number): Promise<number>;
   /** Persona 未实现、全局关闭或宿主未接入时为 undefined。 */
   cognition?: CognitionHost;
+  /** 可选：为 World 快速交流提供与主循环同源的人设摘要和经核验的联系人。 */
+  fastChatContext?(request: unknown): unknown;
   log: Logger;
 }
 
@@ -1110,6 +1112,8 @@ export interface Persona {
    * 未实现时，WorldHost 不提供 cognition。
    */
   cognition?: PersonaCognition;
+  /** 可选：为 World 快速交流提供版本化短人设摘要与已核验联系人信息。 */
+  fastChatContext?(worldId: string, request: unknown): unknown;
   /**
    * Persona 的 WebUI 页面声明；Memory 和认知操作归此接口，跨组件部署操作归装配层。
    * 面板 id 在页内唯一、不带前缀；page id 由装配层生成。language 与 World.webUi 相同。
