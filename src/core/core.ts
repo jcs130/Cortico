@@ -616,8 +616,8 @@ export class Core<C extends CoreConfig = CoreConfig> {
         return lease.active ? self.makeCognition(mod, () => lease.active) : undefined;
       },
       ...(this.persona.fastChatContext ? {
-        fastChatContext: (request: import('./types.ts').HostFastChatContextRequest) =>
-          lease.active ? self.persona.fastChatContext!(request) : null,
+        fastChatContext: (request: unknown) =>
+          lease.active ? self.persona.fastChatContext!(mod.id, request) : null,
       } : {}),
       log: this.runlog.logger(`worlds.${mod.id}`),
     };
