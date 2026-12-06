@@ -716,6 +716,34 @@ export interface CognitionContext {
   running: number;
 }
 
+export interface HostFastChatContextRequest {
+  channel: 'public' | 'private' | 'nearby';
+  serverRealm: string;
+  worldKey: string | null;
+  connectionGeneration: number;
+  messages: ReadonlyArray<{
+    messageId: string;
+    speaker: string;
+    speakerUuid?: string;
+    displayName?: string;
+    verified: boolean;
+    address: 'self' | 'other' | 'none';
+    replyEligibility: 'eligible' | 'bystander' | 'ambiguous' | 'system';
+  }>;
+}
+
+export interface HostFastChatContact {
+  name?: string;
+  aliases?: string[];
+  confirmedAt: string;
+  reference: string;
+}
+
+export interface HostFastChatContext {
+  persona?: { version: string; summary: string } | null;
+  contacts?: Readonly<Record<string, HostFastChatContact>>;
+}
+
 /** Persona 的认知实现；未提供时 WorldHost 不提供 cognition。 */
 export interface PersonaCognition {
   /** 每次读取 WorldHost.cognition 时查询；false 时返回 undefined，缺省为启用。 */
@@ -789,6 +817,8 @@ export interface WorldHost {
   llmStalls?(withinMs: number): Promise<number>;
   /** Persona 未实现、全局关闭或宿主未接入时为 undefined。 */
   cognition?: CognitionHost;
+  /** 可选：为 World 快速交流提供与主循环同源的人设摘要和经核验的联系人。 */
+  fastChatContext?(request: HostFastChatContextRequest): HostFastChatContext | null | Promise<HostFastChatContext | null>;
   log: Logger;
 }
 
@@ -1121,6 +1151,8 @@ export interface Persona {
    * 未实现时，WorldHost 不提供 cognition。
    */
   cognition?: PersonaCognition;
+  /** 可选：为 World 快速交流提供版本化短人设摘要与已核验联系人信息。 */
+  fastChatContext?(request: HostFastChatContextRequest): HostFastChatContext | null | Promise<HostFastChatContext | null>;
   /**
    * Persona 的 WebUI 页面声明；Memory 和认知操作归此接口，跨组件部署操作归装配层。
    * 面板 id 在页内唯一、不带前缀；page id 由装配层生成。language 与 World.webUi 相同。

@@ -14,6 +14,12 @@ const mcSource = (source: string) => ['minecraft', 'mymc', 'mc', 'mc-task-agent'
 const uuid = (value: string) => value.replaceAll('-', '').toLowerCase();
 
 interface Account { source: string; id: string; realm?: string }
+export interface VerifiedMinecraftContact {
+  name?: string;
+  aliases?: string[];
+  confirmedAt: string;
+  reference: string;
+}
 interface IdentityLink {
   accounts: Account[];
   name?: string;
@@ -142,5 +148,33 @@ export class IdentityContacts {
     }
     const summary = this.describe(matches, links);
     return adapted && summary ? `当前发言账号「${accounts[1].id}」。${summary}` : summary;
+  }
+
+  /** Strict operator-verified lookup for one authenticated in-game speaker; returns null on ambiguity, missing UUID pin, or revocation. */
+  resolveVerifiedMinecraftContact(input: { account: string; uuid: string; realm: string }): VerifiedMinecraftContact | null {
+    if (!validToken(input.account) || !validToken(input.realm, 512) || !/^[0-9a-f]{32}$/u.test(uuid(input.uuid))) {
+      return null;
+    }
+    const accounts: Account[] = [
+      { source: 'minecraft', id: input.uuid, realm: input.realm },
+      { source: 'minecraft', id: input.account, realm: input.realm },
+    ];
+    const links = this.load();
+    const matches = links.filter(link => link.accounts.some(binding =>
+      accounts.some(account => sameAccount(binding, account))));
+    if (matches.length !== 1) return null;
+    const [link] = matches;
+    const pins = link.accounts.filter(a => mcSource(a.source) && a.realm === input.realm
+      && /^[0-9a-f]{32}$/u.test(uuid(a.id)));
+    if (!pins.length || !pins.some(pin => sameAccount(pin, accounts[0]))) return null;
+    if (link.accounts.some(account => links.some(other => other !== link
+      && other.accounts.some(candidate => sameAccount(account, candidate))))) return null;
+    if (!link.name && !link.aliases?.length) return null;
+    return {
+      ...(link.name ? { name: link.name } : {}),
+      ...(link.aliases?.length ? { aliases: [...link.aliases] } : {}),
+      confirmedAt: new Date(link.confirmedAt).toISOString(),
+      reference: link.evidence.reference,
+    };
   }
 }

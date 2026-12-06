@@ -32,6 +32,9 @@ import type {
   CognitionResult,
   ContextHandoffResult,
   EventEnvelope,
+  HostFastChatContact,
+  HostFastChatContext,
+  HostFastChatContextRequest,
   PersonaCognition,
   PersonaWebUiDecl,
   SessionDecl,
@@ -514,6 +517,41 @@ export class CortiV extends Cormini {
     for (const [key, digest] of Object.entries(stored)) {
       if (typeof digest === 'string') this.recalledSummary.set(key, digest);
     }
+  }
+
+  /** From the same workspace persona source as the main loop, derive a versioned 150-250 char summary for fast replies. */
+  fastChatPersonaSummary(): { version: string; summary: string } | null {
+    const readOptional = (file: string): string => {
+      try { return readTextFile(file).trim(); } catch { return ''; }
+    };
+    const explicit = readOptional(join(this.memoryDir, 'FAST_CHAT_PERSONA.md'));
+    const vars = this.promptVarValues();
+    const raw = explicit || [vars['persona.orientation'], vars['persona.constitution']].filter(Boolean).join('\n');
+    const clean = raw
+      .replace(/^={3,}.*={3,}$/gmu, ' ')
+      .replace(/^#+\s*/gmu, '')
+      .replace(/\s+/gu, ' ')
+      .trim();
+    if (!clean) return null;
+    const summary = clean.length > 240 ? `${clean.slice(0, 237)}…` : clean;
+    const version = createHash('sha256').update(summary).digest('hex').slice(0, 12);
+    return { version, summary };
+  }
+
+  /** Bounded host-owned persona summary and per-message verified contacts for fast game chat. */
+  fastChatContext(request: HostFastChatContextRequest): HostFastChatContext {
+    const persona = this.fastChatPersonaSummary();
+    const contacts: Record<string, HostFastChatContact> = {};
+    for (const msg of request.messages) {
+      if (!msg.verified || !msg.speakerUuid || msg.replyEligibility === 'bystander') continue;
+      const contact = this.identityContacts.resolveVerifiedMinecraftContact({
+        account: msg.speaker,
+        uuid: msg.speakerUuid,
+        realm: request.serverRealm,
+      });
+      if (contact) contacts[msg.messageId] = contact;
+    }
+    return { persona, contacts };
   }
 
   /** World 提供 brief 与工具；Persona 提供上下文、工作区和执行预算。开关关闭时 World 的 cognition 句柄不可用。 */
