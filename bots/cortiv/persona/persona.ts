@@ -1,3 +1,4 @@
+import { LiveTurnGuidance } from './turn-guidance.ts';
 import { GenerationError } from 'cortico/core/generation.ts';
 import { message, type ContextRecord } from 'cortico/protocol/open-responses/context.ts';
 import { hasRole, textOf } from 'cortico/protocol/open-responses/context-helpers.ts';
@@ -515,6 +516,8 @@ export class CortiV extends Cormini {
       if (typeof digest === 'string') this.recalledSummary.set(key, digest);
     }
   }
+
+  createTurnGuidance() { return new LiveTurnGuidance(); }
 
   /** Only read the short override or constitution. Building the full prefix also walks the workspace. */
   fastChatPersonaSummary(): { version: string; summary: string } | null {
