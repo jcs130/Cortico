@@ -1464,6 +1464,10 @@ export class CortiV extends Cormini {
         const { maxTranscriptChars } = this.dreamPolicy();
         const transcript = this.renderCooldownArchives(pending.archives, maxTranscriptChars);
         if (!transcript.trim()) return;
+        this.core.log.info('冷却积压后台整理已触发', {
+          event: 'dream-cooldown-flush',
+          data: { archiveCount: pending.archives.length, archives: pending.archives },
+        });
         await this.runDreamTranscript(pending.source, transcript, generation);
         this.dreamUnfinished = false;
       } catch (err) {
@@ -1747,8 +1751,9 @@ export class CortiV extends Cormini {
         '7. 游戏长期记忆整理与订正（mc_memory）：',
         '   先用 mc_memory {"action":"search"} 检索与本次交接人物、坐标、装备、方法或纠错相关的记忆条目：',
         '   - 若确认了持久且高价值的新事实（重要建筑/坐标、强力装备来源、验证有效的方法、重要玩家关系或教训），整理成简洁准确的条目用 remember 或 revise 写入，并核对 dimension 字段与当前实际世界一致（如 minecraft:world_new）；',
-        '   - 若发现旧条目内容过时、与本轮回执或玩家纠错冲突、或存在多条高度重复的碎片，先 get 拿到 latestRevision 再用 revise 合并修订；',
-        '   - 若发现无长期价值的过程流水（例如“挖隧道若干格无发现”“正在赶路回家”）占用了条目数，用 archive 清理归档；',
+        '   - 修订（revise）或归档（archive）前务必先通过 search 或 get 拿到该条目的最新 revision（写作 expectedRevision:<数字>）：',
+        '     * revise 必须传完整字段：action:"revise", id, expectedRevision, kind, source, summary（含 coords/dimension 时一并补齐），不得省略 kind/source 否则会报 INCOMPLETE_MEMORY_REVISION；',
+        '     * archive 清理无长期价值的过程流水（例如“挖隧道若干格无发现”“正在赶路回家”）时必须带 expectedRevision 与 reason：{"action":"archive","id":"...","expectedRevision":1,"reason":"过程流水无长期价值"}；',
         '   - 严格依据本快照里的真实回执与对话订正，绝不凭空编造未核实的游戏事实。',
       );
     }

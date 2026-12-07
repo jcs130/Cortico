@@ -648,4 +648,25 @@ describe('renderHandoffNote', () => {
       '待完成 mc_goal {"action":"get"} -> (还没回来)',
     ]);
   });
+
+  it('preserves recent accepted outbound speech in state card across handoff boundaries and omits skipped calls', () => {
+    const t0 = '2026-12-07T21:29:00+08:00';
+    const t1 = '2026-12-07T21:30:05+08:00';
+    const snapshot = [
+      call('s1', 'avatar_voice', JSON.stringify({ action: 'speak', text: '钻石镐还在包里呢，放心！' }), { ts: t0 }),
+      result('s1', JSON.stringify({ id: 'a1', status: 'queued', accepted: true })),
+      call('s2', 'avatar_voice', JSON.stringify({ action: 'speak', text: '被节流跳过的台词' }), { ts: t1 }),
+      result('s2', JSON.stringify({ accepted: false, status: 'skipped', reason: 'speech_pacing' })),
+    ];
+    const delivery = renderHandoffDelivery(snapshot, {
+      speechTools: new Set([...speech, 'avatar_voice']),
+      now,
+      splitAtMs: Date.parse(t1),
+      budgetTokens: 1200,
+    });
+    expect(delivery.stateCard.recentSpeech).toEqual(['[21:29] 钻石镐还在包里呢，放心！']);
+    expect(delivery.cardText).toContain('近期已播台词');
+    expect(delivery.cardText).toContain('钻石镐还在包里呢');
+    expect(delivery.cardText).not.toContain('被节流跳过的台词');
+  });
 });

@@ -81,6 +81,7 @@ export interface HandoffStateCard {
   receipts: string[];
   blockers: string[];
   pending: string[];
+  recentSpeech?: string[];
 }
 
 export interface HandoffDelivery {
@@ -403,7 +404,42 @@ const BLOCKER_TEXT_RE = /(?:失败|拒绝|未通过|超时|卡住|blocked|failed
 const PENDING_TEXT_RE = /(?:还没回来|等待播放|已受理|尚未播放)/u;
 const INCOMING_REQUEST_RE = /^\[(?:弹幕|私聊|MC 私聊|console|whisper)[^\]]*\]/u;
 
-function cardFromEntries(entries: readonly Entry[], speechTools: ReadonlySet<string>): HandoffStateCard {
+const SPEECH_REJECTED_RE = /"(?:accepted|ok)"\s*:\s*false|"(?:status|reason)"\s*:\s*"(?:skipped|rejected|failed)"|\[(?:失败|拒绝)\]/iu;
+
+function extractRecentAcceptedSpeech(snapshot: readonly ContextRecord[], speechTools: ReadonlySet<string>): string[] {
+  if (speechTools.size === 0) return [];
+  const results = new Map<string, string>();
+  for (const m of snapshot) {
+    if (m.item.type === 'function_call_output') results.set(m.item.call_id, textOf(m));
+  }
+  const picked: string[] = [];
+  let chars = 0;
+  for (let i = snapshot.length - 1; i >= 0 && picked.length < 5; i--) {
+    const m = snapshot[i]!;
+    if (m.item.type !== 'function_call' || !speechTools.has(m.item.name)) continue;
+    const out = results.get(m.item.call_id);
+    if (out === undefined || SPEECH_REJECTED_RE.test(out)) continue;
+    let spoken = '';
+    try {
+      const parsed = JSON.parse(m.item.arguments) as Record<string, unknown>;
+      if (typeof parsed.action === 'string' && parsed.action !== 'speak') continue;
+      if (typeof parsed.text === 'string') spoken = parsed.text.trim();
+    } catch {
+      spoken = m.item.arguments.trim();
+    }
+    if (!spoken) continue;
+    const clock = minuteOf(m.context.ts);
+    const preview = oneLinePreview(spoken, 72);
+    const line = clock ? `[${clock}] ${preview}` : preview;
+    if (picked.includes(line)) continue;
+    if (chars + line.length > 350 && picked.length > 0) break;
+    picked.push(line);
+    chars += line.length;
+  }
+  return picked.reverse();
+}
+
+function cardFromEntries(entries: readonly Entry[], speechTools: ReadonlySet<string>, recentSpeech: string[] = []): HandoffStateCard {
   let goal: string | undefined;
   const receipts: string[] = [];
   const blockers: string[] = [];
@@ -446,12 +482,14 @@ function cardFromEntries(entries: readonly Entry[], speechTools: ReadonlySet<str
     receipts: receipts.reverse(),
     blockers: blockers.reverse(),
     pending: pending.reverse(),
+    ...(recentSpeech.length > 0 ? { recentSpeech } : {}),
   };
 }
 
 export function extractHandoffStateCard(snapshot: readonly ContextRecord[], opts: HandoffNoteOptions): HandoffStateCard {
   const { entries } = collectHandoffEntries(snapshot, opts);
-  return cardFromEntries(entries, opts.speechTools);
+  const recentSpeech = extractRecentAcceptedSpeech(snapshot, opts.speechTools);
+  return cardFromEntries(entries, opts.speechTools, recentSpeech);
 }
 
 function renderStateCardText(card: HandoffStateCard, archive?: HandoffArchiveRef): string {
@@ -460,6 +498,7 @@ function renderStateCardText(card: HandoffStateCard, archive?: HandoffArchiveRef
   if (card.receipts.length > 0) lines.push(`- 最近工具回执: ${card.receipts.join(' | ')}`);
   if (card.blockers.length > 0) lines.push(`- 卡点与恢复线索: ${card.blockers.join(' | ')}`);
   if (card.pending.length > 0) lines.push(`- 未完成线索/最近请求: ${card.pending.join(' | ')}`);
+  if (card.recentSpeech && card.recentSpeech.length > 0) lines.push(`- 近期已播台词(勿重复): ${card.recentSpeech.join(' | ')}`);
   if (archive) lines.splice(1, 0, `- 原文索引: ${archive.path} (version=${archive.version})`);
   return `${lines.join('\n')}\n`;
 }
@@ -488,8 +527,11 @@ export function renderHandoffDelivery(
   archive?: HandoffArchiveRef,
 ): HandoffDelivery {
   const prepared = collectHandoffEntries(snapshot, opts);
-  const stateCard = cardFromEntries(prepared.entries, opts.speechTools);
-  const hasCardContent = Boolean(stateCard.goal || stateCard.receipts.length || stateCard.blockers.length || stateCard.pending.length);
+  const recentSpeech = extractRecentAcceptedSpeech(snapshot, opts.speechTools);
+  const stateCard = cardFromEntries(prepared.entries, opts.speechTools, recentSpeech);
+  const hasCardContent = Boolean(
+    stateCard.goal || stateCard.receipts.length || stateCard.blockers.length || stateCard.pending.length || stateCard.recentSpeech?.length,
+  );
   const deliveryBudget = Math.max(0, opts.budgetTokens ?? HANDOFF_DELIVERY_TOKENS);
   const cardText = hasCardContent || archive
     ? clipHandoffText(renderStateCardText(stateCard, archive), deliveryBudget)

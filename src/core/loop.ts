@@ -1407,6 +1407,7 @@ export class MainLoop {
     const readCounts = new Map<string, number>();
     const pendingJobs = new Set<string>();
     let remindRead = false;
+    let unchangedReadBurst = 0;
     // The body can move between identical follow-camera reads. Compare the
     // request as well as the observed scope, without suppressing fresh data.
     let streak: { signature: string; name: string; count: number } | undefined;
@@ -1454,7 +1455,10 @@ export class MainLoop {
         const carry = this.guidance?.carry();
         if (carry) outbound.push(message('developer', carry, { ephemeral: true }));
       }
-      if (pollEpoch !== this.deliveryEpoch || repairContext) streak = undefined;
+      if (pollEpoch !== this.deliveryEpoch || repairContext) {
+        streak = undefined;
+        unchangedReadBurst = 0;
+      }
       // After a fourth consecutive identical opted-in read despite feedback,
       // offer alternatives for exactly one decision. Never change the registry,
       // drop the fourth measurement, manufacture progress or end a turn here.
@@ -1467,6 +1471,9 @@ export class MainLoop {
           rotateRead + ' 只在这一次选择中暂不列出，下一次恢复。', { ephemeral: true }));
         log.info('重复读取后临时提供其他选择', { event: 'repeat-read-rotation', tool: rotateRead, round });
         streak = undefined;
+      } else if (unchangedReadBurst >= 3) {
+        outbound.push(message('developer', '本轮已连续多次查询未变化的环境或运行中队列，勿继续刷 mc_observe/mc_queue；有确定目标请直接 mc_do，已在跑或无事请调 end_turn 等事件。', { ephemeral: true }));
+        unchangedReadBurst = 0;
       } else if ((remindRead || streak?.count === 3) && pollEpoch === this.deliveryEpoch && !repairContext) {
         outbound.push(message('developer', '本轮已多次读取相同或相近的范围。请根据最新结果决定下一步。仍缺证据时只查缺项，遮挡请换观察位置。若只是在等后台结果，可结束本轮。', { ephemeral: true }));
       }
@@ -1960,6 +1967,12 @@ export class MainLoop {
 
       // soft 大于 hard 时永远到不了，等于 hard 时提示只进最后一条回执、没有下一轮照着收尾;两种都提前到 hard 的前一轮。
       const receiptTexts = results.map(textOf);
+      const isNoopMcPoll = calls.length > 0 && calls.every((c, idx) => {
+        if (!['mc_observe', 'mymc_observe', 'mc_queue', 'mymc_queue'].includes(c.name)) return false;
+        const txt = receiptTexts[idx] ?? '';
+        return txt.includes('"status":"unchanged"') || txt.includes('"status":"throttled"') || txt.includes('正在做任务');
+      });
+      unchangedReadBurst = isNoopMcPoll ? unchangedReadBurst + 1 : 0;
       if (results.length > 0) {
         const hint = round === Math.min(caps.soft, caps.hard - 1) ? caps.softHint?.()
           : round >= caps.hard && !turnEnded ? caps.hardHint?.()

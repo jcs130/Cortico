@@ -63,10 +63,10 @@ const MC_LIVE_CORE_TOOLS: readonly string[] = [
   'mc_escape',
   'mc_memory',
   'mc_options',
+  'mc_map',
   'mc_view_map',
   'mc_chat',
   'mc_command',
-  'mc_help',
   'mc_tool_help',
   'mymc_do',
   'mymc_observe',
@@ -77,15 +77,14 @@ const MC_LIVE_CORE_TOOLS: readonly string[] = [
   'mymc_escape',
   'mymc_memory',
   'mymc_options',
+  'mymc_map',
   'mymc_view_map',
   'mymc_chat',
   'mymc_command',
-  'mymc_help',
   'mymc_tool_help',
   'avatar_voice',
   'recall_viewer',
   'read_file',
-  'append_file',
   'end_turn',
 ];
 
@@ -147,7 +146,7 @@ const MC_BUILDING_TOOLS = new Set([
 const MC_VOICE_TOOLS = new Set(['mc_svc', 'mc_voice', 'mymc_svc', 'mymc_voice']);
 
 const WORKSPACE_EXTRA_TOOLS = new Set([
-  'write_file', 'edit_file', 'delete_file', 'move_file',
+  'write_file', 'edit_file', 'append_file', 'delete_file', 'move_file',
   'list_files', 'glob_files', 'grep_files', 'save_blob',
   'git_log', 'git_show',
 ]);

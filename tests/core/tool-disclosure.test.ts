@@ -100,17 +100,22 @@ describe('Tool Disclosure · 渐进式工具披露与场景路由', () => {
       heavyTool('mc_do'),
       heavyTool('mc_observe', ['read']),
       heavyTool('mc_review_view', ['read']),
+      heavyTool('mc_map'),
+      heavyTool('mc_help', ['read']),
       heavyTool('mc_blueprint'),
       heavyTool('mc_goal'),
       heavyTool('avatar_voice', ['speak']),
       heavyTool('avatar_music', ['speak']),
       heavyTool('write_file', ['write']),
+      heavyTool('append_file', ['write']),
       heavyTool('end_turn', ['flow']),
     ];
     const owners = new Map<string, string>([
       ['mc_do', 'mc-task-agent'],
       ['mc_observe', 'mc-task-agent'],
       ['mc_review_view', 'mc-task-agent'],
+      ['mc_map', 'mc-task-agent'],
+      ['mc_help', 'mc-task-agent'],
       ['mc_blueprint', 'mc-task-agent'],
       ['mc_goal', 'mc-task-agent'],
       ['avatar_voice', 'avatar-stage'],
@@ -119,8 +124,8 @@ describe('Tool Disclosure · 渐进式工具披露与场景路由', () => {
 
     const mcLive = partitionToolsForScene(tools, owners, new Set(['mc-task-agent', 'avatar-stage', 'aigc']), cfgAuto);
     expect(mcLive.scene).toBe('mc-live');
-    expect(mcLive.active.map((t) => t.name)).toEqual(['mc_do', 'mc_observe', 'mc_review_view', 'avatar_voice', 'end_turn']);
-    expect(mcLive.deferred.map((t) => t.name)).toEqual(['mc_blueprint', 'mc_goal', 'avatar_music', 'write_file']);
+    expect(mcLive.active.map((t) => t.name)).toEqual(['mc_do', 'mc_observe', 'mc_review_view', 'mc_map', 'avatar_voice', 'end_turn']);
+    expect(mcLive.deferred.map((t) => t.name)).toEqual(['mc_help', 'mc_blueprint', 'mc_goal', 'avatar_music', 'write_file', 'append_file']);
     expect(mcLive.packs.find((p) => p.id === 'stage-media')?.deferredWorlds).toContain('aigc');
 
     const cfgBuild = normalizeDisclosureConfig({ enabled: true, scene: 'mc-building' });
@@ -131,7 +136,7 @@ describe('Tool Disclosure · 渐进式工具披露与场景路由', () => {
 
     const chatOnly = partitionToolsForScene(tools, owners, new Set(['avatar-stage', 'bilibili']), cfgAuto);
     expect(chatOnly.scene).toBe('chat-stream');
-    expect(chatOnly.active.map((t) => t.name)).toEqual(['avatar_voice', 'avatar_music', 'end_turn']);
+    expect(chatOnly.active.map((t) => t.name)).toEqual(['avatar_voice', 'avatar_music', 'append_file', 'end_turn']);
   });
 
   it('未启用 disclosure 时完全保持原全量行为', async () => {

@@ -816,6 +816,8 @@ describe('CortiV 并行梦', () => {
     expect(forks).toHaveLength(1);
     expect(forks[0].provider).toBe('cormy-official-dream');
     expect(forks[0].messages[0]?.content).toContain('mc_memory');
+    expect(forks[0].messages[0]?.content).toContain('INCOMPLETE_MEMORY_REVISION');
+    expect(forks[0].messages[0]?.content).toContain('expectedRevision');
 
     // During 15-minute cooldown, handoffs are persisted without dropping or firing early
     vi.setSystemTime(t0 + 5 * 60_000);
