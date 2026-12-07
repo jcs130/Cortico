@@ -68,6 +68,14 @@ export const COGNITION = 'cognition';
 const COGNITION_ROUNDS = { soft: 6, hard: 8 };
 /** 整体超时预算为 15 分钟；工具循环与请求超时使用同一截止时刻。 */
 const COGNITION_TIMEOUT_MS = 15 * 60_000;
+const TASK_COGNITION_BRIEF_CHARS = 24_000;
+const TASK_COGNITION_SYSTEM = '只处理本次 World 提供的任务。用本轮提供的工具核对证据与交付结果。'
+  + '最终用简短文字说明已确认的结果、相关回执或产物编号，以及尚待核验的事项。';
+
+export interface CognitionPolicy {
+  contextMode?: 'inherit' | 'task';
+  provider?: string | null;
+}
 /**
  * 后台构思成品在她工作区里的落脚处。蓝图设计没有世界性(跨存档通用),
  * 所以留在 `minecraft/` 全局,不进 `worlds/<存档名>/`。与 MEMORY_NOTE 同一句约定。
@@ -415,6 +423,7 @@ export interface CortiVOptions extends CorminiOptions {
    * 关掉,下一次请求时 World host 上的句柄就不存在了。不给 = 恒开。
    */
   cognitionEnabled?: () => boolean;
+  cognitionPolicy?: () => Readonly<CognitionPolicy>;
   boundedContext?: boolean;
   dreamPolicy?: () => Readonly<DreamPolicy>;
   reflectionPolicy?: () => Readonly<ReflectionPolicy>;
@@ -458,12 +467,14 @@ export class CortiV extends Cormini {
   private commitChain: Promise<void> = Promise.resolve();
   /** 认知外包全局开关(现读);不给 = 恒开 */
   private readonly cognitionEnabled: () => boolean;
+  private readonly cognitionPolicy: () => Readonly<CognitionPolicy>;
   private readonly boundedContext: boolean;
 
   constructor(opts: CortiVOptions) {
     super(opts);
     this.identityContacts = new IdentityContacts(this.memoryDir);
     this.cognitionEnabled = opts.cognitionEnabled ?? ((): boolean => true);
+    this.cognitionPolicy = opts.cognitionPolicy ?? (() => ({}));
     this.dreamPolicy = opts.dreamPolicy ?? (() => DEFAULT_DREAM_POLICY);
     this.reflectionPolicy = opts.reflectionPolicy ?? (() => DEFAULT_REFLECTION_POLICY);
     this.reflection = new PeriodicReflection(this.reflectionPolicy, () => this.core);
@@ -638,6 +649,16 @@ export class CortiV extends Cormini {
   private async acceptCognition(req: CognitionRequest, ctx: CognitionContext): Promise<CognitionResult> {
     const core = this.core;
     if (!core) return { error: '后台思考现在接不上(Persona还没挂上 core),这次请托没受理' };
+    const { contextMode = 'inherit', provider: configuredProvider } = this.cognitionPolicy();
+    if (contextMode !== 'inherit' && contextMode !== 'task') return { error: '后台构思上下文模式应为 inherit 或 task。' };
+    if (configuredProvider != null && typeof configuredProvider !== 'string') return { error: '后台构思端点应填写端点实例名。' };
+    const provider = configuredProvider?.trim() || undefined;
+    const taskMode = contextMode === 'task';
+    if (provider && !taskMode) return { error: '独立构思端点需要 task 上下文模式。' };
+    const brief = req.brief.trim();
+    if (taskMode && brief.length > TASK_COGNITION_BRIEF_CHARS) {
+      return { error: `后台构思的任务说明最多 ${TASK_COGNITION_BRIEF_CHARS} 字符。请缩小任务范围。` };
+    }
     // running 含这一次:>1 就是上一件还没结束。同时看 fork 计数,别的 World 占着也算占着。
     const mine = ctx.running > 1;
     const others = core.sessionInfo(COGNITION).running > 0;
@@ -646,17 +667,19 @@ export class CortiV extends Cormini {
     // withDeadline 不取消 fork;到期后 fork 在下一个轮次边界收线。
     let timedOut = false;
     try {
-      const info = core.sessionInfo(MAIN);
-      const messages: ContextRecord[] = [
-        ...balancedSnapshot(info.snapshot ?? []),
+      const messages: ContextRecord[] = taskMode ? [
+        message('system', TASK_COGNITION_SYSTEM),
+        message('user', `[${ctx.worldId} 构思请求]\n${brief}`),
+      ] : [
+        ...balancedSnapshot(core.sessionInfo(MAIN).snapshot ?? []),
         message('user', this.cognitionFrame(req, ctx)),
       ];
       const text = await withDeadline(
         core.spawnFork({
           id: COGNITION,
+          ...(provider ? { provider } : {}),
           messages,
-          // World 点名的那几把在前(这次的正事),她自己的文件工具在后(顺手存分区)
-          tools: [...ctx.tools, ...this.tools()],
+          tools: taskMode ? [...ctx.tools] : [...ctx.tools, ...this.tools()],
           stopWhen: () => timedOut,
           capNote:
             `(没想完:这件事用满了 ${COGNITION_ROUNDS.hard} 轮工具循环被收线,` +
