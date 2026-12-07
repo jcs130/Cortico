@@ -19,8 +19,14 @@ import type {
 
 export const TOOL_CATALOG_NAME = 'tool_catalog';
 export const CALL_DEFERRED_TOOL_NAME = 'call_deferred_tool';
+export const SWITCH_SCENE_TOOL_NAME = 'switch_scene';
 
 export type ResolvedDisclosureScene = Exclude<ToolDisclosureScene, 'auto'>;
+
+export interface DisclosureSceneContext {
+  overrideScene?: ResolvedDisclosureScene | null;
+  worldHints?: ReadonlyMap<string, ResolvedDisclosureScene>;
+}
 
 export interface NormalizedDisclosureConfig {
   enabled: boolean;
@@ -42,6 +48,10 @@ export const DEFAULT_DISCLOSURE_CONFIG: Readonly<NormalizedDisclosureConfig> = {
 
 const MC_WORLD_IDS = new Set(['mc-task-agent', 'minecraft', 'mymc']);
 
+export function canSwitchDisclosureScene(cfg: NormalizedDisclosureConfig, visibleIds: ReadonlySet<string>): boolean {
+  return cfg.enabled && cfg.scene === 'auto' && [...visibleIds].some((id) => MC_WORLD_IDS.has(id));
+}
+
 /** 场景核心工具白名单（按实际已挂载工具取交集）。 */
 const MC_LIVE_CORE_TOOLS: readonly string[] = [
   'mc_do',
@@ -57,6 +67,7 @@ const MC_LIVE_CORE_TOOLS: readonly string[] = [
   'mc_chat',
   'mc_command',
   'mc_help',
+  'mc_tool_help',
   'mymc_do',
   'mymc_observe',
   'mymc_review_view',
@@ -70,6 +81,7 @@ const MC_LIVE_CORE_TOOLS: readonly string[] = [
   'mymc_chat',
   'mymc_command',
   'mymc_help',
+  'mymc_tool_help',
   'avatar_voice',
   'recall_viewer',
   'read_file',
@@ -84,6 +96,14 @@ const MC_BUILDING_EXTRA_TOOLS: readonly string[] = [
   'mc_analyze',
   'mc_review_view',
   'mc_map',
+  'mc_window',
+  'mymc_blueprint',
+  'mymc_blueprint_submit',
+  'mymc_check',
+  'mymc_analyze',
+  'mymc_review_view',
+  'mymc_map',
+  'mymc_window',
 ];
 
 const CHAT_STREAM_CORE_TOOLS: readonly string[] = [
@@ -116,8 +136,8 @@ const PACK_METADATA: Readonly<Record<string, { label: string; worlds?: readonly 
 };
 
 const MC_BUILDING_TOOLS = new Set([
-  'mc_blueprint', 'mc_blueprint_submit', 'mc_check', 'mc_analyze', 'mc_review_view', 'mc_map',
-  'mymc_blueprint', 'mymc_blueprint_submit', 'mymc_check', 'mymc_analyze', 'mymc_review_view', 'mymc_map',
+  'mc_blueprint', 'mc_blueprint_submit', 'mc_check', 'mc_analyze', 'mc_review_view', 'mc_map', 'mc_window',
+  'mymc_blueprint', 'mymc_blueprint_submit', 'mymc_check', 'mymc_analyze', 'mymc_review_view', 'mymc_map', 'mymc_window',
 ]);
 
 const MC_VOICE_TOOLS = new Set(['mc_svc', 'mc_voice', 'mymc_svc', 'mymc_voice']);
@@ -152,10 +172,19 @@ export function normalizeDisclosureConfig(raw?: Partial<ToolDisclosureConfig>): 
 export function resolveDisclosureScene(
   cfg: NormalizedDisclosureConfig,
   visibleWorldIds: ReadonlySet<string>,
+  context?: DisclosureSceneContext,
 ): ResolvedDisclosureScene {
   if (cfg.scene !== 'auto') return cfg.scene;
-  for (const id of visibleWorldIds) {
-    if (MC_WORLD_IDS.has(id)) return 'mc-live';
+  const hasMc = [...visibleWorldIds].some((id) => MC_WORLD_IDS.has(id));
+  const override = context?.overrideScene;
+  if (override && (hasMc || (override !== 'mc-live' && override !== 'mc-building'))) {
+    return override;
+  }
+  if (hasMc) {
+    if ([...visibleWorldIds].some((id) => MC_WORLD_IDS.has(id) && context?.worldHints?.get(id) === 'mc-building')) {
+      return 'mc-building';
+    }
+    return 'mc-live';
   }
   return 'chat-stream';
 }
@@ -217,7 +246,7 @@ function coreToolSetForScene(scene: ResolvedDisclosureScene, cfg: NormalizedDisc
   const set = new Set<string>(base);
   for (const name of cfg.alwaysActive) set.add(name);
   for (const name of cfg.alwaysDeferred) {
-    if (name !== 'end_turn' && name !== TOOL_CATALOG_NAME && name !== CALL_DEFERRED_TOOL_NAME) {
+    if (name !== 'end_turn' && name !== TOOL_CATALOG_NAME && name !== CALL_DEFERRED_TOOL_NAME && name !== SWITCH_SCENE_TOOL_NAME) {
       set.delete(name);
     }
   }
@@ -229,8 +258,9 @@ export function partitionToolsForScene(
   worldToolOwners: ReadonlyMap<string, string>,
   visibleWorldIds: ReadonlySet<string>,
   cfg: NormalizedDisclosureConfig,
+  context?: DisclosureSceneContext,
 ): PartitionedTools {
-  const scene = resolveDisclosureScene(cfg, visibleWorldIds);
+  const scene = resolveDisclosureScene(cfg, visibleWorldIds, context);
   const deferredWorldIds = resolveDeferredWorldIds(cfg, scene, visibleWorldIds);
   if (!cfg.enabled) {
     return { scene, active: [...allDefs], deferred: [], packs: [] };
@@ -240,7 +270,7 @@ export function partitionToolsForScene(
   const active: ToolDef[] = [];
   const deferred: ToolDef[] = [];
   for (const def of allDefs) {
-    if (def.name === TOOL_CATALOG_NAME || def.name === CALL_DEFERRED_TOOL_NAME) continue;
+    if (def.name === TOOL_CATALOG_NAME || def.name === CALL_DEFERRED_TOOL_NAME || def.name === SWITCH_SCENE_TOOL_NAME) continue;
     if (coreSet.has(def.name)) active.push(def);
     else deferred.push(def);
   }
@@ -306,12 +336,21 @@ export function splitWorldPrompts(
 }
 
 /** 拼入 system 末尾的极简按需工具索引（~450-550 字，稳定有序，不破坏 KV 缓存）。 */
-export function renderDisclosureIndex(partition: PartitionedTools): string {
-  if (partition.packs.length === 0) return '';
+export const DISCLOSURE_INDEX_START = '\n\n## 按需工具与场景手册（当前场景: ';
+
+export function renderDisclosureIndex(partition: PartitionedTools, hasSceneSwitch = false): string {
+  if (partition.packs.length === 0 && !hasSceneSwitch) return '';
   const lines = [
-    `\n\n## 按需工具与场景手册（当前场景: ${partition.scene}）`,
-    `高频工具已直接挂载。以下低频工具与环境手册按需加载：先用 \`${TOOL_CATALOG_NAME}\` 查参数或手册，再用 \`${CALL_DEFERRED_TOOL_NAME}\` 调用。`,
+    `${DISCLOSURE_INDEX_START}${partition.scene}）`,
   ];
+  if (partition.packs.length > 0) {
+    lines.push(`高频工具已直接挂载。以下低频工具与环境手册按需加载：先用 \`${TOOL_CATALOG_NAME}\` 查参数或手册，再用 \`${CALL_DEFERRED_TOOL_NAME}\` 调用。`);
+  }
+  if (hasSceneSwitch) {
+    lines.push(
+      `需要长期切换常用工具组（如建造时启用 mc_blueprint/mc_blueprint_submit/mc_check）时，可调 \`${SWITCH_SCENE_TOOL_NAME}\`（如 {"scene":"mc-building"}），下一轮自动切换。`,
+    );
+  }
   for (const pack of partition.packs) {
     const manualTag = pack.deferredWorlds.length > 0 ? `；含 ${pack.deferredWorlds.join('/')} 手册` : '';
     const toolList = pack.tools.length > 0 ? pack.tools.map((t) => t.name).join(', ') : '(仅场景手册)';
@@ -338,6 +377,10 @@ export interface DisclosureMetaToolDeps {
   getPartition: () => PartitionedTools;
   resolveWorldManual: (worldId: string) => Promise<string | null>;
   executeDeferred: (def: ToolDef, args: Record<string, unknown>, ctx: ToolCallContext) => Promise<ToolOutcome>;
+  switchScene?: (
+    scene: ToolDisclosureScene,
+    reason: string,
+  ) => ToolOutcome;
 }
 
 export function buildDisclosureMetaTools(deps: DisclosureMetaToolDeps): ToolDef[] {
@@ -492,7 +535,7 @@ export function buildDisclosureMetaTools(deps: DisclosureMetaToolDeps): ToolDef[
       if (!name) {
         return { text: `Missing required parameter "name". Check available tools with ${TOOL_CATALOG_NAME}.`, failed: true };
       }
-      if (name === TOOL_CATALOG_NAME || name === CALL_DEFERRED_TOOL_NAME) {
+      if (name === TOOL_CATALOG_NAME || name === CALL_DEFERRED_TOOL_NAME || name === SWITCH_SCENE_TOOL_NAME) {
         return { text: `Cannot call meta-tool "${name}" recursively via ${CALL_DEFERRED_TOOL_NAME}.`, failed: true };
       }
       const part = deps.getPartition();
@@ -525,5 +568,42 @@ export function buildDisclosureMetaTools(deps: DisclosureMetaToolDeps): ToolDef[
     },
   };
 
-  return [catalogTool, callDeferredTool];
+  const metaTools = deps.getPartition().packs.length > 0 ? [catalogTool, callDeferredTool] : [];
+  const { switchScene } = deps;
+  if (!switchScene) return metaTools;
+
+  const switchSceneTool: ToolDef = {
+    name: SWITCH_SCENE_TOOL_NAME,
+    description:
+      'Switch the active tool disclosure scene ("mc-building" promotes mc_blueprint/mc_blueprint_submit/mc_check to Layer 1; ' +
+      '"mc-live" focuses on exploration/survival; "chat-stream" focuses on livestream voice/chat; "auto" restores automatic routing). ' +
+      'The tool set changes at the next turn boundary.',
+    tags: ['flow'],
+    parameters: {
+      type: 'object',
+      properties: {
+        scene: {
+          type: 'string',
+          enum: ['auto', 'mc-live', 'mc-building', 'chat-stream'],
+          description: 'Target disclosure scene preset.',
+        },
+        reason: { type: 'string', description: 'Brief reason for switching scene.' },
+      },
+      required: ['scene'],
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const scene = args.scene;
+      if (scene !== 'auto' && scene !== 'mc-live' && scene !== 'mc-building' && scene !== 'chat-stream') {
+        return {
+          text: `Invalid scene "${String(scene)}". Expected one of: auto, mc-live, mc-building, chat-stream.`,
+          failed: true,
+        };
+      }
+      const reason = typeof args.reason === 'string' ? args.reason.trim() : '';
+      return switchScene(scene, reason);
+    },
+  };
+
+  return [...metaTools, switchSceneTool];
 }

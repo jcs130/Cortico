@@ -1011,6 +1011,8 @@ export interface World {
    * 网络检查须在 stop() 的既有期限内完成并缓存。label、detail 与 manualAction 按 `language` 给。
    */
   shutdownVerification?(language: Language): readonly ShutdownExternalCheck[];
+  /** Optional scene hint for progressive tool disclosure when `tools.disclosure.scene === "auto"`. */
+  disclosureSceneHint?(): Exclude<ToolDisclosureScene, 'auto'> | null | undefined;
 }
 
 /** text 按序拼入 system 前缀；title 仅用于显示。 */

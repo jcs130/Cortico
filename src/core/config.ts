@@ -97,6 +97,13 @@ export function coreConfigGroup(language: Language): ConfigGroup {
           'x-hot': true,
           description: t.logAreas.description,
         },
+        'tools.disclosure.scene': {
+          type: 'string',
+          title: t.disclosureScene.title,
+          enum: ['auto', 'mc-live', 'mc-building', 'chat-stream', 'custom'],
+          'x-hot': true,
+          description: t.disclosureScene.description,
+        },
       },
     },
   };
