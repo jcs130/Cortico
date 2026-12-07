@@ -646,7 +646,7 @@ describe('CortiV 并行梦', () => {
   let forks: ForkOptions[];
   let forkResult: () => Promise<string>;
   let references: Array<unknown>;
-  let dreamPolicy: { minIntervalMinutes: number | null; maxRounds: number; maxTranscriptChars: number };
+  let dreamPolicy: { provider?: string | null; minIntervalMinutes: number | null; maxRounds: number; maxTranscriptChars: number };
   let personaState: Record<string, unknown>;
 
   beforeEach(() => {
@@ -780,6 +780,73 @@ describe('CortiV 并行梦', () => {
         'append_file', 'delete_file', 'edit_file', 'git_log', 'git_show', 'glob_files', 'grep_files',
         'list_files', 'move_file', 'read_file', 'recall_viewer', 'save_blob', 'write_file',
       ]);
+  });
+
+  it('透传 dream.provider，仅向 dream 暴露 mc_memory，并在冷却期跨重连累积交接档案', async () => {
+    vi.useFakeTimers();
+    const mcMemory = { name: 'mc_memory', description: 'mem', parameters: { type: 'object', properties: {} }, tags: ['read', 'write'], handler: async () => 'ok' };
+    const mcDo = { name: 'mc_do', description: 'do', parameters: { type: 'object', properties: {} }, tags: ['act'], handler: async () => 'ok' };
+    const mcChat = { name: 'mc_chat', description: 'chat', parameters: { type: 'object', properties: {} }, tags: ['speak'], handler: async () => 'ok' };
+    const world = { id: 'mc-task-agent', tools: () => [mcMemory, mcDo, mcChat] };
+
+    dreamPolicy = { provider: 'cormy-official-dream', minIntervalMinutes: 15, maxRounds: 14, maxTranscriptChars: 120_000 };
+    const hosted = new CortiV({
+      memoryDir: dir,
+      context: NOTE_CONTEXT,
+      worlds: [world as never],
+      dreamPolicy: () => dreamPolicy,
+    });
+    hosted.attach(makeFakeHarnessApi({
+      personaState: () => personaState,
+      sessionInfo: sessionInfoOf(900),
+      spawnFork: async (opts) => { forks.push(opts); return '(nothing)'; },
+    }));
+    hosted.onOpening({ reason: 'new' });
+    hosted.startRhythm();
+
+    const dreamTools = hosted.declareSessions().find((d) => d.id === 'dream')!.tools().map((t) => t.name);
+    expect(dreamTools).toContain('mc_memory');
+    expect(dreamTools).not.toContain('mc_do');
+    expect(dreamTools).not.toContain('mc_chat');
+
+    const t0 = Date.parse('2026-12-07T10:00:00Z');
+    vi.setSystemTime(t0);
+    await hosted.onHandoff(records([{ role: 'user', content: '第一轮：发现银月清歌是下界合金头盔' }]), HANDOFF_CTX);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(forks).toHaveLength(1);
+    expect(forks[0].provider).toBe('cormy-official-dream');
+    expect(forks[0].messages[0]?.content).toContain('mc_memory');
+
+    // During 15-minute cooldown, handoffs are persisted without dropping or firing early
+    vi.setSystemTime(t0 + 5 * 60_000);
+    await hosted.onHandoff(records([{ role: 'user', content: '第二轮：扛枪提醒护甲来历' }]), HANDOFF_CTX);
+    expect(forks).toHaveLength(1);
+    expect(personaState['cortiv.pendingDreamCooldown']).toBeTruthy();
+
+    // Hot-restart preserves pending cooldown queue and delivers after remaining cooldown elapses
+    hosted.stopRhythm();
+    const restarted = new CortiV({
+      memoryDir: dir,
+      context: NOTE_CONTEXT,
+      worlds: [world as never],
+      dreamPolicy: () => dreamPolicy,
+    });
+    restarted.attach(makeFakeHarnessApi({
+      personaState: () => personaState,
+      sessionInfo: sessionInfoOf(900),
+      spawnFork: async (opts) => { forks.push(opts); return '(nothing)'; },
+    }));
+    restarted.onOpening({ reason: 'restarted' });
+    restarted.startRhythm();
+
+    await vi.advanceTimersByTimeAsync(9 * 60_000);
+    expect(forks).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    expect(forks).toHaveLength(2);
+    expect(forks[1].provider).toBe('cormy-official-dream');
+    expect(forks[1].messages.at(-1)?.content).toContain('扛枪提醒护甲来历');
+    expect(personaState['cortiv.pendingDreamCooldown']).toBeUndefined();
+    restarted.stopRhythm();
   });
 
   it('交回空尾并落盘、投递两段笔记:仅最近段保留台词与真实回执,梦仍读取原快照', async () => {

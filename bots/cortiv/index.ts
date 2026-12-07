@@ -101,17 +101,21 @@ export const CORTIV_DREAM_CONFIG_GROUP: ConfigGroup = {
     title: '交接后台整理',
     description: '调节可选的后台记忆整理。每次交接仍立即保存笔记并继续主会话。',
     properties: {
+      'dream.provider': {
+        type: 'string', nullable: true, 'x-hot': true, title: '后台整理专用模型端点',
+        description: '填写已有端点的实例名（推荐长上下文高思考模型）；留空沿用主对话端点。',
+      },
       'dream.minIntervalMinutes': {
         type: 'number', minimum: 0, maximum: 1440, nullable: true, 'x-hot': true,
         title: '起次间隔（分钟）',
         description: '按后台整理开始时间计算，0 为每次交接都整理，留空关闭后台整理。',
       },
       'dream.maxRounds': {
-        type: 'integer', minimum: 2, maximum: 20, 'x-hot': true, title: '整理轮数上限',
+        type: 'integer', minimum: 2, maximum: 24, 'x-hot': true, title: '整理轮数上限',
       },
       'dream.maxTranscriptChars': {
-        type: 'integer', minimum: 2000, maximum: 120000, 'x-hot': true, title: '交接记录字符上限',
-        description: '低于 120000 时优先保留近期内容，按实际时间顺序送达。',
+        type: 'integer', minimum: 2000, maximum: 240000, 'x-hot': true, title: '交接记录字符上限',
+        description: '低于 240000 时优先保留近期内容，按实际时间顺序送达。',
       },
     },
   },

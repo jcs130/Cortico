@@ -61,6 +61,9 @@ const DREAM_ROUNDS = 20;
 const DREAM_RETRY_MS = 30_000;
 const DREAM_BATCH_INTERVAL_MS = 10 * 60_000;
 const DREAM_BATCH_STATE = 'cortiv.pendingDreamBatch';
+const DREAM_COOLDOWN_STATE = 'cortiv.pendingDreamCooldown';
+const DREAM_COOLDOWN_MAX_ARCHIVES = 24;
+const DREAM_COOLDOWN_MIN_DELAY_MS = 5_000;
 /** 认知外包受理 session 声明 id(World 请托的后台构思) */
 export const COGNITION = 'cognition';
 /**
@@ -86,11 +89,13 @@ export const BLUEPRINT_DIR = 'minecraft/蓝图/';
 const DREAM_TRANSCRIPT_MAX_CHARS = 120_000;
 const DREAM_STARTED_STATE_KEY = 'cortiv.dreamLastStartedAt';
 export interface DreamPolicy {
+  provider?: string | null;
   minIntervalMinutes: number | null;
   maxRounds: number;
   maxTranscriptChars: number;
 }
 export const DEFAULT_DREAM_POLICY: Readonly<DreamPolicy> = {
+  provider: null,
   minIntervalMinutes: 0,
   maxRounds: DREAM_ROUNDS,
   maxTranscriptChars: DREAM_TRANSCRIPT_MAX_CHARS,
@@ -291,6 +296,10 @@ type DreamArchiveBatch = {
   count: number;
   source: DreamSource;
 };
+type PendingDreamCooldown = {
+  archives: string[];
+  source: DreamSource;
+};
 
 function mergeDreamSources(earliest: DreamSource, latest: DreamSource): DreamSource {
   return {
@@ -453,6 +462,8 @@ export class CortiV extends Cormini {
   private dreamRunning = false;
   private dreamPaused = false;
   private dreamTimer: ReturnType<typeof setTimeout> | undefined;
+  private dreamCooldownPending: PendingDreamCooldown | null = null;
+  private dreamCooldownTimer: ReturnType<typeof setTimeout> | undefined;
   private dreamBacklog = 0;
   private dreamLastStartedAt: number | null = null;
   private dreamAdmitted = false;
@@ -486,6 +497,7 @@ export class CortiV extends Cormini {
     super.startRhythm();
     this.dreamPaused = false;
     this.armDreamBatch();
+    this.armCooldownDream();
   }
 
   override stopRhythm(): void {
@@ -493,6 +505,8 @@ export class CortiV extends Cormini {
     this.dreamPaused = true;
     if (this.dreamTimer) clearTimeout(this.dreamTimer);
     this.dreamTimer = undefined;
+    if (this.dreamCooldownTimer) clearTimeout(this.dreamCooldownTimer);
+    this.dreamCooldownTimer = undefined;
   }
 
   /**
@@ -500,6 +514,7 @@ export class CortiV extends Cormini {
    */
   override onOpening(ctx: { reason: SessionOpeningReason }): void {
     if (this.boundedContext) this.openDreamBatch(ctx.reason);
+    this.openCooldownDream(ctx.reason);
     if (ctx.reason === 'restarted') {
       this.restoreRecalledSummary();
     } else {
@@ -617,8 +632,8 @@ export class CortiV extends Cormini {
         },
         persistent: false,
         receivesEvents: false,
-        // 只有工作区文件工具:梦整理记忆,不碰 IO
-        tools: () => this.tools(),
+        // 仅允许工作区文件工具与记忆整理工具 mc_memory，禁止任何游戏动作/发声等现场 IO
+        tools: () => this.dreamTools(),
       },
       {
         id: COGNITION,
@@ -737,6 +752,12 @@ export class CortiV extends Cormini {
       '这条后台线程与主意识是同一个“我”;不要把自己写成“她”、另一个人或旁白。',
       '**最后一段话会原样回给这个 World**,它是这次请托的返回值。',
     ].join('\n');
+  }
+
+  /** 梦专属工具面：工作区文件工具 + 仅记忆存储工具 mc_memory（绝不暴露行动/发言/观察等游戏 IO）。 */
+  private dreamTools(): ToolDef[] {
+    const memoryOnly = this.ioTools().filter((t) => t.name === 'mc_memory');
+    return [...this.tools(), ...memoryOnly];
   }
 
   /** 写类工具成功后尝试提交工作区；Git 失败不撤销文件写入。另提供版本历史与观众档案读取工具。 */
@@ -1266,6 +1287,9 @@ export class CortiV extends Cormini {
       event: 'dream-admission', data: { decision: admission, intervalMinutes: policy.minIntervalMinutes },
     });
     if (admission === 'scheduled') this.scheduleDream(snapshot);
+    else if (!archivedBatch && (admission === 'cooldown' || admission === 'busy') && this.lastHandoffFile) {
+      this.enqueueCooldownDream(snapshot, this.lastHandoffFile);
+    }
     if (archivedBatch && this.lastHandoffFile) this.enqueueDreamArchive(snapshot, this.lastHandoffFile);
     return result;
   }
@@ -1337,9 +1361,145 @@ export class CortiV extends Cormini {
         await this.dreamWithRetry(snapshot, generation);
       } finally {
         this.dreamBacklog--;
+        this.armCooldownDream();
       }
     };
     this.dreamChain = this.dreamChain.then(run, run);
+  }
+
+  private openCooldownDream(reason: SessionOpeningReason): void {
+    const core = this.core;
+    if (!core) return;
+    if (this.dreamCooldownTimer) clearTimeout(this.dreamCooldownTimer);
+    this.dreamCooldownTimer = undefined;
+    const state = core.personaState();
+    const raw = reason === 'restarted' ? state[DREAM_COOLDOWN_STATE] : undefined;
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)
+      && Array.isArray((raw as PendingDreamCooldown).archives)) {
+      const saved = raw as PendingDreamCooldown;
+      const archives = saved.archives.filter((item): item is string => typeof item === 'string' && item.length > 0);
+      this.dreamCooldownPending = archives.length > 0 ? { archives, source: saved.source } : null;
+    } else {
+      this.dreamCooldownPending = null;
+    }
+    if (reason === 'restarted') {
+      this.armCooldownDream();
+    } else if (DREAM_COOLDOWN_STATE in state) {
+      delete state[DREAM_COOLDOWN_STATE];
+      try { core.savePersonaState(); } catch { /* ignore cleanup write errors */ }
+    }
+  }
+
+  private saveCooldownDream(): void {
+    const core = this.core;
+    if (!core) return;
+    const state = core.personaState();
+    if (this.dreamCooldownPending && this.dreamCooldownPending.archives.length > 0) {
+      state[DREAM_COOLDOWN_STATE] = this.dreamCooldownPending;
+    } else {
+      delete state[DREAM_COOLDOWN_STATE];
+    }
+    try { core.savePersonaState(); }
+    catch (error) { core.log.warn('无法保存冷却期交接队列', { err: error }); }
+  }
+
+  private enqueueCooldownDream(snapshot: readonly ContextRecord[], archive: string): void {
+    const source = dreamSnapshotSource(snapshot);
+    const old = this.dreamCooldownPending;
+    const archives = old ? (old.archives.includes(archive) ? [...old.archives] : [...old.archives, archive]) : [archive];
+    const bounded = archives.length > DREAM_COOLDOWN_MAX_ARCHIVES
+      ? archives.slice(-DREAM_COOLDOWN_MAX_ARCHIVES) : archives;
+    this.dreamCooldownPending = {
+      archives: bounded,
+      source: old ? mergeDreamSources(old.source, source) : source,
+    };
+    this.saveCooldownDream();
+    this.armCooldownDream();
+  }
+
+  private takeCooldownDream(): PendingDreamCooldown | null {
+    const pending = this.dreamCooldownPending;
+    if (!pending) return null;
+    this.dreamCooldownPending = null;
+    this.saveCooldownDream();
+    return pending;
+  }
+
+  private armCooldownDream(): void {
+    if (this.dreamPaused || this.dreamCooldownTimer || !this.dreamCooldownPending || this.dreamBacklog > 0) return;
+    const minIntervalMinutes = this.dreamPolicy().minIntervalMinutes;
+    if (minIntervalMinutes === null || minIntervalMinutes <= 0) return;
+    const persisted = this.core?.personaState()[DREAM_STARTED_STATE_KEY];
+    const last = this.dreamLastStartedAt ?? (typeof persisted === 'number' && Number.isFinite(persisted) ? persisted : null);
+    const remaining = last === null ? 0 : last + minIntervalMinutes * 60_000 - Date.now();
+    const delayMs = Math.max(DREAM_COOLDOWN_MIN_DELAY_MS, remaining);
+    this.dreamCooldownTimer = setTimeout(() => {
+      this.dreamCooldownTimer = undefined;
+      void this.flushCooldownDream();
+    }, delayMs);
+    this.dreamCooldownTimer.unref();
+  }
+
+  private async flushCooldownDream(): Promise<void> {
+    if (!this.core || this.dreamPaused || !this.dreamCooldownPending || this.dreamBacklog > 0) return;
+    const minIntervalMinutes = this.dreamPolicy().minIntervalMinutes;
+    if (minIntervalMinutes === null || minIntervalMinutes <= 0) return;
+    const persisted = this.core.personaState()[DREAM_STARTED_STATE_KEY];
+    const last = this.dreamLastStartedAt ?? (typeof persisted === 'number' && Number.isFinite(persisted) ? persisted : null);
+    if (last !== null && Date.now() - last < minIntervalMinutes * 60_000) {
+      this.armCooldownDream();
+      return;
+    }
+    const pending = this.takeCooldownDream();
+    if (!pending || pending.archives.length === 0) return;
+    const generation = this.dreamGeneration;
+    this.dreamBacklog++;
+    const run = async (): Promise<void> => {
+      try {
+        if (!this.core || generation !== this.dreamGeneration) return;
+        this.dreamLastStartedAt = Date.now();
+        this.core.personaState()[DREAM_STARTED_STATE_KEY] = this.dreamLastStartedAt;
+        try { this.core.savePersonaState(); }
+        catch (error) { this.core.log.warn('无法保存后台整理节拍', { err: error }); }
+        const { maxTranscriptChars } = this.dreamPolicy();
+        const transcript = this.renderCooldownArchives(pending.archives, maxTranscriptChars);
+        if (!transcript.trim()) return;
+        await this.runDreamTranscript(pending.source, transcript, generation);
+        this.dreamUnfinished = false;
+      } catch (err) {
+        this.core?.log.warn('冷却积压梦整理失败', { err: String(err), archives: pending.archives });
+        this.dreamUnfinished = true;
+      } finally {
+        this.dreamBacklog--;
+        this.armCooldownDream();
+      }
+    };
+    this.dreamChain = this.dreamChain.then(run, run);
+  }
+
+  private renderCooldownArchives(archives: readonly string[], budgetChars: number): string {
+    if (budgetChars <= 0 || archives.length === 0) return '';
+    const sections: string[] = [];
+    let used = 0;
+    const heading = `以下为冷却期累积的 ${archives.length} 份历史交接档案（按时间正序，超出字符预算的更早档案保留在 handoffs/ 目录可按需查阅）：`;
+    // Walk newest->oldest so most recent accumulated archives always fit, then reverse back to chronological order.
+    for (let i = archives.length - 1; i >= 0; i--) {
+      const path = archives[i];
+      let text: string;
+      try {
+        text = readTextFile(this.memory.insideWorkspace(path)).trim();
+      } catch {
+        continue;
+      }
+      if (!text) continue;
+      const room = budgetChars - heading.length - 32 - used;
+      if (room <= 200) break;
+      const piece = `[${path}]\n${clip(text, Math.min(text.length, room - path.length - 6))}`;
+      sections.unshift(piece);
+      used += piece.length + 2;
+    }
+    if (sections.length === 0) return '';
+    return [heading, ...sections].join('\n\n');
   }
 
   private openDreamBatch(reason: SessionOpeningReason): void {
@@ -1462,22 +1622,43 @@ export class CortiV extends Cormini {
 
   private async runDream(snapshot: ContextRecord[], generation: number): Promise<void> {
     const { maxTranscriptChars } = this.dreamPolicy();
-    const transcript = renderDreamTranscript(snapshot, maxTranscriptChars, maxTranscriptChars < DREAM_TRANSCRIPT_MAX_CHARS);
-    if (!transcript.trim()) return;
-    await this.runDreamTranscript(dreamSnapshotSource(snapshot), transcript, generation);
+    const recentFirst = maxTranscriptChars < DREAM_TRANSCRIPT_MAX_CHARS;
+    const currentSource = dreamSnapshotSource(snapshot);
+    const snapText = renderDreamTranscript(snapshot, maxTranscriptChars, recentFirst);
+    const pending = this.takeCooldownDream();
+    if (!snapText.trim() && !pending) return;
+    if (!pending) {
+      await this.runDreamTranscript(currentSource, snapText, generation);
+      return;
+    }
+    const mergedSource = mergeDreamSources(pending.source, currentSource);
+    const prefixBudget = Math.max(0, maxTranscriptChars - snapText.length - 64);
+    const prior = this.renderCooldownArchives(pending.archives, prefixBudget);
+    const combined = prior && snapText.trim()
+      ? `${prior}\n\n[本次最新交接]\n${snapText}`
+      : (prior || snapText);
+    if (!combined.trim()) return;
+    await this.runDreamTranscript(mergedSource, combined, generation);
   }
 
   private async runDreamTranscript(source: DreamSource, transcript: string, generation = this.dreamGeneration): Promise<void> {
     const core = this.core;
     if (!core) return;
     const before = this.readRecent();
-    const { maxRounds, maxTranscriptChars } = this.dreamPolicy();
+    const { maxRounds, maxTranscriptChars, provider: rawProvider } = this.dreamPolicy();
     const recentFirst = maxTranscriptChars < DREAM_TRANSCRIPT_MAX_CHARS;
+    const provider = typeof rawProvider === 'string' && rawProvider.trim() ? rawProvider.trim() : undefined;
+    const hasMcMemory = this.dreamTools().some((t) => t.name === 'mc_memory');
+    const sourceLine = `[旧会话快照来源] ${JSON.stringify(source)}\n\n`;
+    const body = transcript.length + sourceLine.length > maxTranscriptChars && maxTranscriptChars > sourceLine.length
+      ? `${sourceLine}${transcript.slice(-(maxTranscriptChars - sourceLine.length))}`
+      : `${sourceLine}${transcript}`;
     const surfaced = await core.spawnFork({
       id: DREAM,
+      ...(provider ? { provider } : {}),
       messages: [
-        message('system', this.dreamPrompt(maxRounds, recentFirst)),
-        message('user', `[旧会话快照来源] ${JSON.stringify(source)}\n\n${transcript}`),
+        message('system', this.dreamPrompt(maxRounds, recentFirst, hasMcMemory)),
+        message('user', body),
       ],
       capNote: `(这次后台整理没做完:${maxRounds} 轮用满被收线了,已经落盘的部分有效,剩下的没整理。)`,
       wrapUpHint: '收线:该落盘的现在写完,下一轮直接给结论,不要再调工具。',
@@ -1503,9 +1684,9 @@ export class CortiV extends Cormini {
     }
   }
 
-  private dreamPrompt(maxRounds: number, recentFirst: boolean): string {
+  private dreamPrompt(maxRounds: number, recentFirst: boolean, hasMcMemory = false): string {
     const constitution = readTextFile(join(this.memoryDir, 'CONSTITUTION.md')).trim();
-    return [
+    const lines = [
       '你是下面这份人格在一次上下文交接后的后台整理线程。你与新会话里的主意识是同一个“我”;',
       '主意识此刻仍醒着,在新会话里继续直播/对话。',
       '',
@@ -1514,7 +1695,9 @@ export class CortiV extends Cormini {
       recentFirst
         ? '接下来是刚交接的最近记录，按时间顺序；完整交接笔记已独立保存。'
         : '接下来是刚交接的旧会话记录(头部优先;主会话另有优先保留近期记录的交接笔记)。',
-      '你的工具就是你自己的工作区文件工具。',
+      hasMcMemory
+        ? '你的工具只有工作区文件工具和游戏记忆工具 mc_memory（无现场行动或发言权限，不会打扰主会话）。'
+        : '你的工具就是你自己的工作区文件工具。',
       `一轮里可以同时发多个互不依赖的调用——要读的档案一次读齐,整理好的文件一次写齐,`,
       `回执会一起回来。轮数有限(最多 ${maxRounds} 轮),一轮只发一个调用会让你做不完;`,
       '每轮先想清楚这一轮要动哪几个文件,然后一次发齐。',
@@ -1525,22 +1708,25 @@ export class CortiV extends Cormini {
       '   不要罗列、不要编号、不要照抄我的原句,也不要转抄上一份交接笔记或反复传递旧台词。',
       '   调用入参是拟发内容;观众是否听到、听到多少以实际回执和后续事件为准,保留失败、未播完和修订的区别。',
       '   对任务只记截至快照时已知的状态，保留随后回执待核验的边界。主会话按需查询这份旧短笺。',
-      `2. 人物档案:值得记住的人写/并入 ${VIEWERS_DIR}/<来源>/<键>.md。`,
+      `2. 人物档案与首行保鲜:值得记住的人写/并入 ${VIEWERS_DIR}/<来源>/<键>.md。`,
       '   键=[memory] 行里给出的那个 id(「××(id 12345)还没有档案」/「你记得××的12345:…」),',
       '   记录里没给 id 的人就别立档——猜一个键出来,下次认人会永远查不到。',
       '   首行必须是一句话摘要(我认人靠它,首次出现会自动唤起);其下追加耐久的事实。',
-      '   往已有档案里追加新印象时,同时重写首行:首行是我下次认出这个人时唯一会自动浮现的',
-      '   一句,它得是此刻的整体印象,不是建档那天的。事实用 append_file 往下加,首行用',
-      '   edit_file 原样引用旧的那句换成新的;别为改一行整份重写。',
+      '   往已有档案里追加新印象、新称呼、重要赠礼、合作分工或用户纠错时,务必同时用 edit_file',
+      '   更新首行摘要:首行是我下次认出这个人时唯一会自动浮现的一句,它必须体现此刻的最新关系与关键背景,',
+      '   绝不能滞留在几周前的旧梗；只改首行和必要段落,别为改一行整份重写。',
       '   拿不准这个人有没有档案,recall_viewer 按名字查一下,别另立一份。',
       '   只记有真实互动、值得下次认出的人;闲散路人不立档。',
       '   例外:凡特Phant(后台那个人)不走人物档案。他的主档在顶层 PHANT.md(整份常驻',
       '   我的前缀,要保持蒸馏精简——新事实并入时把过时的合并掉,别只往后追加);',
       '   场次流水这类细目写 phant/ 下的文件。viewers/ 里他的档案只是一行指路,',
       '   别把新事实写回那里。',
-      '3. 场次蒸馏:这段时间发生了什么(玩了什么、进展、决定、没做完还在跟的事),',
+      '3. 场次蒸馏与事实订正:这段时间发生了什么(玩了什么、进展、决定、没做完还在跟的事),',
       '   并入我已有的记录文件;先用 grep_files 按关键词找有没有已经写过的那份,没有合适的',
-      '   再建一个。修正你发现的过时内容:改一句用 edit_file,整份重写才用 write_file。',
+      '   再建一个。',
+      '   更重要的是认真做事实核对与错误订正：如果快照里有玩家/观众纠正我的记忆（如装备来源、坐标、',
+      '   世界名、人名关系）、或者真实工具回执与旧笔记矛盾（例如旧世界名当成当前世界、已完成的旧目标仍标未完成、',
+      '   物品或据点结论被推翻），必须主动读取相关笔记并用 edit_file 订正过时或错误结论，不要让错记忆继续误导主会话。',
       '   写时间用现实日期时间(记录里的回执带着它),或者锚在现实发生过的事上;',
       '   游戏内的天数对不上账,别拿它给这一段起头。',
       '   叙述部分用完整的句子、第一人称写,像我自己说话那样;坐标、清单、背包这类数据',
@@ -1555,8 +1741,21 @@ export class CortiV extends Cormini {
       '   笔记顶部已有的 # 开头那行是 WebUI 留给你的,原样保留,别删也别改。',
       '5. 外部世界的结论,只收记录里的回执能支持的、或者我核对过的;对不上的写成「我以为」。',
       '6. 别改宪法(CONSTITUTION.md)。',
+    ];
+    if (hasMcMemory) {
+      lines.push(
+        '7. 游戏长期记忆整理与订正（mc_memory）：',
+        '   先用 mc_memory {"action":"search"} 检索与本次交接人物、坐标、装备、方法或纠错相关的记忆条目：',
+        '   - 若确认了持久且高价值的新事实（重要建筑/坐标、强力装备来源、验证有效的方法、重要玩家关系或教训），整理成简洁准确的条目用 remember 或 revise 写入，并核对 dimension 字段与当前实际世界一致（如 minecraft:world_new）；',
+        '   - 若发现旧条目内容过时、与本轮回执或玩家纠错冲突、或存在多条高度重复的碎片，先 get 拿到 latestRevision 再用 revise 合并修订；',
+        '   - 若发现无长期价值的过程流水（例如“挖隧道若干格无发现”“正在赶路回家”）占用了条目数，用 archive 清理归档；',
+        '   - 严格依据本快照里的真实回执与对话订正，绝不凭空编造未核实的游戏事实。',
+      );
+    }
+    lines.push(
       '把仍需接续的承诺写入短笺，注明原记录时间和待核验的回执。全部落盘后返回 (nothing)。',
       '不要把自己写成“她”、另一个人或给主意识做旁白。',
-    ].join('\n');
+    );
+    return lines.join('\n');
   }
 }
