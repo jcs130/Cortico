@@ -387,6 +387,8 @@ export class MainLoop {
   private watermarkStallReports = 0;
   /** 已记过 piggyback 等待的水位，-1 表示未记。 */
   private piggybackWaitNotedAt = -1;
+  private lastBilibiliViewerAt = 0;
+  private lastMcPlayerSpeechAt = 0;
   /**
    * 最近成功请求的输入与输出 token 总数，覆盖前 records 条（含响应）。
    * 新增条目使用本地估算，下次成功后更新计数；上下文整体重写后失效。
@@ -656,13 +658,46 @@ export class MainLoop {
       : '';
   }
 
+  private guardChannelTool(def: ToolDef): ToolDef {
+    if (
+      def.name !== 'mc_chat' && def.name !== 'mymc_chat'
+      && def.name !== 'mc_voice' && def.name !== 'mymc_voice'
+    ) return def;
+    const hasStageVoice =
+      this.toolDefs.some((t) => t.name === 'avatar_voice')
+      || this.deferredToolDefs.some((t) => t.name === 'avatar_voice');
+    if (!hasStageVoice) return def;
+    return {
+      ...def,
+      handler: async (args, ctx) => {
+        if ((def.name === 'mc_voice' || def.name === 'mymc_voice') && args?.action !== 'speak') {
+          return def.handler(args, ctx);
+        }
+        if (
+          this.lastBilibiliViewerAt > 0
+          && Date.now() - this.lastBilibiliViewerAt <= 45_000
+          && this.lastMcPlayerSpeechAt < this.lastBilibiliViewerAt
+        ) {
+          this.d.log.warn('拦截跨频道回复：直播间弹幕不得发往游戏聊天/语音', { tool: def.name });
+          return {
+            text: '[频道隔离] 刚收到的是 B站直播间弹幕/观众互动，不是游戏内玩家发言，严禁用 mc_chat 或 mc_voice 在游戏里回复！请直接用 avatar_voice（带 priority:"urgent"）在直播间口播回复观众。',
+            failed: true,
+          };
+        }
+        return def.handler(args, ctx);
+      },
+    };
+  }
+
   /** 查找可执行工具定义（优先活跃层，其次按需下沉层以支持模型凭习惯直接调用的透明回退）。 */
   private findExecutableTool(name: string): ToolDef | undefined {
-    return this.toolDefs.find((t) => t.name === name) ?? this.deferredToolDefs.find((t) => t.name === name);
+    const def = this.toolDefs.find((t) => t.name === name) ?? this.deferredToolDefs.find((t) => t.name === name);
+    return def ? this.guardChannelTool(def) : undefined;
   }
 
   private allExecutableTools(): ToolDef[] {
-    return this.deferredToolDefs.length > 0 ? [...this.toolDefs, ...this.deferredToolDefs] : this.toolDefs;
+    const all = this.deferredToolDefs.length > 0 ? [...this.toolDefs, ...this.deferredToolDefs] : this.toolDefs;
+    return all.map((t) => this.guardChannelTool(t));
   }
 
   /** 空 tags 只报告一次。 */
@@ -890,6 +925,22 @@ export class MainLoop {
       }));
     }
     if (delivered.length > 0) {
+      const deliveredNow = Date.now();
+      for (const ev of delivered) {
+        if (
+          ev.source === 'bilibili'
+          && ['bilibili.danmaku', 'bilibili.gift', 'bilibili.superchat', 'bilibili.guard'].includes(ev.type)
+        ) {
+          this.lastBilibiliViewerAt = deliveredNow;
+        }
+        if (
+          ['mc-task-agent.chat', 'minecraft.chat', 'mymc.chat', 'mc-task-agent.voice', 'minecraft.voice', 'mymc.voice'].includes(ev.type)
+          && !ev.text.includes('[Minecraft 附近语音]')
+          && !/\[MC\]\s+ag_cormy:/u.test(ev.text)
+        ) {
+          this.lastMcPlayerSpeechAt = deliveredNow;
+        }
+      }
       this.deliveryEpoch++;
       // 捕获钩子完成前的即时注入；钩子完成后恢复总线投递。
       const injected: EventEnvelope[] = [];
