@@ -99,10 +99,10 @@ export function coreConfigGroup(language: Language): ConfigGroup {
         },
         'tools.disclosure.scene': {
           type: 'string',
-          title: '工具按需披露场景',
+          title: t.disclosureScene.title,
           enum: ['auto', 'mc-live', 'mc-building', 'chat-stream', 'custom'],
           'x-hot': true,
-          description: '控制渐进式工具披露的激活场景；auto 按挂载 World 与当前建造意图自动路由。',
+          description: t.disclosureScene.description,
         },
       },
     },

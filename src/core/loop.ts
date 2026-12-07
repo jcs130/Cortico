@@ -51,12 +51,15 @@ import type { AttemptRecordOptions, SessionHandle, SessionTracker } from './sess
 import { collectWorldContexts, joinSegments, renderWorldEnvPrompt, type EnvPromptDirs } from './prefix.ts';
 import {
   buildDisclosureMetaTools,
+  canSwitchDisclosureScene,
+  DISCLOSURE_INDEX_START,
   normalizeDisclosureConfig,
   partitionToolsForScene,
   renderDisclosureIndex,
   resolveDeferredWorldIds,
   resolveDisclosureScene,
   splitWorldPrompts,
+  SWITCH_SCENE_TOOL_NAME,
   type PartitionedTools,
   type ResolvedDisclosureScene,
 } from './tool-disclosure.ts';
@@ -313,7 +316,6 @@ export class MainLoop {
   private deferredToolDefs: ToolDef[] = [];
   private disclosurePartition: PartitionedTools | null = null;
   private disclosureSceneOverride: ResolvedDisclosureScene | null = null;
-  private pendingSceneReload = false;
   private deferredWorldPrompts = new Map<string, string>();
   private batchesHandled = 0;
   private roundsLastBatch = 0;
@@ -555,10 +557,12 @@ export class MainLoop {
     }
 
     const disclosureCfg = normalizeDisclosureConfig(this.d.cfg.tools?.disclosure);
+    if (disclosureCfg.scene !== 'auto') this.disclosureSceneOverride = null;
     if (!disclosureCfg.enabled) {
       this.toolDefs = defs;
       this.deferredToolDefs = [];
       this.disclosurePartition = null;
+      this.disclosureSceneOverride = null;
       return;
     }
 
@@ -566,13 +570,6 @@ export class MainLoop {
       overrideScene: this.disclosureSceneOverride,
       worldHints: this.collectDisclosureWorldHints(),
     });
-    if (partition.deferred.length === 0 && partition.packs.every((p) => p.deferredWorlds.length === 0)) {
-      this.toolDefs = defs;
-      this.deferredToolDefs = [];
-      this.disclosurePartition = partition;
-      return;
-    }
-
     this.disclosurePartition = partition;
     this.deferredToolDefs = partition.deferred;
     const metaTools = buildDisclosureMetaTools({
@@ -603,26 +600,33 @@ export class MainLoop {
         this.currentRound?.interrupt.signal,
         this.toolStarted,
       ),
-      switchScene: (scene, reason) => {
-        this.disclosureSceneOverride = scene === 'auto' ? null : scene;
-        this.pendingSceneReload = true;
-        log.info('场景工具集切换已登记', { event: 'disclosure-scene-switch', data: { scene, reason } });
-        return {
-          applied: scene,
-          pendingReload: true,
-          note: `Scene "${scene}" queued; active tools[] will refresh at the next turn boundary.`,
-        };
-      },
+      ...(canSwitchDisclosureScene(disclosureCfg, visibleIds) ? {
+        switchScene: (scene, reason) => {
+          const current = normalizeDisclosureConfig(this.d.cfg.tools?.disclosure);
+          const ids = new Set(this.d.worlds.visible().map((w) => w.id));
+          if (!canSwitchDisclosureScene(current, ids)) {
+            return { text: 'Automatic scene switching is unavailable for the current configuration or Worlds.', failed: true as const };
+          }
+          this.disclosureSceneOverride = scene === 'auto' ? null : scene;
+          const next = resolveDisclosureScene(current, ids, {
+            overrideScene: this.disclosureSceneOverride,
+            worldHints: this.collectDisclosureWorldHints(),
+          });
+          const pendingReload = next !== this.disclosurePartition?.scene;
+          log.info('工具披露场景选择', { event: 'disclosure-scene-switch', data: { scene, next, reason, pendingReload } });
+          return { text: JSON.stringify({ scene: next, mode: scene, pendingReload }) };
+        },
+      } : {}),
     });
     this.toolDefs = [...partition.active, ...metaTools];
   }
 
-  private collectDisclosureWorldHints(): Array<ResolvedDisclosureScene | null | undefined> {
-    const hints: Array<ResolvedDisclosureScene | null | undefined> = [];
+  private collectDisclosureWorldHints(): Map<string, ResolvedDisclosureScene> {
+    const hints = new Map<string, ResolvedDisclosureScene>();
     for (const w of this.d.worlds.visible()) {
       try {
         const hint = w.disclosureSceneHint?.();
-        if (hint) hints.push(hint);
+        if (hint) hints.set(w.id, hint);
       } catch {
         // Ignore transient world hint errors during prefix assembly.
       }
@@ -631,16 +635,25 @@ export class MainLoop {
   }
 
   private shouldReloadSceneAtBoundary(): boolean {
-    if (this.pendingSceneReload) return true;
     const cfg = normalizeDisclosureConfig(this.d.cfg.tools?.disclosure);
-    if (!cfg.enabled || cfg.scene !== 'auto' || this.disclosureSceneOverride || !this.disclosurePartition) {
-      return false;
-    }
+    if (!cfg.enabled || !this.disclosurePartition) return cfg.enabled !== (this.disclosurePartition !== null);
     const visibleIds = new Set(this.d.worlds.visible().map((w) => w.id));
     const expected = resolveDisclosureScene(cfg, visibleIds, {
+      overrideScene: this.disclosureSceneOverride,
       worldHints: this.collectDisclosureWorldHints(),
     });
-    return expected !== this.disclosurePartition.scene;
+    return expected !== this.disclosurePartition.scene
+      || canSwitchDisclosureScene(cfg, visibleIds) !== this.hasDisclosureSceneSwitch();
+  }
+
+  private hasDisclosureSceneSwitch(): boolean {
+    return this.toolDefs.some((def) => def.name === SWITCH_SCENE_TOOL_NAME);
+  }
+
+  private disclosureIndexText(): string {
+    return this.disclosurePartition
+      ? renderDisclosureIndex(this.disclosurePartition, this.hasDisclosureSceneSwitch())
+      : '';
   }
 
   /** 查找可执行工具定义（优先活跃层，其次按需下沉层以支持模型凭习惯直接调用的透明回退）。 */
@@ -719,9 +732,7 @@ export class MainLoop {
       worlds: activeWorldContexts,
     });
     const baseText = joinSegments(segments);
-    const indexText = disclosureCfg.enabled && this.disclosurePartition
-      ? renderDisclosureIndex(this.disclosurePartition, this.deferredToolDefs.length > 0)
-      : '';
+    const indexText = this.disclosureIndexText();
     return message('system', indexText ? `${baseText}${indexText}` : baseText);
   }
 
@@ -1251,7 +1262,11 @@ export class MainLoop {
       return;
     }
 
-    if (this.bindWorlds().failed) {
+    const { failed } = this.bindWorlds();
+    const system = hasRole(session.records[0], 'system') ? textOf(session.records[0]) : '';
+    const indexAt = system.lastIndexOf(DISCLOSURE_INDEX_START);
+    const savedIndex = indexAt >= 0 ? system.slice(indexAt) : '';
+    if (failed || savedIndex !== this.disclosureIndexText()) {
       await this.performSystemPrefixReload(generation);
       if (!this.active(generation)) return;
     }
@@ -1302,6 +1317,10 @@ export class MainLoop {
         // 空闲时由 WebUI 触发的截断/前缀重载可能仍在收尾；新 batch 等维护完成再投递。
         await this.maintenanceChain;
         if (!this.active(generation)) break;
+        if (this.shouldReloadSceneAtBoundary()) {
+          await this.enqueueMaintenance(() => this.performSystemPrefixReload(generation), generation);
+          if (!this.active(generation)) break;
+        }
         this.processingBatch = true;
         this.takeReadyBeforeRequest = false;
         try {
@@ -1337,7 +1356,6 @@ export class MainLoop {
         // 异常退出由 stop 释放排队请求；只有正常批次边界执行重载与清空。
         await this.flushBoundaryMaintenance();
         if (this.active(generation) && this.shouldReloadSceneAtBoundary()) {
-          this.pendingSceneReload = false;
           await this.enqueueMaintenance(() => this.performSystemPrefixReload(generation), generation);
         }
       }

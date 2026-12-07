@@ -25,7 +25,7 @@ export type ResolvedDisclosureScene = Exclude<ToolDisclosureScene, 'auto'>;
 
 export interface DisclosureSceneContext {
   overrideScene?: ResolvedDisclosureScene | null;
-  worldHints?: readonly (ResolvedDisclosureScene | null | undefined)[];
+  worldHints?: ReadonlyMap<string, ResolvedDisclosureScene>;
 }
 
 export interface NormalizedDisclosureConfig {
@@ -47,6 +47,10 @@ export const DEFAULT_DISCLOSURE_CONFIG: Readonly<NormalizedDisclosureConfig> = {
 };
 
 const MC_WORLD_IDS = new Set(['mc-task-agent', 'minecraft', 'mymc']);
+
+export function canSwitchDisclosureScene(cfg: NormalizedDisclosureConfig, visibleIds: ReadonlySet<string>): boolean {
+  return cfg.enabled && cfg.scene === 'auto' && [...visibleIds].some((id) => MC_WORLD_IDS.has(id));
+}
 
 /** 场景核心工具白名单（按实际已挂载工具取交集）。 */
 const MC_LIVE_CORE_TOOLS: readonly string[] = [
@@ -132,8 +136,8 @@ const PACK_METADATA: Readonly<Record<string, { label: string; worlds?: readonly 
 };
 
 const MC_BUILDING_TOOLS = new Set([
-  'mc_blueprint', 'mc_blueprint_submit', 'mc_check', 'mc_analyze', 'mc_review_view', 'mc_map',
-  'mymc_blueprint', 'mymc_blueprint_submit', 'mymc_check', 'mymc_analyze', 'mymc_review_view', 'mymc_map',
+  'mc_blueprint', 'mc_blueprint_submit', 'mc_check', 'mc_analyze', 'mc_review_view', 'mc_map', 'mc_window',
+  'mymc_blueprint', 'mymc_blueprint_submit', 'mymc_check', 'mymc_analyze', 'mymc_review_view', 'mymc_map', 'mymc_window',
 ]);
 
 const MC_VOICE_TOOLS = new Set(['mc_svc', 'mc_voice', 'mymc_svc', 'mymc_voice']);
@@ -177,7 +181,7 @@ export function resolveDisclosureScene(
     return override;
   }
   if (hasMc) {
-    if (context?.worldHints?.some((hint) => hint === 'mc-building')) {
+    if ([...visibleWorldIds].some((id) => MC_WORLD_IDS.has(id) && context?.worldHints?.get(id) === 'mc-building')) {
       return 'mc-building';
     }
     return 'mc-live';
@@ -332,12 +336,16 @@ export function splitWorldPrompts(
 }
 
 /** 拼入 system 末尾的极简按需工具索引（~450-550 字，稳定有序，不破坏 KV 缓存）。 */
+export const DISCLOSURE_INDEX_START = '\n\n## 按需工具与场景手册（当前场景: ';
+
 export function renderDisclosureIndex(partition: PartitionedTools, hasSceneSwitch = false): string {
-  if (partition.packs.length === 0) return '';
+  if (partition.packs.length === 0 && !hasSceneSwitch) return '';
   const lines = [
-    `\n\n## 按需工具与场景手册（当前场景: ${partition.scene}）`,
-    `高频工具已直接挂载。以下低频工具与环境手册按需加载：先用 \`${TOOL_CATALOG_NAME}\` 查参数或手册，再用 \`${CALL_DEFERRED_TOOL_NAME}\` 调用。`,
+    `${DISCLOSURE_INDEX_START}${partition.scene}）`,
   ];
+  if (partition.packs.length > 0) {
+    lines.push(`高频工具已直接挂载。以下低频工具与环境手册按需加载：先用 \`${TOOL_CATALOG_NAME}\` 查参数或手册，再用 \`${CALL_DEFERRED_TOOL_NAME}\` 调用。`);
+  }
   if (hasSceneSwitch) {
     lines.push(
       `需要长期切换常用工具组（如建造时启用 mc_blueprint/mc_blueprint_submit/mc_check）时，可调 \`${SWITCH_SCENE_TOOL_NAME}\`（如 {"scene":"mc-building"}），下一轮自动切换。`,
@@ -372,7 +380,7 @@ export interface DisclosureMetaToolDeps {
   switchScene?: (
     scene: ToolDisclosureScene,
     reason: string,
-  ) => { applied: ResolvedDisclosureScene | 'auto'; pendingReload: boolean; note: string };
+  ) => ToolOutcome;
 }
 
 export function buildDisclosureMetaTools(deps: DisclosureMetaToolDeps): ToolDef[] {
@@ -560,14 +568,16 @@ export function buildDisclosureMetaTools(deps: DisclosureMetaToolDeps): ToolDef[
     },
   };
 
-  if (!deps.switchScene) return [catalogTool, callDeferredTool];
+  const metaTools = deps.getPartition().packs.length > 0 ? [catalogTool, callDeferredTool] : [];
+  const { switchScene } = deps;
+  if (!switchScene) return metaTools;
 
   const switchSceneTool: ToolDef = {
     name: SWITCH_SCENE_TOOL_NAME,
     description:
       'Switch the active tool disclosure scene ("mc-building" promotes mc_blueprint/mc_blueprint_submit/mc_check to Layer 1; ' +
       '"mc-live" focuses on exploration/survival; "chat-stream" focuses on livestream voice/chat; "auto" restores automatic routing). ' +
-      'Applied cleanly at the next turn boundary to preserve prefix KV-cache.',
+      'The tool set changes at the next turn boundary.',
     tags: ['flow'],
     parameters: {
       type: 'object',
@@ -591,9 +601,9 @@ export function buildDisclosureMetaTools(deps: DisclosureMetaToolDeps): ToolDef[
         };
       }
       const reason = typeof args.reason === 'string' ? args.reason.trim() : '';
-      return JSON.stringify(deps.switchScene!(scene, reason));
+      return switchScene(scene, reason);
     },
   };
 
-  return [catalogTool, callDeferredTool, switchSceneTool];
+  return [...metaTools, switchSceneTool];
 }

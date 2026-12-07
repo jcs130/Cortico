@@ -12,8 +12,10 @@ import { Core } from './fixture-core.ts';
 import type { LoadedConfig } from '../../src/core/config.ts';
 import type { BotConfig } from '../../bots/corti-soulmate/assemble.ts';
 import type { ToolDef } from '../../src/core/types.ts';
+import { message } from '../../src/protocol/open-responses/context.ts';
 import {
   CALL_DEFERRED_TOOL_NAME,
+  DISCLOSURE_INDEX_START,
   SWITCH_SCENE_TOOL_NAME,
   TOOL_CATALOG_NAME,
   normalizeDisclosureConfig,
@@ -260,8 +262,9 @@ describe('Tool Disclosure · 渐进式工具披露与场景路由', () => {
   it('将 mc_tool_help 纳入 mc-live 核心工具，并按 World 的 disclosureSceneHint 自动切换到 mc-building', () => {
     const cfgAuto = normalizeDisclosureConfig({ enabled: true, scene: 'auto' });
     const visibleWorlds = new Set(['mc-task-agent', 'avatar-stage']);
-    expect(resolveDisclosureScene(cfgAuto, visibleWorlds, { worldHints: ['mc-building'] })).toBe('mc-building');
-    expect(resolveDisclosureScene(cfgAuto, visibleWorlds, { worldHints: [null] })).toBe('mc-live');
+    const hint = new Map([['mc-task-agent', 'mc-building' as const]]);
+    expect(resolveDisclosureScene(cfgAuto, visibleWorlds, { worldHints: hint })).toBe('mc-building');
+    expect(resolveDisclosureScene(cfgAuto, visibleWorlds, { worldHints: new Map([['avatar-stage', 'mc-building']]) })).toBe('mc-live');
 
     const tools = [
       heavyTool('mc_do'),
@@ -276,7 +279,7 @@ describe('Tool Disclosure · 渐进式工具披露与场景路由', () => {
     expect(mcLive.active.map((t) => t.name)).toContain('mc_tool_help');
     expect(mcLive.active.map((t) => t.name)).not.toContain('mc_blueprint');
 
-    const mcBuilding = partitionToolsForScene(tools, owners, visibleWorlds, cfgAuto, { worldHints: ['mc-building'] });
+    const mcBuilding = partitionToolsForScene(tools, owners, visibleWorlds, cfgAuto, { worldHints: hint });
     expect(mcBuilding.scene).toBe('mc-building');
     expect(mcBuilding.active.map((t) => t.name)).toContain('mc_blueprint');
     expect(mcBuilding.active.map((t) => t.name)).toContain('mc_blueprint_submit');
@@ -288,7 +291,6 @@ describe('Tool Disclosure · 渐进式工具披露与场景路由', () => {
     const loaded = makeTestLoaded(tmp.dir, {
       disclosure: { enabled: true, scene: 'auto' },
     });
-    let hint: 'mc-building' | null = null;
     const mcWorld = {
       ...makeFakeIO('mc-task-agent', [
         heavyTool('mc_do'),
@@ -298,7 +300,7 @@ describe('Tool Disclosure · 渐进式工具披露与场景路由', () => {
         heavyTool('mc_blueprint_submit'),
         heavyTool('mc_check', ['read']),
       ], 'MC CORE GUIDE'),
-      disclosureSceneHint: () => hint,
+      disclosureSceneHint: () => null,
     };
     const persona = makeFakePersona([heavyTool('read_file', ['read'])], {
       cfg: loaded.config,
@@ -309,6 +311,9 @@ describe('Tool Disclosure · 渐进式工具披露与场景路由', () => {
       toolReply([{ name: SWITCH_SCENE_TOOL_NAME, args: { scene: 'mc-building', reason: 'build house' }, id: 's1' }]),
       textReply('queued switch'),
       textReply('ready to build with blueprints'),
+      toolReply([{ name: SWITCH_SCENE_TOOL_NAME, args: { scene: 'auto' }, id: 's2' }]),
+      textReply('queued return'),
+      textReply('returned'),
     );
     const core = new Core(loaded, { persona, worlds: [mcWorld], llm });
     await core.start();
@@ -331,14 +336,70 @@ describe('Tool Disclosure · 渐进式工具披露与场景路由', () => {
       }),
     }, { trigger: 'flush' });
     await sleep(120);
-    await core.stop();
 
-    // Batch 2 (3rd LLM call) now has mc_blueprint & mc_blueprint_submit active in Layer 1!
     expect(llm.calls.length).toBe(3);
     const batch2Tools = (llm.calls[2].tools ?? []).map((t) => t.name);
     expect(batch2Tools).toContain('mc_blueprint');
     expect(batch2Tools).toContain('mc_blueprint_submit');
     expect(batch2Tools).toContain('mc_check');
+    expect(batch2Tools).toContain(SWITCH_SCENE_TOOL_NAME);
     expect(String(llm.calls[2].messages[0].content)).toContain('当前场景: mc-building');
+
+    const send = (type: string) => core.bus.push({
+      event: core.store.append({ type, ts: new Date().toISOString(), source: mcWorld.id, origin: 'external', text: type }),
+    }, { trigger: 'flush' });
+    send('test.restore');
+    await sleep(120);
+    expect(llm.calls.length).toBe(5);
+    expect(JSON.stringify(llm.calls[3].tools)).toBe(JSON.stringify(llm.calls[4].tools));
+    send('test.restored');
+    await sleep(120);
+    await core.stop();
+    expect(llm.calls.length).toBe(6);
+    expect(llm.calls[5].tools?.map((tool) => tool.name)).not.toContain('mc_blueprint');
+  });
+
+  it('恢复旧场景前缀后，在新批次采纳世界提示和操作员固定场景', async () => {
+    tmp = makeTmpDir();
+    const loaded = makeTestLoaded(tmp.dir, {
+      disclosure: { enabled: true, scene: 'auto' },
+    });
+    let hint: 'mc-building' | null = null;
+    const world = {
+      ...makeFakeIO('mc-task-agent', [heavyTool('mc_do'), heavyTool('mc_blueprint')]),
+      disclosureSceneHint: () => hint,
+    };
+    const persona = makeFakePersona([], { cfg: loaded.config, worlds: [world] });
+    const llm = new FakeLLM();
+    llm.script(textReply('walking'), textReply('building'), textReply('operator pinned scene'));
+    const core = new Core(loaded, { persona, worlds: [world], llm });
+    core.session.append(message('system', `outdated${DISCLOSURE_INDEX_START}mc-building）`));
+    const send = (type: string) => core.bus.push({
+      event: core.store.append({ type, ts: new Date().toISOString(), source: world.id, origin: 'external', text: type }),
+    }, { trigger: 'flush' });
+
+    try {
+      await core.start();
+      send('test.resume');
+      await sleep(120);
+      expect(llm.calls[0].tools?.map((tool) => tool.name)).not.toContain('mc_blueprint');
+      expect(String(llm.calls[0].messages[0].content)).toContain('当前场景: mc-live');
+      expect(String(llm.calls[0].messages[0].content)).not.toContain('outdated');
+
+      hint = 'mc-building';
+      send('test.build');
+      await sleep(120);
+      expect(llm.calls[1].tools?.map((tool) => tool.name)).toContain('mc_blueprint');
+      expect(llm.calls[1].tools?.map((tool) => tool.name)).toContain(SWITCH_SCENE_TOOL_NAME);
+
+      loaded.config.tools!.disclosure!.scene = 'mc-building';
+      send('test.operator');
+      await sleep(120);
+      expect(llm.calls[2].tools?.map((tool) => tool.name)).toContain('mc_blueprint');
+      expect(llm.calls[2].tools?.map((tool) => tool.name)).not.toContain(SWITCH_SCENE_TOOL_NAME);
+      expect(String(llm.calls[2].messages[0].content)).not.toContain(SWITCH_SCENE_TOOL_NAME);
+    } finally {
+      await core.stop();
+    }
   });
 });
