@@ -259,6 +259,17 @@ export interface ToolCallContext {
  * 附件随回执保存，句柄由 Core 分配，文本说明附在正文后。
  */
 export interface ToolOutcome {
+  /**
+   * Optional advisory for a repeatable status read of autonomous work.
+   * Only set when a later event will report completion or blockage. Key must
+   * change across jobs, stages or actionable changes. Progress increases with
+   * verified work, never elapsed time. Not serialized into the model context.
+   */
+  backgroundPoll?: { key: string; progress: number };
+  /** Same read scope, possibly different measurements. Advisory only, never a reason to stop. */
+  repeatReadKey?: string;
+  /** An outstanding asynchronous job with guaranteed terminal event delivery. */
+  pendingEventKey?: string;
   text: string;
   blobs?: BlobInput[];
   /** 执行失败；工具调用记录据此标记 failed。 */
@@ -1049,7 +1060,24 @@ export type WorldLifecycleEvent =
  * Persona 定义上下文内容、session 和 Memory 操作。Core 在生命周期边界调用可选钩子。
  * 文本通过 CoreApi 的注入方法或有文本返回值的钩子提供；Core 不生成语义内容。
  */
+/** Optional per-loop policy. The engine owns scheduling and the persona interprets its channels. */
+export interface TurnGuidance {
+  /** Ending tool with no external effect, if the Persona offers one. */
+  readonly silentExitTool?: string;
+  delivered(events: readonly EventEnvelope[]): void;
+  carry(): string;
+  pendingReply(outbound: readonly ContextRecord[], schemas: readonly ToolSchema[], reminded: boolean, round: number, hardCap: number): { prompt: string; event: string; warning: string } | null;
+  repair(outbound: readonly ContextRecord[], assistant: readonly ContextRecord[], schemas: readonly ToolSchema[], actions: number): { prompt: string; details: Record<string, boolean> } | null;
+  discard(assistant: readonly ContextRecord[], schemas: readonly ToolSchema[]): boolean;
+  /** Identify assistant prose that must not be repeated as an in-context example. */
+  isReservedAssistantProse?(text: string): boolean;
+  prepareArgs(def: ToolDef, args: Record<string, unknown>, outbound: readonly ContextRecord[]): Record<string, unknown>;
+  /** Return true if this receipt counts as an action for this batch. */
+  accepted(def: ToolDef, args: Record<string, unknown> | null, text: string): boolean;
+}
+
 export interface Persona {
+  createTurnGuidance?(): TurnGuidance;
   /** system 前缀的有序段；Core 按序拼接 text。 */
   systemSegments(ctx: SystemPrefixContext): Promise<PrefixSegment[]>;
   /** WebUI 预览使用的模板变量当前值；未实现时仅显示占位符声明。 */
