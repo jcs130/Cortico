@@ -741,21 +741,20 @@ export class MainLoop {
    * 继承快照的 fork 保留相同的请求前缀；开头为空时仅复制原上下文。
    */
   outboundMessages(): ContextRecord[] {
-    // Replayed assistant imitations of system notices are powerful few-shot
-    // examples. Suppress only repeated reserved-role prose in the projection.
-    // Raw history, real system/user messages and tool call pairs remain intact.
-    const records = this.d.session.records;
-    const seen = new Set<string>(), repeated = new Set<string>();
-    const notices = new Map<ContextRecord,string>();
-    for (const entry of records) {
-      if (!hasRole(entry, 'assistant')) continue;
-      const text = textOf(entry).trim();
-      if (!/^\[\[system\]\](?:\s|$)/iu.test(text)) continue;
-      notices.set(entry,text);
-      if (seen.has(text)) repeated.add(text);
-      seen.add(text);
+    let stored = this.d.session.records;
+    if (this.guidance?.isReservedAssistantProse) {
+      const seen = new Set<string>(), repeated = new Set<string>();
+      const notices = new Map<ContextRecord, string>();
+      for (const entry of stored) {
+        if (!hasRole(entry, 'assistant')) continue;
+        const text = textOf(entry).trim();
+        if (!this.guidance.isReservedAssistantProse(text)) continue;
+        notices.set(entry, text);
+        if (seen.has(text)) repeated.add(text);
+        seen.add(text);
+      }
+      if (repeated.size) stored = stored.filter(entry => !repeated.has(notices.get(entry) ?? ''));
     }
-    const stored = repeated.size ? records.filter(row => !repeated.has(notices.get(row) ?? '')) : records;
     const msgs = this.eventDelivery() === 'user' ? userEventFrames(stored) : stored;
     const head = this.sessionHead();
     if (head.length === 0) return [...msgs];
@@ -1388,6 +1387,7 @@ export class MainLoop {
     const { llm, session, log, bus, decl, persona } = this.d;
     const schemas = this.getToolSchemas();
     const endingTools = new Set(this.toolDefs.filter(def => def.endsTurn).map(def => def.name));
+    const silentExit = this.guidance?.silentExitTool;
     const caps = decl.rounds();
     this.roundsLastBatch = 0;
     // tap 接收流式增量；其异常只记日志，不中断模型调用。
@@ -1575,7 +1575,7 @@ export class MainLoop {
           const request = responseRequest(spec, outbound, rotateRead ? schemas.filter(s => s.name !== rotateRead) : schemas);
           // One correction only. Require a choice only when the model can
           // explicitly remain silent without taking any external action.
-          if (repairingTextOnly && endingTools.size > 0) request.tool_choice = 'required';
+          if (repairingTextOnly && silentExit && endingTools.has(silentExit)) request.tool_choice = 'required';
           res = await llm.respond(request, {
             context: outbound, nativeSpec: spec, onEvent,
             ...(persona.onToolGenerationRejected ? { toolGenerationRecovery: true } : {}),
@@ -1796,8 +1796,7 @@ export class MainLoop {
               log.warn('outputTap.onRoundEnd异常', { err: e });
             }
           }
-          const preview = assistant.map(entry => textOf(entry)).join(' ').trim().replace(/\s+/g, ' ').slice(0, 48);
-          log.warn('模型纯文本回复未调用工具，丢弃空转独白并注入一次纠正轮', { round, ...repair.details, preview });
+          log.warn('模型纯文本回复未调用工具，丢弃空转独白并注入一次纠正轮', { round, ...repair.details });
           noteRound('text-only-nudge', repair.details);
           repairContext = message('developer', repair.prompt, { ephemeral: true });
           this.takeReadyBeforeRequest = true;

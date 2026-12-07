@@ -1062,11 +1062,15 @@ export type WorldLifecycleEvent =
  */
 /** Optional per-loop policy. The engine owns scheduling and the persona interprets its channels. */
 export interface TurnGuidance {
+  /** Ending tool with no external effect, if the Persona offers one. */
+  readonly silentExitTool?: string;
   delivered(events: readonly EventEnvelope[]): void;
   carry(): string;
   pendingReply(outbound: readonly ContextRecord[], schemas: readonly ToolSchema[], reminded: boolean, round: number, hardCap: number): { prompt: string; event: string; warning: string } | null;
   repair(outbound: readonly ContextRecord[], assistant: readonly ContextRecord[], schemas: readonly ToolSchema[], actions: number): { prompt: string; details: Record<string, boolean> } | null;
   discard(assistant: readonly ContextRecord[], schemas: readonly ToolSchema[]): boolean;
+  /** Identify assistant prose that must not be repeated as an in-context example. */
+  isReservedAssistantProse?(text: string): boolean;
   prepareArgs(def: ToolDef, args: Record<string, unknown>, outbound: readonly ContextRecord[]): Record<string, unknown>;
   /** Return true if this receipt counts as an action for this batch. */
   accepted(def: ToolDef, args: Record<string, unknown> | null, text: string): boolean;

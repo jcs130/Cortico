@@ -2,19 +2,32 @@ import type { EventEnvelope, ToolDef, ToolSchema, TurnGuidance } from 'cortico/c
 import type { ContextRecord } from 'cortico/protocol/open-responses/context.ts';
 import { hasRole, textOf } from 'cortico/protocol/open-responses/context-helpers.ts';
 
-const DANMAKU_LINE_RE = /\[弹幕\|([^\]|\r\n]+)\]\s*([^\r\n]+)/gu;
+const DANMAKU_LINE_RE = /\[弹幕\|([^\]|\r\n]+)\]\s*([^\r\n]+)/u;
+const SYSTEM_IMITATION = /^\[\[system\]\](?:\s|$)/iu;
 const DANMAKU_STOPWORDS = new Set([
   '可以', '一下', '怎么', '什么', '这个', '那个', '去找', '看看', '我们', '你们', '还是', '或者', '现在', '这里', '那里', '大家', '知道',
 ]);
 
-function extractDanmakuLines(text: string): Array<{ user: string; text: string }> {
-  const found: Array<{ user: string; text: string }> = [];
-  for (const match of text.matchAll(DANMAKU_LINE_RE)) {
-    const user = (match[1] ?? '').trim();
-    const body = (match[2] ?? '').trim();
-    if (user && body) found.push({ user, text: body });
+function extractDanmaku(event: EventEnvelope): Array<{ user: string; text: string }> {
+  if (event.origin !== 'external' || event.source !== 'bilibili' || event.type !== 'bilibili.danmaku'
+      || event.contextDelivery === 'archive-only') return [];
+
+  const { body, uname, participants } = event.meta ?? {};
+  if (typeof body === 'string') {
+    const text = body.replace(/\s+/gu, ' ').trim().slice(0, 240);
+    if (!text) return [];
+    const participantNames: unknown[] = Array.isArray(participants)
+      ? participants.slice(0, 3).map(row => row?.uname) : [];
+    const names = [uname, ...participantNames]
+      .filter((name): name is string => typeof name === 'string')
+      .map(name => name.replace(/[\[\]|\r\n]/gu, ' ').trim().slice(0, 64))
+      .filter(Boolean);
+    return [...new Set(names)].slice(0, 3).map(user => ({ user, text }));
   }
-  return found;
+  const match = DANMAKU_LINE_RE.exec(event.text.slice(0, 1440));
+  const user = match?.[1]?.trim().slice(0, 64);
+  const text = match?.[2]?.trim().slice(0, 240);
+  return user && text ? [{ user, text }] : [];
 }
 
 function voiceAddressesDanmaku(voiceText: string, item: { user: string; text: string }): boolean {
@@ -34,14 +47,20 @@ function voiceAddressesDanmaku(voiceText: string, item: { user: string; text: st
 }
 
 export class LiveTurnGuidance implements TurnGuidance {
+  readonly silentExitTool = 'end_turn';
   private recentSpokenVoices: Array<{ text: string; at: number }> = [];
   private pendingDanmaku: Array<{ user: string; text: string; at: number; reminded: boolean }> = [];
+  private readonly reflexCursors = new Set<number>();
 
   delivered(delivered: readonly EventEnvelope[], now = Date.now()): void {
     this.pendingDanmaku = this.pendingDanmaku.filter((d) => now - d.at <= 180_000);
     for (const e of delivered) {
-      if (e.origin !== 'external') continue;
-      for (const parsed of extractDanmakuLines(e.text)) {
+      if (e.origin === 'external' && (e.source === 'minecraft' && ['minecraft.task', 'minecraft.reflex'].includes(e.type)
+        || e.source === 'mc-task-agent' && e.type === 'mc-task-agent.observation' && e.meta?.nativeType === 'minecraft.task')) {
+        this.reflexCursors.add(e.cursor);
+        if (this.reflexCursors.size > 32) this.reflexCursors.delete(this.reflexCursors.values().next().value!);
+      }
+      for (const parsed of extractDanmaku(e)) {
         const dup = this.pendingDanmaku.some((d) => d.user === parsed.user && d.text === parsed.text && now - d.at <= 30_000);
         if (!dup) {
           this.pendingDanmaku.push({ user: parsed.user, text: parsed.text, at: now, reminded: false });
@@ -51,7 +70,15 @@ export class LiveTurnGuidance implements TurnGuidance {
     }
   }
 
-  private isInActiveEmergency(recentText: string): boolean {
+  private isInActiveEmergency(outbound: readonly ContextRecord[]): boolean {
+    const evidence: string[] = [];
+    for (const row of outbound.slice(-6)) {
+      const refs = row.context.frame?.events;
+      if (!refs) continue;
+      const text = textOf(row);
+      for (const ref of refs) if (this.reflexCursors.has(ref.cursor)) evidence.push(text.slice(ref.start, ref.start + ref.chars));
+    }
+    const recentText = evidence.join('\n');
     const envTakeover = recentText.lastIndexOf('环境危机接管');
     const envRelease = recentText.lastIndexOf('环境冻结解除');
     if (envTakeover > envRelease) return true;
@@ -76,8 +103,7 @@ export class LiveTurnGuidance implements TurnGuidance {
     this.pendingDanmaku = this.pendingDanmaku.filter((d) => now - d.at <= 180_000);
     const unreplied = this.pendingDanmaku.filter((d) => !d.reminded);
     if (!unreplied.length) return null;
-    const recentBatchText = outbound.slice(-6).map((m) => textOf(m)).join('\n');
-    if (this.isInActiveEmergency(recentBatchText)) return null;
+    if (this.isInActiveEmergency(outbound)) return null;
     for (const item of unreplied) item.reminded = true;
     const itemsStr = unreplied.map((d) => `[弹幕|${d.user}] ${d.text}`).join('；');
     return { event: 'danmaku-reply-nudge', warning: '直播间弹幕尚未收到口播回应，注入一次提醒轮',
@@ -152,15 +178,18 @@ export class LiveTurnGuidance implements TurnGuidance {
 
   discard(assistant: readonly ContextRecord[], schemas: readonly ToolSchema[]) {
     return schemas.some(s => s.name === 'mc_do') && assistant.some(row =>
-      hasRole(row, 'assistant') && /^\[\[system\]\](?:\s|$)/iu.test(textOf(row).trim()));
+      hasRole(row, 'assistant') && this.isReservedAssistantProse(textOf(row).trim()));
   }
+
+  isReservedAssistantProse(text: string): boolean { return SYSTEM_IMITATION.test(text); }
 
   prepareArgs(def: ToolDef, args: Record<string, unknown>, outbound: readonly ContextRecord[]) {
     let effectiveArgs = args;
     if (def.name === 'avatar_voice' && args.priority === undefined) {
       const now = Date.now();
-      const hasUrgentContext = this.pendingDanmaku.some((d) => now - d.at <= 180_000)
-        || this.isInActiveEmergency(outbound.slice(-6).map((m) => textOf(m)).join('\n'));
+      const hasUrgentContext = this.pendingDanmaku.some((d) => now - d.at <= 180_000
+        && typeof args.text === 'string' && voiceAddressesDanmaku(args.text, d))
+        || this.isInActiveEmergency(outbound);
       const props = (def.parameters as { properties?: Record<string, unknown> } | undefined)?.properties;
       if (hasUrgentContext && props && 'priority' in props) {
         effectiveArgs = { ...args, priority: 'urgent' };
@@ -180,7 +209,7 @@ export class LiveTurnGuidance implements TurnGuidance {
           .slice(-3);
         this.recentSpokenVoices.push({ text: spoken, at: now });
         this.pendingDanmaku = this.pendingDanmaku.filter(
-          (d) => now - d.at <= 180_000 && !d.reminded && !voiceAddressesDanmaku(spoken, d),
+          (d) => now - d.at <= 180_000 && !voiceAddressesDanmaku(spoken, d),
         );
       }
     }
