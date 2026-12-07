@@ -14,6 +14,7 @@ import type { BotConfig } from '../../bots/corti-soulmate/assemble.ts';
 import type { ToolDef } from '../../src/core/types.ts';
 import {
   CALL_DEFERRED_TOOL_NAME,
+  SWITCH_SCENE_TOOL_NAME,
   TOOL_CATALOG_NAME,
   normalizeDisclosureConfig,
   partitionToolsForScene,
@@ -254,5 +255,90 @@ describe('Tool Disclosure · 渐进式工具披露与场景路由', () => {
       { tool: 'mc_goal', args: { action: 'status' } },
       { tool: 'write_file', args: { path: 'notes.md' } },
     ]);
+  });
+
+  it('将 mc_tool_help 纳入 mc-live 核心工具，并按 World 的 disclosureSceneHint 自动切换到 mc-building', () => {
+    const cfgAuto = normalizeDisclosureConfig({ enabled: true, scene: 'auto' });
+    const visibleWorlds = new Set(['mc-task-agent', 'avatar-stage']);
+    expect(resolveDisclosureScene(cfgAuto, visibleWorlds, { worldHints: ['mc-building'] })).toBe('mc-building');
+    expect(resolveDisclosureScene(cfgAuto, visibleWorlds, { worldHints: [null] })).toBe('mc-live');
+
+    const tools = [
+      heavyTool('mc_do'),
+      heavyTool('mc_tool_help', ['read']),
+      heavyTool('mc_blueprint'),
+      heavyTool('mc_blueprint_submit'),
+      heavyTool('mc_check', ['read']),
+      heavyTool('end_turn', ['flow']),
+    ];
+    const owners = new Map(tools.map((t) => [t.name, 'mc-task-agent']));
+    const mcLive = partitionToolsForScene(tools, owners, visibleWorlds, cfgAuto);
+    expect(mcLive.active.map((t) => t.name)).toContain('mc_tool_help');
+    expect(mcLive.active.map((t) => t.name)).not.toContain('mc_blueprint');
+
+    const mcBuilding = partitionToolsForScene(tools, owners, visibleWorlds, cfgAuto, { worldHints: ['mc-building'] });
+    expect(mcBuilding.scene).toBe('mc-building');
+    expect(mcBuilding.active.map((t) => t.name)).toContain('mc_blueprint');
+    expect(mcBuilding.active.map((t) => t.name)).toContain('mc_blueprint_submit');
+    expect(mcBuilding.active.map((t) => t.name)).toContain('mc_check');
+  });
+
+  it('switch_scene 在批内冻结 tools[] 并在下一批边界自动将 mc_blueprint 升入 Layer 1', async () => {
+    tmp = makeTmpDir();
+    const loaded = makeTestLoaded(tmp.dir, {
+      disclosure: { enabled: true, scene: 'auto' },
+    });
+    let hint: 'mc-building' | null = null;
+    const mcWorld = {
+      ...makeFakeIO('mc-task-agent', [
+        heavyTool('mc_do'),
+        heavyTool('mc_observe', ['read']),
+        heavyTool('mc_tool_help', ['read']),
+        heavyTool('mc_blueprint'),
+        heavyTool('mc_blueprint_submit'),
+        heavyTool('mc_check', ['read']),
+      ], 'MC CORE GUIDE'),
+      disclosureSceneHint: () => hint,
+    };
+    const persona = makeFakePersona([heavyTool('read_file', ['read'])], {
+      cfg: loaded.config,
+      worlds: [mcWorld],
+    });
+    const llm = new FakeLLM();
+    llm.script(
+      toolReply([{ name: SWITCH_SCENE_TOOL_NAME, args: { scene: 'mc-building', reason: 'build house' }, id: 's1' }]),
+      textReply('queued switch'),
+      textReply('ready to build with blueprints'),
+    );
+    const core = new Core(loaded, { persona, worlds: [mcWorld], llm });
+    await core.start();
+
+    core.bus.push({
+      event: core.store.append({
+        type: 'test.b1', ts: new Date().toISOString(), source: 'mc-task-agent', origin: 'external', text: 'batch 1',
+      }),
+    }, { trigger: 'flush' });
+    await sleep(120);
+
+    // Batch 1 (2 LLM calls) kept tools[] frozen without mc_blueprint.
+    expect(llm.calls.length).toBe(2);
+    expect(JSON.stringify(llm.calls[0].tools)).toBe(JSON.stringify(llm.calls[1].tools));
+    expect((llm.calls[0].tools ?? []).map((t) => t.name)).not.toContain('mc_blueprint');
+
+    core.bus.push({
+      event: core.store.append({
+        type: 'test.b2', ts: new Date().toISOString(), source: 'mc-task-agent', origin: 'external', text: 'batch 2',
+      }),
+    }, { trigger: 'flush' });
+    await sleep(120);
+    await core.stop();
+
+    // Batch 2 (3rd LLM call) now has mc_blueprint & mc_blueprint_submit active in Layer 1!
+    expect(llm.calls.length).toBe(3);
+    const batch2Tools = (llm.calls[2].tools ?? []).map((t) => t.name);
+    expect(batch2Tools).toContain('mc_blueprint');
+    expect(batch2Tools).toContain('mc_blueprint_submit');
+    expect(batch2Tools).toContain('mc_check');
+    expect(String(llm.calls[2].messages[0].content)).toContain('当前场景: mc-building');
   });
 });
