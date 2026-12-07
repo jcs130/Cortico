@@ -97,6 +97,13 @@ export function coreConfigGroup(language: Language): ConfigGroup {
           'x-hot': true,
           description: t.logAreas.description,
         },
+        'tools.disclosure.scene': {
+          type: 'string',
+          title: t.disclosureScene.title,
+          enum: ['auto', 'mc-live', 'mc-building', 'chat-stream', 'custom'],
+          'x-hot': true,
+          description: t.disclosureScene.description,
+        },
       },
     },
   };
@@ -115,6 +122,16 @@ export const CORE_DEFAULTS = {
   paths: { memory: 'memory', data: 'data' },
   batching: { quietGapMs: 2500, minBatchAgeMs: 0, maxBatchAgeMs: 15000, maxBatchSize: 100 },
   context: { keepPastThinking: true },
+  tools: {
+    disclosure: {
+      enabled: false,
+      scene: 'auto' as import('./types.ts').ToolDisclosureScene,
+      alwaysActive: [] as string[],
+      alwaysDeferred: [] as string[],
+      deferWorldPrompts: [] as string[],
+      coreTools: [] as string[],
+    },
+  },
   logging: { file: 'debug' as const, stdout: 'info' as const, areas: '' },
 } as const;
 

@@ -1000,6 +1000,8 @@ export interface World {
    * 网络检查须在 stop() 的既有期限内完成并缓存。label、detail 与 manualAction 按 `language` 给。
    */
   shutdownVerification?(language: Language): readonly ShutdownExternalCheck[];
+  /** Optional scene hint for progressive tool disclosure when `tools.disclosure.scene === "auto"`. */
+  disclosureSceneHint?(): Exclude<ToolDisclosureScene, 'auto'> | null | undefined;
 }
 
 /** text 按序拼入 system 前缀；title 仅用于显示。 */
@@ -1245,6 +1247,23 @@ export interface LLMProviderEntry {
   multimodal?: boolean;
 }
 
+/** 工具渐进式披露的场景预设；auto 按当前可见 World 自动判定。 */
+export type ToolDisclosureScene = 'auto' | 'mc-live' | 'chat-stream' | 'mc-building' | 'custom';
+
+/**
+ * 渐进式工具披露配置。启用后，当前场景高频工具直接挂载到 `tools[]`，
+ * 低频工具与非活跃 World 环境手册下沉到 `tool_catalog` / `call_deferred_tool` 按需加载。
+ * 单次 session/交接周期内 `tools[]` 保持冻结，不破坏前缀 KV 缓存。
+ */
+export interface ToolDisclosureConfig {
+  enabled: boolean;
+  scene: ToolDisclosureScene;
+  alwaysActive?: string[];
+  alwaysDeferred?: string[];
+  deferWorldPrompts?: string[];
+  coreTools?: string[];
+}
+
 /**
  * Core 的运行配置；部署层合并各组件的配置段。
  * 模型设置归 provider，session 轮数及上下文阶段预算归 Persona。
@@ -1269,6 +1288,10 @@ export interface CoreConfig {
   context: {
     /** 是否在请求中保留 provider 支持回传的历史推理内容；不改变已保存的 session。 */
     keepPastThinking: boolean;
+  };
+  /** 工具渐进式披露与场景路由（缺省禁用，保持全量工具行为）。 */
+  tools?: {
+    disclosure?: Partial<ToolDisclosureConfig>;
   };
   batching: {
     /** debounce 批距末次事件到达的等待时间。 */
