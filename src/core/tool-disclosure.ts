@@ -106,6 +106,10 @@ const MC_BUILDING_EXTRA_TOOLS: readonly string[] = [
   'mymc_window',
 ];
 
+// These stay callable through disclosure while building, but their schemas
+// need not occupy the construction request's stable tool prefix.
+const MC_BUILDING_DEFERRED_TOOLS = new Set(['mc_view_map', 'mymc_view_map', 'append_file']);
+
 const CHAT_STREAM_CORE_TOOLS: readonly string[] = [
   'avatar_voice',
   'avatar_music',
@@ -240,7 +244,10 @@ export interface PartitionedTools {
 function coreToolSetForScene(scene: ResolvedDisclosureScene, cfg: NormalizedDisclosureConfig): Set<string> {
   const base =
     scene === 'mc-live' ? MC_LIVE_CORE_TOOLS
-      : scene === 'mc-building' ? [...MC_LIVE_CORE_TOOLS, ...MC_BUILDING_EXTRA_TOOLS]
+      : scene === 'mc-building' ? [
+        ...MC_LIVE_CORE_TOOLS.filter(name => !MC_BUILDING_DEFERRED_TOOLS.has(name)),
+        ...MC_BUILDING_EXTRA_TOOLS,
+      ]
         : scene === 'chat-stream' ? CHAT_STREAM_CORE_TOOLS
           : [...cfg.coreTools, 'end_turn'];
   const set = new Set<string>(base);
@@ -370,7 +377,7 @@ function compactSummaryLine(description: string): string {
 function formatToolSchemaEntry(def: ToolDef, full: boolean): Record<string, unknown> {
   return full
     ? { name: def.name, description: def.description, parameters: def.parameters }
-    : { name: def.name, summary: compactSummaryLine(def.description), parameters: def.parameters };
+    : { name: def.name, summary: compactSummaryLine(def.description) };
 }
 
 export interface DisclosureMetaToolDeps {
@@ -387,13 +394,12 @@ export function buildDisclosureMetaTools(deps: DisclosureMetaToolDeps): ToolDef[
   const catalogTool: ToolDef = {
     name: TOOL_CATALOG_NAME,
     description:
-      'Inspect deferred tools (exact parameters) and deferred world manuals on demand. ' +
-      'Pass pack (e.g. "mc-building", "mc-advanced", "stage-media", "workspace-extra"), name (single tool), world (world manual id), or query (keyword). Empty args lists all packs.',
+      'Discover deferred tools and world manuals on demand. Use pack or query for summaries, name for one exact tool schema, or world for its manual. Empty args lists packs.',
     tags: ['read'],
     parameters: {
       type: 'object',
       properties: {
-        pack: { type: 'string', description: 'Pack ID to expand (schemas + attached world manuals).' },
+        pack: { type: 'string', description: 'Pack ID for tool summaries and related world manuals.' },
         name: { type: 'string', description: 'Exact tool name to inspect full schema.' },
         world: { type: 'string', description: 'Deferred world ID (e.g. "aigc", "desktop-pet", "console") to read its manual.' },
         query: { type: 'string', description: 'Keyword to search deferred tools and packs.' },
@@ -468,16 +474,20 @@ export function buildDisclosureMetaTools(deps: DisclosureMetaToolDeps): ToolDef[
           };
         }
         const manuals: Record<string, string> = {};
+        let inlineManualBudget = 1_600;
         for (const wId of pack.deferredWorlds) {
           const text = await deps.resolveWorldManual(wId);
-          if (text) manuals[wId] = text;
+          if (!text || text.length > inlineManualBudget) continue;
+          manuals[wId] = text;
+          inlineManualBudget -= text.length;
         }
         return JSON.stringify({
           pack: pack.id,
           label: pack.label,
-          usage: `Use ${CALL_DEFERRED_TOOL_NAME}({"name":"<tool>","arguments":{...}}) to invoke any tool below.`,
+          usage: `Inspect one schema with ${TOOL_CATALOG_NAME}({"name":"<tool>"}), then call ${CALL_DEFERRED_TOOL_NAME}. Use world to read a related manual.`,
+          ...(pack.deferredWorlds.length > 0 ? { deferredWorlds: pack.deferredWorlds } : {}),
           ...(Object.keys(manuals).length > 0 ? { manuals } : {}),
-          tools: pack.tools.map((t) => formatToolSchemaEntry(t, true)),
+          tools: pack.tools.map((t) => formatToolSchemaEntry(t, false)),
         });
       }
 
@@ -490,9 +500,10 @@ export function buildDisclosureMetaTools(deps: DisclosureMetaToolDeps): ToolDef[
           .filter((w) => w.toLowerCase().includes(query));
         return JSON.stringify({
           query,
-          matchedTools: hits.slice(0, 12).map((t) => formatToolSchemaEntry(t, true)),
+          matchedTools: hits.slice(0, 12).map((t) => formatToolSchemaEntry(t, false)),
           matchedWorlds: worldHits,
           totalMatchedTools: hits.length,
+          ...(hits.length ? { next: `Inspect a matching tool with ${TOOL_CATALOG_NAME}({"name":"<tool>"}).` } : {}),
         });
       }
 

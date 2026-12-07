@@ -2372,6 +2372,7 @@ export class MainLoop {
 
   private async performSystemPrefixReload(generation: number): Promise<void> {
     const { session, log } = this.d;
+    const previousScene = this.disclosurePartition?.scene ?? null;
     const sysMsg = await this.buildSystem();
     if (!this.active(generation)) return;
     const snapshot = [...session.records];
@@ -2379,7 +2380,11 @@ export class MainLoop {
     while (tailStart < snapshot.length && hasRole(snapshot[tailStart], 'system')) tailStart++;
     session.reset([sysMsg, ...snapshot.slice(tailStart)]);
     this.d.transcript?.boundary('prefix-reload', { keptMessages: snapshot.length - tailStart });
-    log.emit('warn', '当前session系统前缀已重载', { event: 'prefix-reload', data: { keptMessages: snapshot.length - tailStart } });
+    log.emit('warn', '当前session系统前缀已重载', { event: 'prefix-reload', data: {
+      keptMessages: snapshot.length - tailStart, previousScene, scene: this.disclosurePartition?.scene ?? null,
+      activeTools: this.toolDefs.length, deferredTools: this.deferredToolDefs.length,
+      estimatedToolTokens: this.estimateTools(),
+    } });
   }
 
   /** 每次已发出的 HTTP 尝试均记账；未报告的 token 维度保留为未知。 */

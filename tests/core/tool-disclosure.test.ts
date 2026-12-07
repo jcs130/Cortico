@@ -11,13 +11,14 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { Core } from './fixture-core.ts';
 import type { LoadedConfig } from '../../src/core/config.ts';
 import type { BotConfig } from '../../bots/corti-soulmate/assemble.ts';
-import type { ToolDef } from '../../src/core/types.ts';
+import type { ToolCallContext, ToolDef } from '../../src/core/types.ts';
 import { message } from '../../src/protocol/open-responses/context.ts';
 import {
   CALL_DEFERRED_TOOL_NAME,
   DISCLOSURE_INDEX_START,
   SWITCH_SCENE_TOOL_NAME,
   TOOL_CATALOG_NAME,
+  buildDisclosureMetaTools,
   normalizeDisclosureConfig,
   partitionToolsForScene,
   resolveDisclosureScene,
@@ -68,6 +69,26 @@ describe('Tool Disclosure · 渐进式工具披露与场景路由', () => {
   afterEach(() => {
     tmp?.cleanup();
     tmp = null;
+  });
+
+  it('lists pack and search matches compactly and keeps focused schema and manual reads available', async () => {
+    const manual = 'full manual '.repeat(300);
+    const def = heavyTool('aigc_create');
+    const config = normalizeDisclosureConfig({ enabled: true });
+    const partition = partitionToolsForScene([def], new Map([[def.name, 'aigc']]), new Set(['mc-task-agent', 'aigc']), config);
+    const catalog = buildDisclosureMetaTools({
+      getPartition: () => partition,
+      resolveWorldManual: async (id) => id === 'aigc' ? manual : null,
+      executeDeferred: async () => ({ text: 'unused' }),
+    }).find(tool => tool.name === TOOL_CATALOG_NAME)!;
+    const inspect = async (args: Record<string, unknown>) => JSON.parse(String(await catalog.handler(args, {} as ToolCallContext)));
+    const pack = await inspect({ pack: 'stage-media' });
+    expect(pack.tools).toEqual([{ name: def.name, summary: expect.any(String) }]);
+    expect(pack.deferredWorlds).toEqual(['aigc']);
+    expect(pack.manuals).toBeUndefined();
+    expect((await inspect({ query: 'aigc' })).matchedTools).toEqual(pack.tools);
+    expect((await inspect({ name: def.name })).tool.parameters).toEqual(def.parameters);
+    expect((await inspect({ world: 'aigc' })).manual).toBe(manual);
   });
 
   it('按可见 World 自动选择场景，显式 mc-building 提升建筑工具到 Layer 1', () => {
@@ -269,6 +290,7 @@ describe('Tool Disclosure · 渐进式工具披露与场景路由', () => {
     const tools = [
       heavyTool('mc_do'),
       heavyTool('mc_tool_help', ['read']),
+      heavyTool('mc_view_map', ['read']),
       heavyTool('mc_blueprint'),
       heavyTool('mc_blueprint_submit'),
       heavyTool('mc_check', ['read']),
@@ -284,6 +306,12 @@ describe('Tool Disclosure · 渐进式工具披露与场景路由', () => {
     expect(mcBuilding.active.map((t) => t.name)).toContain('mc_blueprint');
     expect(mcBuilding.active.map((t) => t.name)).toContain('mc_blueprint_submit');
     expect(mcBuilding.active.map((t) => t.name)).toContain('mc_check');
+    expect(mcLive.active.map((t) => t.name)).toContain('mc_view_map');
+    expect(mcBuilding.active.map((t) => t.name)).not.toContain('mc_view_map');
+    expect(mcBuilding.deferred.map((t) => t.name)).toContain('mc_view_map');
+    const pinned = partitionToolsForScene(tools, owners, visibleWorlds, { ...cfgAuto, alwaysActive: ['mc_view_map'] },
+      { worldHints: hint });
+    expect(pinned.active.map((t) => t.name)).toContain('mc_view_map');
   });
 
   it('switch_scene 在批内冻结 tools[] 并在下一批边界自动将 mc_blueprint 升入 Layer 1', async () => {
@@ -296,6 +324,7 @@ describe('Tool Disclosure · 渐进式工具披露与场景路由', () => {
         heavyTool('mc_do'),
         heavyTool('mc_observe', ['read']),
         heavyTool('mc_tool_help', ['read']),
+        heavyTool('mc_view_map', ['read']),
         heavyTool('mc_blueprint'),
         heavyTool('mc_blueprint_submit'),
         heavyTool('mc_check', ['read']),
@@ -329,6 +358,7 @@ describe('Tool Disclosure · 渐进式工具披露与场景路由', () => {
     expect(llm.calls.length).toBe(2);
     expect(JSON.stringify(llm.calls[0].tools)).toBe(JSON.stringify(llm.calls[1].tools));
     expect((llm.calls[0].tools ?? []).map((t) => t.name)).not.toContain('mc_blueprint');
+    expect((llm.calls[0].tools ?? []).map((t) => t.name)).toContain('mc_view_map');
 
     core.bus.push({
       event: core.store.append({
@@ -342,6 +372,7 @@ describe('Tool Disclosure · 渐进式工具披露与场景路由', () => {
     expect(batch2Tools).toContain('mc_blueprint');
     expect(batch2Tools).toContain('mc_blueprint_submit');
     expect(batch2Tools).toContain('mc_check');
+    expect(batch2Tools).not.toContain('mc_view_map');
     expect(batch2Tools).toContain(SWITCH_SCENE_TOOL_NAME);
     expect(String(llm.calls[2].messages[0].content)).toContain('当前场景: mc-building');
 
@@ -357,6 +388,7 @@ describe('Tool Disclosure · 渐进式工具披露与场景路由', () => {
     await core.stop();
     expect(llm.calls.length).toBe(6);
     expect(llm.calls[5].tools?.map((tool) => tool.name)).not.toContain('mc_blueprint');
+    expect(llm.calls[5].tools?.map((tool) => tool.name)).toContain('mc_view_map');
   });
 
   it('恢复旧场景前缀后，在新批次采纳世界提示和操作员固定场景', async () => {
