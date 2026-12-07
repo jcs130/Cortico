@@ -50,6 +50,10 @@ const coreGroupZh = {
     title: '按区域覆盖落盘门槛',
     description: "以逗号分隔 `区域=级别`，例如 `core.loop=trace,WebUI=warn`；支持 `.*`。最长匹配前缀优先，未匹配的区域使用默认门槛。",
   },
+  disclosureScene: {
+    title: '工具披露场景',
+    description: '在批次边界应用。auto 根据可见 World 及其场景提示选择工具组。',
+  },
 };
 export const coreGroupEn: typeof coreGroupZh = {
   title: "Event batching, reasoning and logging",
@@ -90,6 +94,10 @@ export const coreGroupEn: typeof coreGroupZh = {
   logAreas: {
     title: 'Per-area file threshold overrides',
     description: "Comma-separated `area=level`, such as `core.loop=trace,WebUI=warn`; `.*` is supported. The longest matching prefix applies. Unmatched areas use the default threshold.",
+  },
+  disclosureScene: {
+    title: 'Tool disclosure scene',
+    description: 'Applied at batch boundaries. Auto selects a tool set from the visible Worlds and their scene hints.',
   },
 };
 export const coreGroupText = (language: Language) => pick(language, {

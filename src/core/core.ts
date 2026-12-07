@@ -242,8 +242,7 @@ export class Core<C extends CoreConfig = CoreConfig> {
       },
       personaState: () => this.state.data.persona,
       savePersonaState: () => this.state.save(),
-      toolsTagged: (tag) =>
-        new Set(this.loop.getToolSchemas().filter((t) => t.tags.includes(tag)).map((t) => t.name)),
+      toolsTagged: (tag) => this.loop.getToolsTagged(tag),
       blob: (handle) => this.resolveBlob(handle),
       log: this.log.child('persona'),
     };

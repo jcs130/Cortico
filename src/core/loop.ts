@@ -47,7 +47,21 @@ import type { WakeBus } from './bus.ts';
 import type { SessionLog } from './session.ts';
 import type { CoreState } from './state.ts';
 import type { AttemptRecordOptions, SessionHandle, SessionTracker } from './sessions.ts';
-import { collectWorldContexts, joinSegments, type EnvPromptDirs } from './prefix.ts';
+import { collectWorldContexts, joinSegments, renderWorldEnvPrompt, type EnvPromptDirs } from './prefix.ts';
+import {
+  buildDisclosureMetaTools,
+  canSwitchDisclosureScene,
+  DISCLOSURE_INDEX_START,
+  normalizeDisclosureConfig,
+  partitionToolsForScene,
+  renderDisclosureIndex,
+  resolveDeferredWorldIds,
+  resolveDisclosureScene,
+  splitWorldPrompts,
+  SWITCH_SCENE_TOOL_NAME,
+  type PartitionedTools,
+  type ResolvedDisclosureScene,
+} from './tool-disclosure.ts';
 import { recordToolCall, type ToolCallLog } from './tool-log.ts';
 import type { Transcript } from './transcript.ts';
 import { setAnchors, withAnchors } from './log-context.ts';
@@ -298,6 +312,10 @@ export class MainLoop {
   private running = false;
   private stopFn: (() => void) | null = null;
   private toolDefs: ToolDef[] = [];
+  private deferredToolDefs: ToolDef[] = [];
+  private disclosurePartition: PartitionedTools | null = null;
+  private disclosureSceneOverride: ResolvedDisclosureScene | null = null;
+  private deferredWorldPrompts = new Map<string, string>();
   private batchesHandled = 0;
   private roundsLastBatch = 0;
   /** 按来源记录最近一次已真实投递给模型的外部事件（跨上下文交接保留，供工具证据查询回退）。 */
@@ -509,7 +527,7 @@ export class MainLoop {
    * World 之间、与 Persona 声明的自有工具及保留帧重名时，装配层拒绝挂载。
    * Persona 未声明自有工具名时，此处保留先注册项并告警。
    */
-  private assembleTools(hiddenToolNames: Set<string>): void {
+  private assembleTools(hiddenToolNames: Set<string>, visibleIds: ReadonlySet<string>): void {
     const { decl, log } = this.d;
     const defs: ToolDef[] = [];
     const seen = new Set<string>();
@@ -531,7 +549,114 @@ export class MainLoop {
       seen.add(def.name);
       defs.push(def);
     }
-    this.toolDefs = defs;
+
+    const disclosureCfg = normalizeDisclosureConfig(this.d.cfg.tools?.disclosure);
+    if (disclosureCfg.scene !== 'auto') this.disclosureSceneOverride = null;
+    if (!disclosureCfg.enabled) {
+      this.toolDefs = defs;
+      this.deferredToolDefs = [];
+      this.disclosurePartition = null;
+      this.disclosureSceneOverride = null;
+      return;
+    }
+
+    const partition = partitionToolsForScene(defs, this.worldToolOwners, visibleIds, disclosureCfg, {
+      overrideScene: this.disclosureSceneOverride,
+      worldHints: this.collectDisclosureWorldHints(),
+    });
+    this.disclosurePartition = partition;
+    this.deferredToolDefs = partition.deferred;
+    const metaTools = buildDisclosureMetaTools({
+      getPartition: () => this.disclosurePartition ?? partition,
+      resolveWorldManual: async (worldId) => {
+        const cached = this.deferredWorldPrompts.get(worldId);
+        if (cached !== undefined) return cached;
+        const mod = this.d.worlds.visible().find((w) => w.id === worldId);
+        if (!mod) return null;
+        try {
+          const { text } = await renderWorldEnvPrompt(mod, this.d.dirs);
+          if (text) this.deferredWorldPrompts.set(worldId, text);
+          return text || null;
+        } catch {
+          return null;
+        }
+      },
+      executeDeferred: (target, targetArgs, ctx) => runToolHandler(
+        target,
+        targetArgs,
+        ctx,
+        ctx.callId ?? '',
+        this.d.decl.id,
+        this.d.log,
+        this.d.toolLog,
+        () => this.activeNow(),
+        this.worldToolOwners.get(target.name),
+        this.currentRound?.interrupt.signal,
+        this.toolStarted,
+      ),
+      ...(canSwitchDisclosureScene(disclosureCfg, visibleIds) ? {
+        switchScene: (scene, reason) => {
+          const current = normalizeDisclosureConfig(this.d.cfg.tools?.disclosure);
+          const ids = new Set(this.d.worlds.visible().map((w) => w.id));
+          if (!canSwitchDisclosureScene(current, ids)) {
+            return { text: 'Automatic scene switching is unavailable for the current configuration or Worlds.', failed: true as const };
+          }
+          this.disclosureSceneOverride = scene === 'auto' ? null : scene;
+          const next = resolveDisclosureScene(current, ids, {
+            overrideScene: this.disclosureSceneOverride,
+            worldHints: this.collectDisclosureWorldHints(),
+          });
+          const pendingReload = next !== this.disclosurePartition?.scene;
+          log.info('工具披露场景选择', { event: 'disclosure-scene-switch', data: { scene, next, reason, pendingReload } });
+          return { text: JSON.stringify({ scene: next, mode: scene, pendingReload }) };
+        },
+      } : {}),
+    });
+    this.toolDefs = [...partition.active, ...metaTools];
+  }
+
+  private collectDisclosureWorldHints(): Map<string, ResolvedDisclosureScene> {
+    const hints = new Map<string, ResolvedDisclosureScene>();
+    for (const w of this.d.worlds.visible()) {
+      try {
+        const hint = w.disclosureSceneHint?.();
+        if (hint) hints.set(w.id, hint);
+      } catch {
+        // Ignore transient world hint errors during prefix assembly.
+      }
+    }
+    return hints;
+  }
+
+  private shouldReloadSceneAtBoundary(): boolean {
+    const cfg = normalizeDisclosureConfig(this.d.cfg.tools?.disclosure);
+    if (!cfg.enabled || !this.disclosurePartition) return cfg.enabled !== (this.disclosurePartition !== null);
+    const visibleIds = new Set(this.d.worlds.visible().map((w) => w.id));
+    const expected = resolveDisclosureScene(cfg, visibleIds, {
+      overrideScene: this.disclosureSceneOverride,
+      worldHints: this.collectDisclosureWorldHints(),
+    });
+    return expected !== this.disclosurePartition.scene
+      || canSwitchDisclosureScene(cfg, visibleIds) !== this.hasDisclosureSceneSwitch();
+  }
+
+  private hasDisclosureSceneSwitch(): boolean {
+    return this.toolDefs.some((def) => def.name === SWITCH_SCENE_TOOL_NAME);
+  }
+
+  private disclosureIndexText(): string {
+    return this.disclosurePartition
+      ? renderDisclosureIndex(this.disclosurePartition, this.hasDisclosureSceneSwitch())
+      : '';
+  }
+
+  /** 查找可执行工具定义（优先活跃层，其次按需下沉层以支持模型凭习惯直接调用的透明回退）。 */
+  private findExecutableTool(name: string): ToolDef | undefined {
+    return this.toolDefs.find((t) => t.name === name) ?? this.deferredToolDefs.find((t) => t.name === name);
+  }
+
+  private allExecutableTools(): ToolDef[] {
+    return this.deferredToolDefs.length > 0 ? [...this.toolDefs, ...this.deferredToolDefs] : this.toolDefs;
   }
 
   /** 空 tags 只报告一次。 */
@@ -561,10 +686,10 @@ export class MainLoop {
         .filter((m) => !visibleIds.has(m.id))
         .flatMap((m) => toolNames.get(m) ?? []),
     );
-    this.assembleTools(hiddenToolNames);
     this.appliedVisibleWorlds = visibleIds;
     this.appliedWorldTools = new Map(visible.map((m) => [m.id, (toolNames.get(m) ?? []).join(',')]));
     this.worldToolOwners = new Map(visible.flatMap((m) => (toolNames.get(m) ?? []).map((name) => [name, m.id] as const)));
+    this.assembleTools(hiddenToolNames, visibleIds);
     return { visible, failed };
   }
 
@@ -582,12 +707,27 @@ export class MainLoop {
     for (const { world, detail } of stillMounted) this.d.onWorldFailed(world, detail);
     if (stillMounted.length > 0) ({ visible } = this.bindWorlds());
     const bound = new Set(visible.map((m) => m.id));
+    const boundContexts = contexts.filter((context) => bound.has(context.id));
+
+    const disclosureCfg = normalizeDisclosureConfig(cfg.tools?.disclosure);
+    let activeWorldContexts = boundContexts;
+    if (disclosureCfg.enabled && this.disclosurePartition) {
+      const deferredWorldIds = resolveDeferredWorldIds(disclosureCfg, this.disclosurePartition.scene, bound);
+      const split = splitWorldPrompts(boundContexts, deferredWorldIds);
+      activeWorldContexts = split.active;
+      this.deferredWorldPrompts = split.deferred;
+    } else {
+      this.deferredWorldPrompts.clear();
+    }
+
     const segments = await persona.systemSegments({
       now,
       timezone: cfg.timezone,
-      worlds: contexts.filter((context) => bound.has(context.id)),
+      worlds: activeWorldContexts,
     });
-    return message('system', joinSegments(segments));
+    const baseText = joinSegments(segments);
+    const indexText = this.disclosureIndexText();
+    return message('system', indexText ? `${baseText}${indexText}` : baseText);
   }
 
   /**
@@ -1098,7 +1238,11 @@ export class MainLoop {
       return;
     }
 
-    if (this.bindWorlds().failed) {
+    const { failed } = this.bindWorlds();
+    const system = hasRole(session.records[0], 'system') ? textOf(session.records[0]) : '';
+    const indexAt = system.lastIndexOf(DISCLOSURE_INDEX_START);
+    const savedIndex = indexAt >= 0 ? system.slice(indexAt) : '';
+    if (failed || savedIndex !== this.disclosureIndexText()) {
       await this.performSystemPrefixReload(generation);
       if (!this.active(generation)) return;
     }
@@ -1149,6 +1293,10 @@ export class MainLoop {
         // 空闲时由 WebUI 触发的截断/前缀重载可能仍在收尾；新 batch 等维护完成再投递。
         await this.maintenanceChain;
         if (!this.active(generation)) break;
+        if (this.shouldReloadSceneAtBoundary()) {
+          await this.enqueueMaintenance(() => this.performSystemPrefixReload(generation), generation);
+          if (!this.active(generation)) break;
+        }
         this.processingBatch = true;
         this.takeReadyBeforeRequest = false;
         try {
@@ -1183,6 +1331,9 @@ export class MainLoop {
         }
         // 异常退出由 stop 释放排队请求；只有正常批次边界执行重载与清空。
         await this.flushBoundaryMaintenance();
+        if (this.active(generation) && this.shouldReloadSceneAtBoundary()) {
+          await this.enqueueMaintenance(() => this.performSystemPrefixReload(generation), generation);
+        }
       }
     } finally {
       this.stop();
@@ -1302,7 +1453,7 @@ export class MainLoop {
       // barrierAfter 阻止之后的调用提前执行。
       const eager = tap
         ? new EagerDispatch(
-            () => this.toolDefs, ctx, log, decl.id, this.d.toolLog,
+            () => this.allExecutableTools(), ctx, log, decl.id, this.d.toolLog,
             () => this.active(generation),
             (name) => this.worldToolOwners.get(name),
             flight.interrupt.signal,
@@ -1602,7 +1753,7 @@ export class MainLoop {
           barrierHit = true;
           continue;
         }
-        const def = this.toolDefs.find((t) => t.name === call.name);
+        const def = this.findExecutableTool(call.name);
         const pastBarrier = barrierHit;
         if (pastBarrier && !def?.streamsOutput) {
           barrierSkipped.push(results.length);
@@ -2330,11 +2481,27 @@ export class MainLoop {
     return { event };
   }
 
-  /** 当前工具 schema，供模型与 WebUI 使用；run() 前为空。tags 保留声明方的分类。 */
+  /** 当前发给模型的工具 schema，供模型与 WebUI 使用；run() 前为空。tags 保留声明方的分类。 */
   getToolSchemas(): Array<ToolSchema & { tags: readonly ToolTag[] }> {
     return this.toolDefs.map(({ name, description, parameters, tags }) => ({
       name, description, parameters, tags,
     }));
+  }
+
+  /** 按标签查询全部已绑定工具（含渐进披露下沉层），供交接笔记等语义归类使用。 */
+  getToolsTagged(tag: ToolTag): Set<string> {
+    return new Set(this.allExecutableTools().filter((t) => t.tags.includes(tag)).map((t) => t.name));
+  }
+
+  /** 返回渐进式工具披露的当前分区快照（未启用时为 null）。 */
+  getDisclosureSummary(): { scene: string; activeCount: number; deferredCount: number; deferredWorlds: string[] } | null {
+    if (!this.disclosurePartition) return null;
+    return {
+      scene: this.disclosurePartition.scene,
+      activeCount: this.toolDefs.length,
+      deferredCount: this.deferredToolDefs.length,
+      deferredWorlds: this.disclosurePartition.packs.flatMap((p) => p.deferredWorlds),
+    };
   }
 
   getStatus(): LoopStatus {
