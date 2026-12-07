@@ -1,3 +1,4 @@
+import { LiveTurnGuidance } from '../../bots/cortiv/persona/turn-guidance.ts';
 import { FixtureHandoffResult as ContextHandoffResult } from './fixture-protocol.ts';
 import { createResponse, type StreamEvent, type FunctionCall } from '../../src/protocol/open-responses/index.ts';
 import { GenerationError, unknownMeters, type GenerateOptions, type ProviderAttempt } from '../../src/core/generation.ts';
@@ -58,7 +59,7 @@ interface RigOptions {
   /** 对模型隐藏但仍挂载运行的 World id。 */
   hiddenWorlds?: string[];
   /** 时机钩子,直接装到假Persona上 */
-  hooks?: Pick<Persona, 'onTurnEnded' | 'onIdle' | 'onStallsRecovered' | 'onDelivery' | 'onToolGenerationRejected' | 'onGeneratedToolArgumentsRejected'>;
+  hooks?: Pick<Persona, 'createTurnGuidance' | 'onTurnEnded' | 'onIdle' | 'onStallsRecovered' | 'onDelivery' | 'onToolGenerationRejected' | 'onGeneratedToolArgumentsRejected'>;
   /** 记录 schedule_wake 对 timers 原语的调用。 */
   onTimerSet?: (atIso: string, payload: Record<string, unknown>) => void;
   /** fork 工具的执行函数。 */
@@ -201,13 +202,14 @@ function makeRig(opts: RigOptions = {}) {
     start() {
       runPromise = loop.run();
     },
-    pushEvent(text: string) {
+    pushEvent(text: string, eventFields?: Partial<Pick<EventEnvelope, 'type' | 'source' | 'meta'>>) {
       const event = store.append({
         type: 'qq.message',
         ts: `2026-07-17T10:0${++eventSeq % 10}:00+08:00`,
         source: 'qq',
         origin: 'external',
         text,
+        ...eventFields,
       });
       bus.push({ event }, { trigger: 'flush' });
       return event;
@@ -3410,6 +3412,121 @@ describe("MainLoop endsTurn", () => {
     handler: async () => '[turn ended]',
   };
 
+  it('only yields on repeated advancing background reads, retaining results and waking again', async () => {
+    let n = 0;
+    const poll: ToolDef = { ...makeTool('poll', ''), handler: async () => {
+      const [key, progress] = ([['a',1], ['a',1], ['b',2], ['a',2], ['a',3], ['a',4], ['a',5]] as const)[n++];
+      return { text: 'running', backgroundPoll: { key, progress }, ...(n === 4 ? {failed:true as const} : {}) };
+    } };
+    rig = makeRig({ worlds: [makeFakeIO('qq', [poll, makeTool('other','ok'),endTurn])] });
+    rig.start();
+    await until(() => rig.llm.calls.length >= 1);
+    const base = rig.llm.calls.length;
+    for (let i=1; i<=7; i++) rig.llm.script(toolReply([{name:'poll',id:'poll'+i},
+      ...(i===6 ? [{name:'other',id:'mixed'}] : [])]));
+    rig.llm.script(toolReply([{name:'end_turn',id:'late'}]));
+    rig.pushEvent('start');
+    await until(() => rig.session.messages.some(m=>m.tool_call_id==='poll7'));
+    await sleep(80);
+    expect(rig.llm.calls.length).toBe(base+7);
+    expect(rig.session.messages.find(m=>m.tool_call_id==='poll7')?.content).toContain('任务尚未完成');
+    rig.pushEvent('finished');
+    await until(() => rig.session.messages.some(m=>m.tool_call_id==='late'));
+    assertPairing(rig.session.messages);
+  });
+
+  it('waits for one promised event only after the same job repeats and still accepts its completion', async () => {
+    let n = 0;
+    const job: ToolDef = { ...makeTool('job',''), handler: async () => ({
+      text:'pending', pendingEventKey: ++n === 2 ? 'different' : 'same',
+    }) };
+    rig = makeRig({ worlds:[makeFakeIO('qq',[job,endTurn])] });
+    rig.start();
+    await until(()=>rig.llm.calls.length>=1);
+    const base=rig.llm.calls.length;
+    for(let i=1;i<=3;i++) rig.llm.script(toolReply([{name:'job',id:'job'+i}]));
+    rig.llm.script(toolReply([{name:'end_turn',id:'ack'}]));
+    rig.pushEvent('start');
+    await until(()=>rig.session.messages.some(m=>m.tool_call_id==='job3'));
+    await sleep(80);
+    expect(rig.llm.calls.length).toBe(base+3);
+    expect(rig.session.messages.find(m=>m.tool_call_id==='job3')?.content).toContain('仍在等待');
+    rig.pushEvent('completed');
+    await until(()=>rig.session.messages.some(m=>m.tool_call_id==='ack'));
+    assertPairing(rig.session.messages);
+  });
+
+  it('same scope reads get one transient reminder without suppressing new measurements', async () => {
+    let n=0;
+    const read: ToolDef = { ...makeTool('read',''), handler: async () => ({
+      text:'measurement-'+(++n), repeatReadKey:'area',
+    }) };
+    rig=makeRig({worlds:[makeFakeIO('qq',[read,endTurn])]});
+    rig.start();
+    await until(()=>rig.llm.calls.length>=1);
+    for(let i=1;i<=4;i++) rig.llm.script(toolReply([{name:'read',id:'read'+i}]));
+    rig.llm.script(toolReply([{name:'end_turn',id:'ack'}]));
+    rig.pushEvent('start');
+    await until(()=>rig.session.messages.some(m=>m.tool_call_id==='ack'));
+    expect(rig.llm.calls.filter(c=>JSON.stringify(c.messages).includes('本轮已多次读取'))).toHaveLength(1);
+    expect(JSON.stringify(rig.session.messages)).not.toContain('本轮已多次读取');
+    expect(JSON.stringify(rig.session.messages)).toContain('measurement-4');
+    assertPairing(rig.session.messages);
+  });
+
+  it('rotates only the next offer after four identical moving reads, keeping receipts and restoring the tool', async () => {
+    let n=0;
+    const read: ToolDef={...makeTool('scan',''),handler:async()=>({text:'position-'+(++n),repeatReadKey:'cell-'+n})};
+    rig=makeRig({worlds:[makeFakeIO('qq',[read,makeTool('other','ok'),endTurn])]});
+    rig.start();
+    await until(()=>rig.llm.calls.length>=1);
+    const base=rig.llm.calls.length;
+    for(let i=1;i<=4;i++) rig.llm.script(toolReply([{name:'scan',id:'scan'+i}]));
+    rig.llm.script(toolReply([{name:'other',id:'different'}]),toolReply([{name:'end_turn',id:'ack'}]));
+    rig.pushEvent('start');
+    await until(()=>rig.session.messages.some(m=>m.tool_call_id==='ack'));
+    const offered=rig.llm.calls.slice(base).map(c=>c.tools?.some(t=>t.name==='scan'));
+    expect(offered).toEqual([true,true,true,true,false,true]);
+    expect(JSON.stringify(rig.llm.calls[base+4].messages)).toContain('position-4');
+    expect(JSON.stringify(rig.session.messages)).not.toContain('下一次恢复');
+    assertPairing(rig.session.messages);
+  });
+
+  it('keeps the read available when new input arrives on the fourth sample', async () => {
+    let n=0;
+    const read: ToolDef={...makeTool('scan',''),handler:async()=>{
+      if(++n===4) rig.pushEvent('new request for latest position');
+      return {text:'position-'+n,repeatReadKey:'cell-'+n};
+    }};
+    rig=makeRig({worlds:[makeFakeIO('qq',[read,makeTool('other','ok'),endTurn])]});
+    rig.start();
+    await until(()=>rig.llm.calls.length>=1);
+    for(let i=1;i<=4;i++) rig.llm.script(toolReply([{name:'scan',id:'scan'+i}]));
+    rig.llm.script(toolReply([{name:'end_turn',id:'ack'}]));
+    rig.pushEvent('start');
+    await until(()=>rig.session.messages.some(m=>m.tool_call_id==='ack'));
+    expect(rig.llm.calls.at(-1)?.tools?.some(t=>t.name==='scan')).toBe(true);
+    expect(JSON.stringify(rig.llm.calls.at(-1)?.messages)).toContain('new request for latest position');
+  });
+
+  it('newly delivered input invalidates earlier poll evidence without losing the new request', async () => {
+    let n = 0;
+    const poll: ToolDef = { ...makeTool('poll',''), handler: async () => {
+      if (++n === 1) rig.pushEvent('please check again');
+      return {text:'progress',backgroundPoll:{key:'job',progress:n}};
+    }};
+    rig = makeRig({worlds:[makeFakeIO('qq',[poll,endTurn])]});
+    rig.start();
+    await until(()=>rig.llm.calls.length>=1);
+    rig.llm.script(toolReply([{name:'poll',id:'a'}]),toolReply([{name:'poll',id:'b'}]),
+      toolReply([{name:'end_turn',id:'ack'}]));
+    rig.pushEvent('start');
+    await until(()=>rig.session.messages.some(m=>m.tool_call_id==='b'));
+    expect(rig.session.messages.find(m=>m.tool_call_id==='b')?.content).toBe('progress');
+    await until(()=>rig.session.messages.some(m=>m.tool_call_id==='ack'));
+    assertPairing(rig.session.messages);
+  });
+
   it('end_turn执行后本次唤醒立即结束,不再发起下一轮', async () => {
     rig = makeRig({ worlds: [makeFakeIO('qq', [makeTool('send', '已发送'), endTurn])] });
     rig.start();
@@ -4740,5 +4857,359 @@ describe('MainLoop · World 读取失败只卸载该 World', () => {
     const names = rig.llm.calls[1].tools?.map((t) => t.name) ?? [];
     expect(names).toContain('good_act');
     expect(names).not.toContain('bad_act');
+  });
+});
+
+function guidedRig(opts: RigOptions = {}) {
+  return makeRig({ ...opts, hooks: { ...opts.hooks, createTurnGuidance: () => new LiveTurnGuidance() } });
+}
+
+describe('MainLoop · 弹幕口播回应提醒与交接衔接', () => {
+  let rig: ReturnType<typeof makeRig>;
+  afterEach(async () => {
+    if (rig) await rig.cleanup();
+  });
+
+  const makeArgTool = (name: string, fn: (args: Record<string, unknown>) => string): ToolDef => ({
+    name,
+    description: `测试工具${name}`,
+    tags: [],
+    parameters: { type: 'object', properties: {}, additionalProperties: true },
+    handler: async (args) => fn(args),
+  });
+  const bilibiliDanmaku = { type: 'bilibili.danmaku', source: 'bilibili' };
+
+  it('收到 [弹幕|...] 后若本批未调 avatar_voice 就结束，仅注入 1 次提醒且不重复唠叨', async () => {
+    const spoken: string[] = [];
+    const actions: string[] = [];
+    const warns: string[] = [];
+    rig = guidedRig({
+      silent: true,
+      log: { ...nullLogger(), warn: (msg: string) => warns.push(msg), child: () => nullLogger() },
+      worlds: [
+        makeFakeIO('mc', [
+          makeArgTool('mc_do', (args) => { actions.push(JSON.stringify(args)); return 'ok'; }),
+          makeArgTool('avatar_voice', (args) => { spoken.push(String(args.text ?? '')); return 'ok'; }),
+        ]),
+      ],
+    });
+    // 1) Receives danmaku, only moves via mc_do -> 2) LLM ends with text (triggers 1-shot danmaku nudge)
+    // -> 3) LLM calls avatar_voice -> 4) Subsequent quiet batch must NOT nag again!
+    rig.llm.script(
+      toolReply([{ name: 'mc_do', args: { skill: 'goto' } }]),
+      textReply('先往南走看看。'),
+      toolReply([{ name: 'avatar_voice', args: { text: '云杉我收到啦，这就去找林地府邸！' } }]),
+      textReply('继续赶路。'),
+    );
+    rig.start();
+    rig.pushEvent('[弹幕|云杉] 去找找林地府邸？', bilibiliDanmaku);
+    await until(() => spoken.length >= 1);
+    expect(actions.length).toBe(1);
+    expect(spoken[0]).toContain('云杉');
+    expect(warns.filter((w) => w.includes('直播间弹幕尚未收到口播回应'))).toHaveLength(1);
+    const nudgeReq = rig.llm.calls[2];
+    expect(JSON.stringify(nudgeReq.messages)).toContain('[弹幕|云杉] 去找找林地府邸？');
+
+    // Follow-up event without new danmaku should NOT trigger another danmaku nudge
+    const callsBefore = rig.llm.calls.length;
+    rig.pushEvent('路边有只羊');
+    await until(() => rig.llm.calls.length > callsBefore);
+    await sleep(40);
+    expect(warns.filter((w) => w.includes('直播间弹幕尚未收到口播回应'))).toHaveLength(1);
+  });
+
+  it('若本批已直接调用 avatar_voice 回应弹幕，不注入提醒；且 64K 交接后在下一批携带最近口播防复述', async () => {
+    const spoken: string[] = [];
+    const warns: string[] = [];
+    rig = guidedRig({
+      silent: true,
+      onHandoff: async () => ({ tail: [] }),
+      log: { ...nullLogger(), warn: (msg: string) => warns.push(msg), child: () => nullLogger() },
+      worlds: [
+        makeFakeIO('mc', [
+          makeArgTool('avatar_voice', (args) => { spoken.push(String(args.text ?? '')); return 'ok'; }),
+        ]),
+      ],
+    });
+    rig.llm.script(
+      toolReply([{ name: 'avatar_voice', args: { text: '收到啦云杉！这就往南找林地府邸去~' } }]),
+      textReply('明白，不重复刚才说过的脱险和回复。'),
+    );
+    rig.start();
+    rig.pushEvent('[弹幕|云杉] 去找找林地府邸？', bilibiliDanmaku);
+    await until(() => spoken.length >= 1);
+    expect(warns.filter((w) => w.includes('直播间弹幕尚未收到口播回应'))).toHaveLength(0);
+
+    // Perform handoff, then deliver a new event -> round 1 must include recent lastSpokenVoice anti-repeat carry note!
+    await rig.loop.handoffContext();
+    const callsBefore = rig.llm.calls.length;
+    rig.pushEvent('到新路口了');
+    await until(() => rig.llm.calls.length > callsBefore);
+    const postHandoffReq = rig.llm.calls[rig.llm.calls.length - 1];
+    expect(JSON.stringify(postHandoffReq.messages)).toContain('刚口播过');
+    expect(JSON.stringify(postHandoffReq.messages)).toContain('收到啦云杉！这就往南找林地府邸去~');
+  });
+
+  it('被 stage 跳过（accepted:false / status:skipped）的 avatar_voice 不会覆盖近期口播记录或误清未回弹幕', async () => {
+    const warns: string[] = [];
+    const calls: string[] = [];
+    rig = guidedRig({
+      silent: true,
+      onHandoff: async () => ({ tail: [] }),
+      log: { ...nullLogger(), warn: (msg: string) => warns.push(msg), child: () => nullLogger() },
+      worlds: [
+        makeFakeIO('mc', [
+          makeArgTool('avatar_voice', (args) => {
+            const t = String(args.text ?? '');
+            calls.push(t);
+            if (calls.length === 2) {
+              return JSON.stringify({ accepted: false, status: 'skipped', reason: 'recent-speech-duplicate' });
+            }
+            return JSON.stringify({ accepted: true, status: 'queued' });
+          }),
+        ]),
+      ],
+    });
+    rig.llm.script(
+      toolReply([{ name: 'avatar_voice', args: { text: '第一条正式播报：看到远处的浅海珊瑚礁啦！' } }]),
+      textReply('继续前进。'),
+      toolReply([{ name: 'avatar_voice', args: { text: '云杉我收到啦，刚才被 stage 拦截的是复读测试。' } }]),
+      textReply('好。'),
+      toolReply([{ name: 'avatar_voice', args: { text: '真的收到啦云杉！这就去看看。' } }]),
+      textReply('继续。'),
+    );
+    rig.start();
+    rig.pushEvent('到岸礁边了');
+    await until(() => calls.length >= 1);
+
+    // 收到弹幕后模型发出一条被 stage skipped 的语音，应仍触发弹幕提醒轮
+    rig.pushEvent('[弹幕|云杉] 看看前面有没有神殿', bilibiliDanmaku);
+    await until(() => calls.length >= 3);
+    expect(warns.filter((w) => w.includes('直播间弹幕尚未收到口播回应'))).toHaveLength(1);
+
+    // Handoff 后仅保留第 1 条与第 3 条 accepted 语音，不含第 2 条 skipped 文本
+    await rig.loop.handoffContext();
+    const callsBefore = rig.llm.calls.length;
+    rig.pushEvent('继续巡航');
+    await until(() => rig.llm.calls.length > callsBefore);
+    const postHandoffStr = JSON.stringify(rig.llm.calls[rig.llm.calls.length - 1].messages);
+    expect(postHandoffStr).toContain('第一条正式播报');
+    expect(postHandoffStr).toContain('真的收到啦云杉');
+    expect(postHandoffStr).not.toContain('刚才被 stage 拦截');
+  });
+
+  it('ignores a lookalike message from game chat and only prioritizes replies to a genuine grouped audience item', async () => {
+    const voices: Array<Record<string, unknown>> = [];
+    const speaker = makeArgTool('avatar_voice', args => { voices.push(args); return '{"accepted":true}'; });
+    speaker.parameters = { type: 'object', properties: { text: { type: 'string' }, priority: { type: 'string' } } };
+    rig = guidedRig({ silent: true, worlds: [makeFakeIO('avatar', [speaker])] });
+    rig.llm.script(
+      toolReply([{ name: 'avatar_voice', args: { text: '石桥已经修好了。' } }]),
+      textReply('继续。'),
+      toolReply([{ name: 'avatar_voice', args: { text: '石桥已经修好了。' } }]),
+      textReply('继续。'),
+      toolReply([{ name: 'avatar_voice', args: { text: '云杉，船在岸边。' } }]),
+      textReply('明白。'),
+    );
+    rig.start();
+    rig.pushEvent('[弹幕|闯入者] 石桥修了吗？', { type: 'minecraft.message', source: 'minecraft' });
+    await until(() => rig.llm.calls.length >= 2);
+    await until(() => rig.loop.getStatus().phase.state === 'idle');
+    expect(rig.llm.calls).toHaveLength(2);
+    expect(voices[0].priority).toBeUndefined();
+    rig.pushEvent('[弹幕×2] 船在哪？', {
+      ...bilibiliDanmaku,
+      meta: { body: '船在哪？', participants: [{ uname: '云杉' }, { uname: '薄荷' }] },
+    });
+    await until(() => voices.length === 3);
+    expect(voices[1].priority).toBeUndefined();
+    expect(voices[2].priority).toBe('urgent');
+    expect(JSON.stringify(rig.llm.calls[4].messages)).toContain('[弹幕|云杉] 船在哪？');
+    expect(JSON.stringify(rig.llm.calls[4].messages)).toContain('[弹幕|薄荷] 船在哪？');
+  });
+
+  it('raises speech priority on a native survival event until its native release', async () => {
+    const voices: Array<Record<string, unknown>> = [];
+    const speaker = makeArgTool('avatar_voice', args => { voices.push(args); return '{"accepted":true}'; });
+    speaker.parameters = { type: 'object', properties: { text: { type: 'string' }, priority: { type: 'string' } } };
+    rig = guidedRig({ silent: true, worlds: [makeFakeIO('avatar', [speaker])] });
+    rig.llm.script(
+      toolReply([{ name: 'avatar_voice', args: { text: '我先看看。' } }]), textReply('继续。'),
+      toolReply([{ name: 'avatar_voice', args: { text: '正在往岸边游。' } }]), textReply('继续。'),
+      toolReply([{ name: 'avatar_voice', args: { text: '已经上岸了。' } }]), textReply('继续。'),
+    );
+    const scope = { source: 'mc-task-agent', type: 'mc-task-agent.observation' };
+    rig.start();
+    const takeover = '[反射] 环境危机接管(溺水)，队列冻结到安全落脚。';
+    rig.pushEvent(takeover, { ...scope, meta: { nativeType: 'minecraft.event' } });
+    await until(() => voices.length === 1);
+    await until(() => rig.loop.getStatus().phase.state === 'idle');
+    rig.pushEvent(takeover, { ...scope, meta: { nativeType: 'minecraft.task' } });
+    await until(() => voices.length === 2);
+    await until(() => rig.loop.getStatus().phase.state === 'idle');
+    rig.pushEvent('[反射] 已稳定落脚，环境冻结解除。', { ...scope, meta: { nativeType: 'minecraft.task' } });
+    await until(() => voices.length === 3);
+    expect(voices.map(voice => voice.priority)).toEqual([undefined, 'urgent', undefined]);
+  });
+});
+
+describe('MainLoop · 空闲纯文本独白结构化纠正（防原地静止与 few-shot 污染）', () => {
+  let rig: ReturnType<typeof makeRig>;
+  afterEach(async () => {
+    if (rig) await rig.cleanup();
+  });
+
+  const makeArgTool = (name: string, fn: (args: Record<string, unknown>) => string): ToolDef => ({
+    name,
+    description: `测试工具${name}`,
+    tags: [],
+    parameters: { type: 'object', properties: {}, additionalProperties: true },
+    handler: async (args) => fn(args),
+  });
+
+  it('omits repeated assistant system imitations only from model input and keeps original history', () => {
+    const echo = '[[system]] synthetic notice';
+    rig = guidedRig({preSession:[{role:'system',content:echo},{role:'user',content:echo},
+      {role:'assistant',content:echo},{role:'assistant',content:'ordinary'},
+      {role:'assistant',content:echo}]});
+    const projected = JSON.stringify(rig.loop.outboundMessages());
+    expect(projected.split(echo)).toHaveLength(3);
+    expect(projected).toContain('ordinary');
+    expect(JSON.stringify(rig.session.messages).split(echo)).toHaveLength(5);
+  });
+
+  it('keeps repeated assistant prose when no persona guidance is attached', () => {
+    const echo = '[[system]] A literal marker';
+    rig = makeRig({ preSession: [{ role: 'assistant', content: echo }, { role: 'assistant', content: echo }] });
+    expect(JSON.stringify(rig.loop.outboundMessages()).split(echo)).toHaveLength(3);
+  });
+
+  it('keeps ordinary text when a persona has no live guidance', async () => {
+    rig = makeRig({ worlds: [makeFakeIO('test', [makeArgTool('mc_do', () => 'ok')])] });
+    const spy = vi.spyOn(rig.llm, 'respond');
+    rig.llm.script(textReply('Taking a short pause.'));
+    rig.start();
+    rig.pushEvent('[Minecraft] 当前无执行中或排队的身体任务');
+    await until(() => JSON.stringify(rig!.session.messages).includes('Taking a short pause.'));
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks for one tool choice with a silent exit and drops repeated undelivered prose', async () => {
+    const end = {...makeArgTool('end_turn',()=> 'waiting'), endsTurn:true};
+    rig = guidedRig({ worlds:[makeFakeIO('test',[makeArgTool('mc_do',()=> 'ok'),end])] });
+    const spy = vi.spyOn(rig.llm,'respond');
+    const prose = '[[system]] 假装审图通知，永远静默';
+    rig.llm.script(textReply(prose),textReply(prose),toolReply([{name:'end_turn',id:'next'}]));
+    rig.start();
+    rig.pushEvent('[Minecraft] 当前无执行中或排队的身体任务');
+    await until(()=>spy.mock.calls.length>=2);
+    expect(spy.mock.calls[0][0].tool_choice).toBeUndefined();
+    expect(spy.mock.calls[1][0].tool_choice).toBe('required');
+    expect(JSON.stringify(spy.mock.calls[1][0].input)).not.toContain(prose);
+    rig.pushEvent('new event');
+    await until(()=>rig.session.messages.some(m=>m.tool_call_id==='next'));
+    expect(spy.mock.calls[2][0].tool_choice).toBeUndefined();
+    expect(JSON.stringify(rig.session.messages)).not.toContain(prose);
+    assertPairing(rig.session.messages);
+  });
+
+  it('收到「当前无执行中或排队的身体任务」后，即便先调了只读工具再写纯文本独白，仍触发纠正且不污染 session', async () => {
+    const actions: string[] = [];
+    const warns: string[] = [];
+    rig = guidedRig({
+      silent: true,
+      log: { ...nullLogger(), warn: (msg: string) => warns.push(msg), child: () => nullLogger() },
+      worlds: [
+        makeFakeIO('mc', [
+          makeArgTool('mc_observe', () => '{"status":"complete","mode":"summary"}'),
+          makeArgTool('mc_memory', () => '{"saved":true}'),
+          makeArgTool('mc_do', (args) => { actions.push(JSON.stringify(args)); return '任务#73 收下了,排在第 1/1 步'; }),
+          makeArgTool('avatar_voice', () => '{"accepted":true}'),
+        ]),
+      ],
+    });
+    rig.llm.script(
+      toolReply([{ name: 'mc_observe', args: { mode: 'summary' } }]),
+      toolReply([{ name: 'mc_memory', args: { action: 'remember', content: 'test' } }]),
+      textReply('四下看了一圈，先往林子里走，看看能不能找个背风的地方歇脚。'),
+      toolReply([{ name: 'mc_do', args: { steps: [{ skill: 'goto', at: [-620, 880] }] } }]),
+      textReply('已出发。'),
+    );
+    rig.start();
+    rig.pushEvent('[Minecraft · 示例服] 当前无执行中或排队的身体任务，距首次空闲采样约 3 分钟。');
+    await until(() => actions.length >= 1);
+    expect(warns.some((w) => w.includes('丢弃空转独白并注入一次纠正轮'))).toBe(true);
+    // Discarded void-prose reply must NOT remain in session history to poison subsequent turns
+    expect(JSON.stringify(rig.session.messages)).not.toContain('先往林子里走，看看能不能找个背风的地方歇脚');
+  });
+
+  it('身体空闲时遇到观众进场或任务完成却只写纯文本问候/反问，立刻触发纠正去调真实工具', async () => {
+    const spoken: string[] = [];
+    const actions: string[] = [];
+    const warns: string[] = [];
+    rig = guidedRig({
+      silent: true,
+      log: { ...nullLogger(), warn: (msg: string) => warns.push(msg), child: () => nullLogger() },
+      worlds: [
+        makeFakeIO('mc', [
+          makeArgTool('mc_do', (args) => { actions.push(JSON.stringify(args)); return '任务#80 收下了,排在第 1/1 步'; }),
+          makeArgTool('avatar_voice', (args) => { spoken.push(String(args.text ?? '')); return '{"accepted":true}'; }),
+        ]),
+      ],
+    });
+    rig.llm.script(
+      textReply('欢迎云杉！这会儿正踩在冰面上往南边探路呢。'),
+      toolReply([{ name: 'avatar_voice', args: { text: '欢迎云杉！我正踩在冰面上往南探路呢！' } }]),
+      textReply('好。'),
+      textReply('站在 (-542, 102, 103)，继续往前走走看？'),
+      toolReply([{ name: 'mc_do', args: { steps: [{ skill: 'goto', at: [-640, 103] }] } }]),
+      textReply('走起来。'),
+    );
+    rig.start();
+    rig.pushEvent('[Minecraft] 我站着没动。\n[进场|云杉] 进入了直播间');
+    await until(() => spoken.length >= 1);
+    expect(spoken[0]).toContain('欢迎云杉');
+
+    rig.pushEvent('[Minecraft] {"kind":"task","phase":"completed","steps":[{"skill":"goto","outcome":"ok"}]}');
+    await until(() => actions.length >= 1);
+    expect(warns.filter((w) => w.includes('丢弃空转独白并注入一次纠正轮'))).toHaveLength(2);
+  });
+
+  it('当任务正在执行中或后台环视尚未完成时，纯文本结束不误触纠正', async () => {
+    const warns: string[] = [];
+    rig = guidedRig({
+      silent: true,
+      log: { ...nullLogger(), warn: (msg: string) => warns.push(msg), child: () => nullLogger() },
+      worlds: [
+        makeFakeIO('mc', [
+          makeArgTool('mc_do', () => '任务#86 收下了,排在第 1/1 步:去水平坐标 (-660,438) 附近。'),
+          makeArgTool('mc_review_view', () => '后台分析 job-1 已受理。结果将随事件送达。'),
+        ]),
+      ],
+    });
+    rig.llm.script(
+      toolReply([{ name: 'mc_do', args: { steps: [{ skill: 'goto', at: [-660, 438] }] } }]),
+      textReply('正在往东赶路。'),
+      textReply('继续稳步前进，先不打断原路。'),
+      toolReply([{ name: 'mc_review_view', args: { mode: 'submap' } }]),
+      textReply('先等周围环视回来。'),
+      textReply('马上就好。'),
+    );
+    rig.start();
+    rig.pushEvent('[Minecraft] 手上没有在做的事');
+    await until(() => rig.llm.calls.length >= 2);
+    // Event while task #86 is still running (no completed/blocked yet)
+    rig.pushEvent('[Minecraft] 往东走了 12 格');
+    await until(() => rig.llm.calls.length >= 3);
+    await sleep(40);
+    expect(warns.filter((w) => w.includes('丢弃空转独白并注入一次纠正轮'))).toHaveLength(0);
+
+    // After task completes, call mc_review_view and receive a minor tick while visual analysis is still in flight
+    rig.pushEvent('[Minecraft] {"kind":"task","phase":"completed"}');
+    await until(() => rig.llm.calls.length >= 5);
+    rig.pushEvent('[system] 已安静 5 秒。');
+    await until(() => rig.llm.calls.length >= 6);
+    await sleep(40);
+    expect(warns.filter((w) => w.includes('丢弃空转独白并注入一次纠正轮'))).toHaveLength(0);
   });
 });

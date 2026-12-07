@@ -38,6 +38,7 @@ import type {
   ToolDef,
   ToolOutcome,
   ToolSchema,
+  TurnGuidance,
   ToolTag,
   UsageSources,
   WakeItem,
@@ -323,6 +324,8 @@ export class MainLoop {
   /** 跨唤醒批次单调递增的轮序号;每建一份工具 ctx 加一,透传给 ToolCallContext.round */
   private roundSeq = 0;
   private lastUsage: LLMUsage | null = null;
+  private readonly guidance: TurnGuidance | undefined;
+  private handoffCarryPending = false;
   /** 主session的观察句柄(tracker未接线时null) */
   private mainTrack: SessionHandle | null = null;
   /** 截断是单实例事务；手动触发和阈值检查并发时复用同一个Promise。 */
@@ -344,6 +347,8 @@ export class MainLoop {
    */
   private hardLimitUnreachable: number | null = null;
   /** onDelivery 执行期间（含其 Promise 完成前），injectInternal 的即时项加入当前批，不经过总线。 */
+  // Delivery and archive watermarks differ when snapshots are retained only for audit.
+  private deliveryEpoch = 0;
   private deliveryCollector: EventEnvelope[] | null = null;
   /** 已投递但前面仍有外部缺口的游标；水位只越过连续前缀。 */
   private readonly deliveredCursors = new Set<number>();
@@ -422,6 +427,7 @@ export class MainLoop {
 
   constructor(deps: MainLoopDeps) {
     this.d = deps;
+    this.guidance = deps.persona.createTurnGuidance?.();
     this.phase = { state: 'idle', running: [], enteredAt: nowIso(deps.cfg.timezone) };
     deps.session.onReset(() => { this.anchor = null; });
   }
@@ -735,7 +741,20 @@ export class MainLoop {
    * 继承快照的 fork 保留相同的请求前缀；开头为空时仅复制原上下文。
    */
   outboundMessages(): ContextRecord[] {
-    const stored = this.d.session.records;
+    let stored = this.d.session.records;
+    if (this.guidance?.isReservedAssistantProse) {
+      const seen = new Set<string>(), repeated = new Set<string>();
+      const notices = new Map<ContextRecord, string>();
+      for (const entry of stored) {
+        if (!hasRole(entry, 'assistant')) continue;
+        const text = textOf(entry).trim();
+        if (!this.guidance.isReservedAssistantProse(text)) continue;
+        notices.set(entry, text);
+        if (seen.has(text)) repeated.add(text);
+        seen.add(text);
+      }
+      if (repeated.size) stored = stored.filter(entry => !repeated.has(notices.get(entry) ?? ''));
+    }
     const msgs = this.eventDelivery() === 'user' ? userEventFrames(stored) : stored;
     const head = this.sessionHead();
     if (head.length === 0) return [...msgs];
@@ -871,6 +890,7 @@ export class MainLoop {
       }));
     }
     if (delivered.length > 0) {
+      this.deliveryEpoch++;
       // 捕获钩子完成前的即时注入；钩子完成后恢复总线投递。
       const injected: EventEnvelope[] = [];
       this.deliveryCollector = injected;
@@ -929,7 +949,10 @@ export class MainLoop {
     this.noteHandled(delivered, generation);
     this.notifySettled(delivered, 'delivered');
     const changed = lines.length > 0 || events.length > 0 || ephemeralInternals.length > 0;
-    if (changed) this.batchesHandled++;
+    if (changed) {
+      this.batchesHandled++;
+      this.guidance?.delivered(delivered);
+    }
     return changed;
   }
 
@@ -1363,6 +1386,8 @@ export class MainLoop {
   private async roundsInScope(generation: number): Promise<void> {
     const { llm, session, log, bus, decl, persona } = this.d;
     const schemas = this.getToolSchemas();
+    const endingTools = new Set(this.toolDefs.filter(def => def.endsTurn).map(def => def.name));
+    const silentExit = this.guidance?.silentExitTool;
     const caps = decl.rounds();
     this.roundsLastBatch = 0;
     // tap 接收流式增量；其异常只记日志，不中断模型调用。
@@ -1373,6 +1398,19 @@ export class MainLoop {
     let repairContext: ContextRecord | undefined;
     const repairedTools = new Set<string>();
     let usedArgumentCorrection = false;
+    let usedTextOnlyNudge = false;
+    let textRepairEpoch: number | undefined;
+    let usedReplyNudge = false;
+    let batchActionToolCalls = 0;
+    // Local to one wake. A subsequent delivery may ask for a fresh report.
+    const polls = new Map<string, number>();
+    const readCounts = new Map<string, number>();
+    const pendingJobs = new Set<string>();
+    let remindRead = false;
+    // The body can move between identical follow-camera reads. Compare the
+    // request as well as the observed scope, without suppressing fresh data.
+    let streak: { signature: string; name: string; count: number } | undefined;
+    let pollEpoch = this.deliveryEpoch;
 
     for (let round = 1; ; round++) {
       if (!this.active(generation)) return;
@@ -1411,6 +1449,32 @@ export class MainLoop {
       this.currentRound = flight;
       this.enterPhase('model', { round });
       const outbound = this.outboundMessages();
+      if (round === 1 && this.handoffCarryPending) {
+        this.handoffCarryPending = false;
+        const carry = this.guidance?.carry();
+        if (carry) outbound.push(message('developer', carry, { ephemeral: true }));
+      }
+      if (pollEpoch !== this.deliveryEpoch || repairContext) streak = undefined;
+      // After a fourth consecutive identical opted-in read despite feedback,
+      // offer alternatives for exactly one decision. Never change the registry,
+      // drop the fourth measurement, manufacture progress or end a turn here.
+      const repeatedName = streak && streak.count >= 4 ? streak.name : undefined;
+      const rotateRead = repeatedName && endingTools.size > 0
+        && schemas.some(s => !endingTools.has(s.name) && s.name !== repeatedName)
+        ? repeatedName : undefined;
+      if (rotateRead) {
+        outbound.push(message('developer', '已连续四次用相同参数读取，最新结果已保留。请先决定下一步或等待事件。' +
+          rotateRead + ' 只在这一次选择中暂不列出，下一次恢复。', { ephemeral: true }));
+        log.info('重复读取后临时提供其他选择', { event: 'repeat-read-rotation', tool: rotateRead, round });
+        streak = undefined;
+      } else if ((remindRead || streak?.count === 3) && pollEpoch === this.deliveryEpoch && !repairContext) {
+        outbound.push(message('developer', '本轮已多次读取相同或相近的范围。请根据最新结果决定下一步。仍缺证据时只查缺项，遮挡请换观察位置。若只是在等后台结果，可结束本轮。', { ephemeral: true }));
+      }
+      remindRead = false;
+      // A new human message takes precedence over a stale correction.
+      const repairingTextOnly = textRepairEpoch === this.deliveryEpoch;
+      if (textRepairEpoch !== undefined && !repairingTextOnly) repairContext = undefined;
+      textRepairEpoch = undefined;
       if (repairContext) {
         outbound.push(repairContext);
         repairContext = undefined;
@@ -1508,7 +1572,11 @@ export class MainLoop {
         const llmStart = Date.now();
         let res: Awaited<ReturnType<typeof llm.respond>>;
         try {
-          res = await llm.respond(responseRequest(spec, outbound, schemas), {
+          const request = responseRequest(spec, outbound, rotateRead ? schemas.filter(s => s.name !== rotateRead) : schemas);
+          // One correction only. Require a choice only when the model can
+          // explicitly remain silent without taking any external action.
+          if (repairingTextOnly && silentExit && endingTools.has(silentExit)) request.tool_choice = 'required';
+          res = await llm.respond(request, {
             context: outbound, nativeSpec: spec, onEvent,
             ...(persona.onToolGenerationRejected ? { toolGenerationRecovery: true } : {}),
             role: decl.id,
@@ -1713,10 +1781,37 @@ export class MainLoop {
       if (!this.active(generation)) return;
       assistant = this.dropReservedCalls(assistant);
       const calls = assistant.flatMap(entry => entry.item.type === 'function_call' ? [entry.item] : []);
+
+      if (calls.length === 0 && !incomplete && !usedTextOnlyNudge && round < caps.hard) {
+        const repair = this.guidance?.repair(outbound, assistant, schemas, batchActionToolCalls);
+        if (repair) {
+          usedTextOnlyNudge = true;
+          textRepairEpoch = this.deliveryEpoch;
+          this.newInput.length = 0;
+          this.noteOpening(outbound, meters?.input ?? null);
+          if (tap) {
+            try {
+              tap.onRoundEnd?.();
+            } catch (e) {
+              log.warn('outputTap.onRoundEnd异常', { err: e });
+            }
+          }
+          log.warn('模型纯文本回复未调用工具，丢弃空转独白并注入一次纠正轮', { round, ...repair.details });
+          noteRound('text-only-nudge', repair.details);
+          repairContext = message('developer', repair.prompt, { ephemeral: true });
+          this.takeReadyBeforeRequest = true;
+          continue;
+        }
+      }
+
       this.pendingToolCalls = new Set(calls.map((call) => call.call_id));
-      for (const entry of assistant) session.append(entry);
+      // A provider may ignore tool_choice. Do not teach the next turn the
+      // rejected prose again. Preserve normal completion, metering and nudges.
+      const discardRepair = !calls.length && !incomplete && (repairingTextOnly || this.guidance?.discard(assistant, schemas));
+      if (discardRepair) log.warn('未送达的纠正回复或模拟系统通知未写入会话', { round });
+      else for (const entry of assistant) session.append(entry);
       this.newInput.length = 0;
-      if (meters && meters.input !== null && meters.output !== null) {
+      if (!discardRepair && meters && meters.input !== null && meters.output !== null) {
         this.anchor = { records: session.records.length, tokens: meters.input + meters.output, reasoningTokens: meters.reasoning ?? 0 };
       }
       this.noteOpening(outbound, meters?.input ?? null);
@@ -1729,6 +1824,17 @@ export class MainLoop {
       }
 
       if (calls.length === 0) {
+        if (!incomplete && round < caps.hard) {
+          const replyNudge = this.guidance?.pendingReply(outbound, schemas, usedReplyNudge, round, caps.hard);
+          if (replyNudge) {
+            usedReplyNudge = true;
+            log.warn(replyNudge.warning, { round });
+            noteRound(replyNudge.event, { round });
+            repairContext = message('developer', replyNudge.prompt, { ephemeral: true });
+            this.takeReadyBeforeRequest = true;
+            continue;
+          }
+        }
         if (incomplete) noteRound('incomplete', { responseId: incomplete.responseId, incompleteReason: incomplete.incompleteReason });
         else noteRound('completed');
         this.finishTurn(incomplete);
@@ -1743,6 +1849,12 @@ export class MainLoop {
       const streamedNames: string[] = [];
       // endsTurn 工具真正执行过(没被屏障跳过、参数合法)才算数
       let turnEnded = false;
+      let yieldedPoll = false;
+      const priorRead: { signature: string; count: number } | undefined = streak;
+      streak = undefined;
+      let yieldedPending = false;
+      const resetReads = () => { polls.clear(); pendingJobs.clear(); readCounts.clear(); };
+      if (this.deliveryEpoch !== pollEpoch) { resetReads(); pollEpoch = this.deliveryEpoch; }
       const toolsStart = Date.now();
 
       for (const call of calls) {
@@ -1770,12 +1882,12 @@ export class MainLoop {
           out = { text: UNKNOWN_TOOL };
           withAnchors({ call: call.call_id }, () => recordToolCall(this.d.toolLog, decl.id, call.name, null, Date.now(), out));
         } else {
+          const args = parseToolArgs(call.arguments);
           const eagerOut = eager?.take(call.call_id);
           if (eagerOut !== undefined) {
             out = await eagerOut;
             if (!this.active(generation)) return;
           } else {
-            const args = parseToolArgs(call.arguments);
             if (args === null) {
               out = { text: TOOL_FAILED_BAD_ARGS, failed: true };
               withAnchors({ call: call.call_id }, () =>
@@ -1784,8 +1896,9 @@ export class MainLoop {
               if (def.barrierAfter) barrierHit = true;
               continue;
             }
+            const effectiveArgs = this.guidance?.prepareArgs(def, args, outbound) ?? args;
             out = await runToolHandler(
-              def, args, ctx, call.call_id, decl.id, log, this.d.toolLog,
+              def, effectiveArgs, ctx, call.call_id, decl.id, log, this.d.toolLog,
               () => this.active(generation), this.worldToolOwners.get(def.name), flight.interrupt.signal, this.toolStarted,
             );
             if (!this.active(generation)) return;
@@ -1793,6 +1906,45 @@ export class MainLoop {
           if (pastBarrier && !streamedNames.includes(def.name)) streamedNames.push(def.name);
           if (def.barrierAfter) barrierHit = true;
           if (def.endsTurn) turnEnded = true;
+          // A repeated pending subscription is distinct from measurable progress.
+          // Never yield on first reads, mixed calls, errors or attachments. Normal end-of-turn handling persists the receipt,
+          // preserves pending replies and requeues events arriving during tools.
+          const singleRead = calls.length === 1 && !out.failed && !out.blobs?.length && !flight.interrupted;
+          const keyFor = (id?: string) => typeof id === 'string' && id.length > 0 && id.length <= 256
+            ? JSON.stringify([def.name, id]) : undefined;
+          const pending = keyFor(out.pendingEventKey);
+          const repeat = keyFor(out.repeatReadKey);
+          const signature = singleRead && repeat ? JSON.stringify([def.name, args]) : undefined;
+          const previousCount: number = priorRead && priorRead.signature === signature ? priorRead.count : 0;
+          streak = signature ? { signature, name: def.name, count: previousCount + 1 } : undefined;
+          if (singleRead && pending) {
+            if (pendingJobs.has(pending)) {
+              yieldedPending = turnEnded = true;
+              out = { ...out, text: out.text + '\n[system] 同一后台请求仍在等待结果。终态将另行送达。' };
+            }
+            pendingJobs.add(pending);
+          }
+          const poll = out.backgroundPoll;
+          const readKey = repeat ?? keyFor(poll?.key);
+          if (singleRead && readKey) {
+            const count = (readCounts.get(readKey) ?? 0) + 1;
+            readCounts.set(readKey, count);
+            remindRead = count === 3;
+          }
+          if (singleRead && !yieldedPending
+              && poll && typeof poll.key === 'string' && poll.key.length > 0
+              && poll.key.length <= 256 && Number.isFinite(poll.progress)) {
+            const key = JSON.stringify([def.name, poll.key]);
+            const previous = polls.get(key);
+            polls.set(key, Math.max(previous ?? -Infinity, poll.progress));
+            if (previous !== undefined && poll.progress > previous) {
+              yieldedPoll = turnEnded = true;
+              out = { ...out, text: out.text + '\n[system] 后台任务仍在推进，可等待新事件，任务尚未完成。' };
+            }
+          } else if (out.failed) resetReads();
+          if (!out.failed && this.guidance?.accepted(def, args, out.text)) {
+            batchActionToolCalls++;
+          }
         }
         if (out.text.length > LARGE_RESULT_WARN_CHARS) {
           log.warn('工具回执过长,体积归 World 管', { tool: call.name, chars: out.text.length, limit: LARGE_RESULT_WARN_CHARS });
@@ -1838,9 +1990,18 @@ export class MainLoop {
         }
       }
 
-      // endsTurn 与自然结束使用同一出口；事件已退回总线。
+      // 工具主动结束与自然结束共用同一次提醒预算。
       if (turnEnded) {
-        noteRound('ended', { toolCalls: calls.length, arrived: arrived.length });
+        const replyNudge = this.guidance?.pendingReply(outbound, schemas, usedReplyNudge, round, caps.hard);
+        if (replyNudge) {
+          usedReplyNudge = true;
+          log.warn(replyNudge.warning, { round, afterEndTurn: true });
+          noteRound(replyNudge.event, { round, afterEndTurn: true });
+          repairContext = message('developer', replyNudge.prompt, { ephemeral: true });
+          this.takeReadyBeforeRequest = true;
+          continue;
+        }
+        noteRound('ended', { toolCalls: calls.length, arrived: arrived.length, ...(yieldedPoll ? { backgroundPollYield: true } : {}), ...(yieldedPending ? { pendingEventYield: true } : {}) });
         this.finishTurn();
         return;
       }
@@ -2111,6 +2272,7 @@ export class MainLoop {
     state.data.lastTruncateAt = nowIso(cfg.timezone);
     state.save();
     const summary = { beforeTokens: before, afterTokens: this.estTokens(), kept: newTail.length, dropped: Math.max(0, snapshot.length - newTail.length) };
+    this.handoffCarryPending = true;
     this.d.transcript?.boundary('handoff', summary);
     log.emit('info', '上下文交接完成', { event: 'handoff', data: summary });
   }
