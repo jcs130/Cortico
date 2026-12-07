@@ -7,7 +7,7 @@ import { describeTools, type WorldDeclaration, type WorldSection } from 'cortico
 import type { ConsoleConfigSection } from 'cortico/worlds/console/config.ts';
 import type { BilibiliConfigSection } from 'cortico/worlds/bilibili/config.ts';
 import type { MinecraftConfigSection } from 'cortico/worlds/minecraft/config.ts';
-import { CORTIV_TOOL_DECLS, CortiV, DEFAULT_DREAM_POLICY, type DreamPolicy } from './persona/persona.ts';
+import { CORTIV_TOOL_DECLS, CortiV, DEFAULT_DREAM_POLICY, type CognitionPolicy, type DreamPolicy } from './persona/persona.ts';
 import { CORMINI_TOOL_SUMMARIES, type ContextStagePolicy } from '../cormini/persona/persona.ts';
 import { contextStageConfigGroup } from '../cormini/persona/config.ts';
 import { readTextFile } from 'cortico/core/util.ts';
@@ -46,10 +46,16 @@ export const CORTIV_COGNITION_CONFIG_GROUP: ConfigGroup = {
         title: '允许 World 请托后台思考',
         'x-hot': true,
         description:
-          '开:World 可以请她想事情(如 Minecraft 的蓝图设计),用的是主档模型、'
-          + '最多 8 轮工具循环、整体 15 分钟封顶。'
-          + '关:这个能力对 World 直接消失(不是报错),World 各自走自己的兜底路子。'
-          + '改完立刻生效,不用重启。',
+          '允许 World 请求后台构思，例如 Minecraft 蓝图设计。每项最多 8 轮，整体 15 分钟。',
+      },
+      'cognition.contextMode': {
+        type: 'string', enum: ['inherit', 'task'], 'x-hot': true,
+        title: '后台构思的上下文',
+        description: 'inherit：继承主会话与工作区工具。task：只发送本次任务及其指定的 World 工具。',
+      },
+      'cognition.provider': {
+        type: 'string', nullable: true, 'x-hot': true, title: '后台构思专用端点',
+        description: 'task 模式下可填写已有端点的实例名。留空使用当前端点。',
       },
     },
   },
@@ -136,7 +142,7 @@ export interface CortiVConfig extends CoreConfig {
   /** 阶段长度三项归Persona,摘思维链与首轮对话两项归 core;同住 context 段。 */
   context: CoreConfig['context'] & ContextStagePolicy;
   rounds: { soft: number; hard: number };
-  cognition: { enabled: boolean };
+  cognition: { enabled: boolean } & CognitionPolicy;
   dream: DreamPolicy;
   reflection: ReflectionPolicy;
   tick: {
@@ -181,6 +187,7 @@ function build(loaded: LoadedConfig<CortiVConfig>, worlds: World[]): BotParts<Co
     boundedContext,
     // 现读:WebUI 上关掉,下一次 World 来请托时句柄就已经不在了(不用重启)。
     cognitionEnabled: () => cfg.cognition.enabled,
+    cognitionPolicy: () => cfg.cognition,
     dreamPolicy: () => cfg.dream,
     reflectionPolicy: () => cfg.reflection,
     tickDelayMs: () =>
@@ -237,7 +244,7 @@ const definition: BotDefinition<CortiVConfig> = {
     context: { maxTokens: 112000, keepRatio: 1 / 4, softRatio: 0.85, firstTurn: false, ...CORE_DEFAULTS.context },
     tick: { intervalMinutes: 5, maxBackoff: 2 },
     // 默认开:蓝图设计就走这条,关掉它 Minecraft 那边的 design 只能如实拒收。
-    cognition: { enabled: true },
+    cognition: { enabled: true, contextMode: 'inherit', provider: null },
     dream: { ...DEFAULT_DREAM_POLICY },
     reflection: { ...DEFAULT_REFLECTION_POLICY },
     rounds: { soft: 6, hard: 12 },

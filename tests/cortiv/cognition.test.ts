@@ -5,11 +5,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { COGNITION, CortiV, balancedSnapshot } from '../../bots/cortiv/persona/persona.ts';
+import { COGNITION, CortiV, balancedSnapshot, type CognitionPolicy } from '../../bots/cortiv/persona/persona.ts';
 import type { ChatMessage } from '../core/fixture-types.ts';
 import type { CognitionContext, CognitionResult, ToolDef } from '../../src/core/types.ts';
 import { makeFakeHarnessApi, makeTool } from '../core/helpers.ts';
-import { readGroupValues } from '../../src/core/config-schema.ts';
+import { coerceGroupValues, readGroupValues } from '../../src/core/config-schema.ts';
 import definition, { CORTIV_COGNITION_CONFIG_GROUP } from '../../bots/cortiv/index.ts';
 
 
@@ -38,11 +38,12 @@ afterEach(() => {
   live = null;
 });
 
-function rig(opts: { enabled?: () => boolean; snapshot?: ChatMessage[] } = {}): Rig {
+function rig(opts: { enabled?: () => boolean; policy?: () => CognitionPolicy; snapshot?: ChatMessage[] } = {}): Rig {
   const dir = mkdtempSync(join(tmpdir(), 'cortiv-cog-'));
   const persona = new CortiV({
     memoryDir: dir,
     ...(opts.enabled ? { cognitionEnabled: opts.enabled } : {}),
+    cognitionPolicy: opts.policy,
   });
   const state: Rig = {
     persona,
@@ -218,6 +219,61 @@ describe('认知外包受理 · 工具面', () => {
     expect(names).toContain('list_files');
     expect(names).not.toContain('end_turn');
     expect(names.some((n) => n.startsWith('vtuber_'))).toBe(false);
+  });
+});
+
+describe('独立任务构思', () => {
+  it('只使用任务说明、指定的交稿工具和独立端点', async () => {
+    const r = rig({ policy: () => ({ contextMode: 'task', provider: ' expert ' }), snapshot: [
+      { role: 'system', content: '私有身份与记忆' },
+      { role: 'user', content: '其他世界上一轮的请求' },
+      { role: 'assistant', content: '过时的任务状态' },
+    ] });
+    r.reply = async (options) => {
+      const submitted = await options.tools?.[0]?.handler({}, { role: 'cognition', log: makeFakeHarnessApi().log });
+      return String(submitted);
+    };
+    const out = await r.persona.cognition.request({ brief: '设计木屋，任务编号 J4' },
+      ctx({ tools: [makeTool('mc_blueprint_submit', 'J4 已交稿')] }));
+    expect(out).toEqual({ text: 'J4 已交稿' });
+    const fork = r.forks[0];
+    expect(fork.provider).toBe('expert');
+    expect(fork.tools?.map(tool => tool.name)).toEqual(['mc_blueprint_submit']);
+    expect(fork.messages.map(msg => msg.role)).toEqual(['system', 'user']);
+    expect(frameOf(fork)).toContain('设计木屋，任务编号 J4');
+    expect(JSON.stringify(fork.messages)).not.toMatch(/私有身份与记忆|上一轮的请求|过时的任务状态/u);
+  });
+
+  it('后续任务采用新端点配置，留空使用当前端点', async () => {
+    let provider: string | null = 'first';
+    const { persona, forks } = rig({ policy: () => ({ contextMode: 'task', provider }) });
+    await persona.cognition.request({ brief: '第一次任务' }, ctx());
+    provider = null;
+    await persona.cognition.request({ brief: '第二次任务' }, ctx());
+    expect(forks.map(fork => fork.provider)).toEqual(['first', undefined]);
+  });
+
+  it('过长任务、无效模式和继承模式的单独端点均在派发前拒绝', async () => {
+    let policy: CognitionPolicy = { contextMode: 'task' };
+    const { persona, forks } = rig({ policy: () => policy });
+    await expect(persona.cognition.request({ brief: '建'.repeat(24_001) }, ctx()))
+      .resolves.toHaveProperty('error', expect.stringContaining('24000'));
+    policy = { contextMode: 'invalid' } as unknown as CognitionPolicy;
+    await expect(persona.cognition.request({ brief: '出图' }, ctx())).resolves.toHaveProperty('error');
+    policy = { contextMode: 'inherit', provider: 'expert' };
+    await expect(persona.cognition.request({ brief: '出图' }, ctx()))
+      .resolves.toHaveProperty('error', expect.stringContaining('需要 task'));
+    expect(forks).toHaveLength(0);
+  });
+
+  it('配置默认继承并拒绝无法识别的模式', () => {
+    const group = CORTIV_COGNITION_CONFIG_GROUP;
+    expect(readGroupValues(definition.defaults(), group)).toMatchObject({
+      'cognition.contextMode': 'inherit', 'cognition.provider': '',
+    });
+    expect(coerceGroupValues(group, { 'cognition.contextMode': 'task', 'cognition.provider': 'expert' }))
+      .toMatchObject({ values: { 'cognition.contextMode': 'task', 'cognition.provider': 'expert' } });
+    expect(coerceGroupValues(group, { 'cognition.contextMode': 'invalid' })).toHaveProperty('error');
   });
 });
 
