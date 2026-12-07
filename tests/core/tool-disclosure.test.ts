@@ -100,6 +100,7 @@ describe('Tool Disclosure · 渐进式工具披露与场景路由', () => {
       heavyTool('mc_do'),
       heavyTool('mc_observe', ['read']),
       heavyTool('mc_review_view', ['read']),
+      heavyTool('mc_policy'),
       heavyTool('mc_map'),
       heavyTool('mc_help', ['read']),
       heavyTool('mc_blueprint'),
@@ -114,6 +115,7 @@ describe('Tool Disclosure · 渐进式工具披露与场景路由', () => {
       ['mc_do', 'mc-task-agent'],
       ['mc_observe', 'mc-task-agent'],
       ['mc_review_view', 'mc-task-agent'],
+      ['mc_policy', 'mc-task-agent'],
       ['mc_map', 'mc-task-agent'],
       ['mc_help', 'mc-task-agent'],
       ['mc_blueprint', 'mc-task-agent'],
@@ -124,7 +126,7 @@ describe('Tool Disclosure · 渐进式工具披露与场景路由', () => {
 
     const mcLive = partitionToolsForScene(tools, owners, new Set(['mc-task-agent', 'avatar-stage', 'aigc']), cfgAuto);
     expect(mcLive.scene).toBe('mc-live');
-    expect(mcLive.active.map((t) => t.name)).toEqual(['mc_do', 'mc_observe', 'mc_review_view', 'mc_map', 'avatar_voice', 'end_turn']);
+    expect(mcLive.active.map((t) => t.name)).toEqual(['mc_do', 'mc_observe', 'mc_review_view', 'mc_policy', 'mc_map', 'avatar_voice', 'end_turn']);
     expect(mcLive.deferred.map((t) => t.name)).toEqual(['mc_help', 'mc_blueprint', 'mc_goal', 'avatar_music', 'write_file', 'append_file']);
     expect(mcLive.packs.find((p) => p.id === 'stage-media')?.deferredWorlds).toContain('aigc');
 
