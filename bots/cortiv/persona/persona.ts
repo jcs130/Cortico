@@ -70,6 +70,12 @@ const COGNITION_TIMEOUT_MS = 15 * 60_000;
 export const BLUEPRINT_DIR = 'minecraft/蓝图/';
 /** 交接快照渲染给梦的字符预算(头部优先;主会话的笔记优先保留近期记录) */
 const DREAM_TRANSCRIPT_MAX_CHARS = 120_000;
+/** 工作区文本文件达到此字节数时在梦输入中列出路径与体积；按默认单次整读预算取 16 KiB，超过后只追加会持续拉大单档阅读与检索成本。 */
+export const DREAM_OVERSIZED_FILE_BYTES = 16 * 1024;
+/** 单次梦输入至多列出 8 个大文件，与一次后台整理可处理的压缩篇幅对齐，避免清单挤占会话摘录预算。 */
+const DREAM_OVERSIZED_LIST_LIMIT = 8;
+/** 工作区体积扫描跳过的系统、归档与二进制目录名。 */
+const DREAM_SCAN_SKIP_DIRS = new Set(['.git', 'archive', 'blobs', HANDOFF_DIR.replace(/\/+$/u, '')]);
 /** 报 id 立档的互动门槛:低于这个数的按路过处理,不占一个文件 */
 const ENROLL_MIN_HITS = 3;
 /** 限流批的观众档案唤起上限，约占近期绝对峰值外加容量的一半。 */
@@ -1009,11 +1015,14 @@ export class CortiV extends Cormini {
     const core = this.core;
     if (!core) return;
     const before = this.readRecent();
+    const sizeNotice = this.workspaceSizeNotice();
+    const transcript = renderDreamTranscript(snapshot);
+    const body = sizeNotice ? `${sizeNotice}\n\n${transcript}` : transcript;
     const surfaced = await core.spawnFork({
       id: DREAM,
       messages: [
         message('system', this.dreamPrompt()),
-        message('user', renderDreamTranscript(snapshot)),
+        message('user', body),
       ],
       capNote: `(这次后台整理没做完:${DREAM_ROUNDS} 轮用满被收线了,已经落盘的部分有效,剩下的没整理。)`,
       wrapUpHint: '收线:该落盘的现在写完,下一轮直接给结论,不要再调工具。',
@@ -1027,6 +1036,49 @@ export class CortiV extends Cormini {
     if (text && text !== '(nothing)') {
       core.injectInternal(`[memory] 后台整理浮现:${clip(text, 600)}`, 'dream');
     }
+  }
+
+  /** 扫描工作区中达到阈值且非归档的文本文件，仅报告可核实的路径与体积，不自动裁剪文件。 */
+  private oversizedWorkspaceFiles(): Array<{ path: string; bytes: number }> {
+    const out: Array<{ path: string; bytes: number }> = [];
+    const stack: Array<{ abs: string; rel: string }> = [{ abs: this.memoryDir, rel: '' }];
+    while (stack.length > 0) {
+      const current = stack.pop()!;
+      let entries;
+      try {
+        entries = readdirSync(current.abs, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
+        const rel = current.rel ? `${current.rel}/${entry.name}` : entry.name;
+        const abs = join(current.abs, entry.name);
+        if (entry.isDirectory()) {
+          if (!DREAM_SCAN_SKIP_DIRS.has(entry.name)) stack.push({ abs, rel });
+          continue;
+        }
+        if (!entry.isFile() || rel === 'CONSTITUTION.md' || !/\.(?:md|txt)$/iu.test(entry.name)) continue;
+        try {
+          const bytes = statSync(abs).size;
+          if (bytes >= DREAM_OVERSIZED_FILE_BYTES) out.push({ path: rel, bytes });
+        } catch {
+          continue;
+        }
+      }
+    }
+    out.sort((a, b) => b.bytes - a.bytes || a.path.localeCompare(b.path));
+    return out.slice(0, DREAM_OVERSIZED_LIST_LIMIT);
+  }
+
+  private workspaceSizeNotice(): string | null {
+    const files = this.oversizedWorkspaceFiles();
+    if (files.length === 0) return null;
+    const thresholdKb = Math.round(DREAM_OVERSIZED_FILE_BYTES / 1024);
+    return [
+      `[工作区体积] 以下文件已达到 ${thresholdKb} KB，可在整理时合并过时段落或移入 archive/：`,
+      ...files.map((f) => `- ${f.path} (${Math.max(1, Math.round(f.bytes / 1024))} KB)`),
+    ].join('\n');
   }
 
   /** 梦这一轮写的交接笔记;没写成就返回空串(上一场的旧文件不冒充新的) */
@@ -1074,6 +1126,7 @@ export class CortiV extends Cormini {
       '3. 场次蒸馏:这段时间发生了什么(玩了什么、进展、决定、没做完还在跟的事),',
       '   并入我已有的记录文件;先用 grep_files 按关键词找有没有已经写过的那份,没有合适的',
       '   再建一个。修正你发现的过时内容:改一句用 edit_file,整份重写才用 write_file。',
+      '   若消息开头附带「[工作区体积]」,对列出的大文件优先蒸馏合并过时细节或把旧流水移入 archive/,避免只追加不收缩。',
       '   写时间用现实日期时间(记录里的回执带着它),或者锚在现实发生过的事上;',
       '   游戏内的天数对不上账,别拿它给这一段起头。',
       '   叙述部分用完整的句子、第一人称写,像我自己说话那样;坐标、清单、背包这类数据',

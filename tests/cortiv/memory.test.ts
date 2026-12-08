@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   CortiV,
+  DREAM_OVERSIZED_FILE_BYTES,
   HANDOFF_DIR,
   RECENT_FILE,
   renderDreamTranscript,
@@ -797,6 +798,52 @@ describe('CortiV 并行梦', () => {
     await p.onHandoff(records([{ role: 'system', content: 'sys' }]), HANDOFF_CTX);
     await vi.advanceTimersByTimeAsync(0);
     expect(forks).toHaveLength(0);
+  });
+
+  it('工作区无超阈值文本文件时,梦输入不附带工作区体积段', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    writeFileSync(join(dir, 'notes.md'), '短笔记\n', 'utf8');
+    await p.onHandoff(records([{ role: 'user', content: '今天聊天' }]), HANDOFF_CTX);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(forks).toHaveLength(1);
+    const user = forks[0].messages.find((m) => m.role === 'user')!;
+    expect(user.content).not.toContain('[工作区体积]');
+  });
+
+  it('工作区存在达到阈值的文本文件时,梦输入按体积降序列出并排除归档、交接与宪法文件', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    mkdirSync(join(dir, 'viewers', 'bilibili'), { recursive: true });
+    mkdirSync(join(dir, 'archive'), { recursive: true });
+    mkdirSync(join(dir, 'nested', 'archive'), { recursive: true });
+    mkdirSync(join(dir, HANDOFF_DIR), { recursive: true });
+    mkdirSync(join(dir, '.git'), { recursive: true });
+    const bigViewer = 'a'.repeat(DREAM_OVERSIZED_FILE_BYTES + 8 * 1024);
+    const bigNotes = 'b'.repeat(DREAM_OVERSIZED_FILE_BYTES + 2 * 1024);
+    const ignored = 'c'.repeat(DREAM_OVERSIZED_FILE_BYTES + 16 * 1024);
+    writeFileSync(join(dir, 'viewers', 'bilibili', '1001.md'), bigViewer, 'utf8');
+    writeFileSync(join(dir, 'notes.md'), bigNotes, 'utf8');
+    writeFileSync(join(dir, 'CONSTITUTION.md'), ignored, 'utf8');
+    writeFileSync(join(dir, 'archive', 'old.md'), ignored, 'utf8');
+    writeFileSync(join(dir, 'nested', 'archive', 'daily.md'), ignored, 'utf8');
+    writeFileSync(join(dir, HANDOFF_DIR, '2026-01-01T00-00-00Z.md'), ignored, 'utf8');
+    writeFileSync(join(dir, '.git', 'HEAD.md'), ignored, 'utf8');
+
+    await p.onHandoff(records([{ role: 'user', content: '整理测试' }]), HANDOFF_CTX);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(forks).toHaveLength(1);
+    const userText = String(forks[0].messages.find((m) => m.role === 'user')!.content);
+    const sysText = String(forks[0].messages.find((m) => m.role === 'system')!.content);
+    expect(userText).toContain('[工作区体积]');
+    const viewerIdx = userText.indexOf('- viewers/bilibili/1001.md (24 KB)');
+    const notesIdx = userText.indexOf('- notes.md (18 KB)');
+    expect(viewerIdx).toBeGreaterThan(-1);
+    expect(notesIdx).toBeGreaterThan(viewerIdx);
+    expect(userText).not.toContain('CONSTITUTION.md');
+    expect(userText).not.toContain('archive/old.md');
+    expect(userText).not.toContain('nested/archive/daily.md');
+    expect(userText).not.toContain('2026-01-01T00-00-00Z.md');
+    expect(userText).not.toContain('.git/HEAD.md');
+    expect(sysText).toContain('[工作区体积]');
   });
 });
 
