@@ -1772,6 +1772,7 @@ export class MainLoop {
           ...(e instanceof GenerationError && e.body ? { body: e.body.slice(0, 500) } : {}),
           ...(e instanceof GenerationError ? { status: e.status } : {}),
           ...(rejection ? { toolGenerationRejection: rejection } : {}),
+          ...(e instanceof GenerationError && e.requestBytes !== null ? { requestBytes: e.requestBytes } : {}),
           attempt: consecutiveFailures,
         };
         this.noteStalled(detail);

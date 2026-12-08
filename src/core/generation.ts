@@ -105,14 +105,17 @@ export class GenerationError extends Error {
   readonly body: string;
   readonly partial: Response | null;
   readonly toolArgumentFailure?: GeneratedToolArgumentsFailure;
+  /** Bytes of the body of the last request sent; null when the client did not say or sent none. */
+  readonly requestBytes: number | null;
 
   constructor(message: string, readonly attempts: ProviderAttempt[], partial: Response | null,
     readonly origin: ItemOrigin, readonly status = 0, body = '',
-    options?: ErrorOptions & { toolArgumentFailure?: GeneratedToolArgumentsFailure }) {
+    options?: ErrorOptions & { toolArgumentFailure?: GeneratedToolArgumentsFailure; requestBytes?: number | null }) {
     const failure = options?.toolArgumentFailure;
     super(failure ? GENERATED_TOOL_ARGUMENTS_ERROR : message, failure ? undefined : options);
     this.name = 'GenerationError';
     this.toolArgumentFailure = failure;
+    this.requestBytes = options?.requestBytes ?? null;
     this.body = failure ? '' : body;
     this.partial = failure && partial?.error
       ? { ...partial, error: { code: 'server_error', message: GENERATED_TOOL_ARGUMENTS_ERROR } }

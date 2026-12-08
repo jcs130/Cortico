@@ -57,11 +57,11 @@ export class AttachmentFallback extends BaseProvider {
       } catch (retry) {
         if (!(retry instanceof GenerationError)) throw retry;
         throw new GenerationError(retry.message, [...error.attempts, ...retry.attempts], retry.partial, retry.origin, retry.status, retry.body, {
-          cause: retry.cause, toolArgumentFailure: retry.toolArgumentFailure,
+          cause: retry.cause, toolArgumentFailure: retry.toolArgumentFailure, requestBytes: retry.requestBytes,
         });
       }
       for (const handle of sent) this.refused.add(handle);
-      this.options.log.warn('Model service rejected a request with attachments; sent again without them', { status: error.status, attachments: [...sent] });
+      this.options.log.warn('Model service rejected a request with attachments; sent again without them', { status: error.status, requestBytes: error.requestBytes, attachments: [...sent] });
       return { ...generation, attempts: [...error.attempts, ...generation.attempts] };
     }
   }

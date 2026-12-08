@@ -40,10 +40,21 @@ export class UsageLog {
   private counting: Promise<void> | null = null;
   /** Incremented by clear(); a scan that began before it does not set diskCount. */
   private cleared = 0;
+  /**
+   * The records readRange last returned plus every append since, whatever its ts; `loaded` settles
+   * when the disk scan that fills it ends. An append at or past untilMs releases it.
+   */
+  private recent: { sinceMs: number; untilMs: number; records: UsageRecord[]; ids: Set<string | undefined>; loaded: Promise<void> } | null = null;
   constructor(private readonly file: string, private readonly report: (message: string) => void = console.error) {}
 
   append(rec: UsageRecord): void {
-    this.pending.push(structuredClone({ ...rec, version: 2, recordId: rec.recordId ?? rec.attempt?.id ?? crypto.randomUUID() }));
+    const record: UsageRecord = structuredClone({ ...rec, version: 2, recordId: rec.recordId ?? rec.attempt?.id ?? crypto.randomUUID() });
+    this.pending.push(record);
+    if (this.recent && Date.parse(record.ts) >= this.recent.untilMs) this.recent = null;
+    else if (this.recent && !this.recent.ids.has(record.recordId)) {
+      this.recent.ids.add(record.recordId);
+      this.recent.records.push(record);
+    }
     this.flush();
   }
 
@@ -120,6 +131,47 @@ export class UsageLog {
     return [...records, ...this.pending.filter(record => keep(record) && !ids.has(record.recordId))];
   }
 
+  /**
+   * Every record on disk or still pending whose ts is at or after sinceMs or unreadable. Records
+   * past untilMs are included, and so is a record appended after the scan with a ts before sinceMs;
+   * the caller filters again. The first call scans the ledger once. Later calls with the same or a
+   * later sinceMs answer from memory, and a later sinceMs releases the records before it. A call
+   * with an earlier sinceMs, or after an append at or past the last call's untilMs, scans again.
+   * A record's ts is when its model call started and it is appended when the call ends, so the
+   * file is not in ts order and the scan reads all of it.
+   */
+  async readRange({ sinceMs, untilMs }: { sinceMs: number; untilMs: number }): Promise<UsageRecord[]> {
+    const since = (record: UsageRecord): boolean => !(Date.parse(record.ts) < sinceMs);
+    let recent = this.recent;
+    if (!recent || sinceMs < recent.sinceMs) {
+      const held: NonNullable<UsageLog['recent']> = recent = this.recent = { sinceMs, untilMs, records: [], ids: new Set(), loaded: Promise.resolve() };
+      const disk: UsageRecord[] = [];
+      held.loaded = this.scan(record => { if (since(record)) disk.push(record); }).then(read => {
+        if (!read) {
+          if (this.recent === held) this.recent = null;
+          disk.length = 0;
+        }
+        const ids = new Set(disk.map(record => record.recordId ?? record.attempt?.id));
+        // held.records holds the appends made during the scan; the scan may have read them too.
+        for (const record of [...this.pending.filter(since), ...held.records]) {
+          if (ids.has(record.recordId)) continue;
+          ids.add(record.recordId);
+          disk.push(record);
+        }
+        held.records = disk;
+        held.ids = ids;
+      });
+    }
+    await recent.loaded;
+    if (sinceMs > recent.sinceMs) {
+      recent.records = recent.records.filter(since);
+      recent.ids = new Set(recent.records.map(record => record.recordId ?? record.attempt?.id));
+      recent.sinceMs = sinceMs;
+    }
+    recent.untilMs = untilMs;
+    return [...recent.records];
+  }
+
   /** Null until the first scan completes; asking starts that scan. */
   count(): number | null {
     if (this.diskCount !== null) return this.diskCount + this.pending.length;
@@ -132,6 +184,7 @@ export class UsageLog {
     mkdirSync(dirname(this.file), { recursive: true });
     writeFileSync(this.file, '', 'utf8');
     this.pending = [];
+    this.recent = null;
     this.error = null;
     this.cleared++;
     this.diskCount = 0;
