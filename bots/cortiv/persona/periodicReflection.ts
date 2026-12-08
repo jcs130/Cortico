@@ -26,12 +26,15 @@ interface Receipt {
   steps: Array<{ skill: string; outcome: string; code?: string; reason?: string; observedEffect?: { changed: ObservedChange } }>;
 }
 
-interface Candidate {
-  key: string;
+export interface ReflectionCandidateSummary {
   cursor: number;
   citations: Array<{ cursor: number; id: string }>;
   nextTest: string;
   expected: string;
+}
+
+interface Candidate extends ReflectionCandidateSummary {
+  key: string;
   published?: true;
 }
 
@@ -143,6 +146,20 @@ export class PeriodicReflection {
     this.key = null;
     this.scopeCursor = 0;
     this.receipts = [];
+  }
+
+  /** 返回当前持久化的最新复盘候选（只读），供后台整理按游标去重吸收。 */
+  latestCandidate(): ReflectionCandidateSummary | null {
+    const core = this.core();
+    if (!core) return null;
+    const candidate = this.state(core).candidate;
+    if (!candidate || !positive(candidate.cursor) || !candidate.nextTest || !candidate.expected) return null;
+    return {
+      cursor: candidate.cursor,
+      citations: candidate.citations.map((ref) => ({ cursor: ref.cursor, id: ref.id })),
+      nextTest: candidate.nextTest,
+      expected: candidate.expected,
+    };
   }
 
   private state(core: CoreApi): ReflectionState {

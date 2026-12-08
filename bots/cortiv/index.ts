@@ -110,6 +110,16 @@ export const CORTIV_DREAM_CONFIG_GROUP: ConfigGroup = {
         title: '起次间隔（分钟）',
         description: '按后台整理开始时间计算，0 为每次交接都整理，留空关闭后台整理。',
       },
+      'dream.idleIntervalMinutes': {
+        type: 'number', minimum: 5, maximum: 1440, nullable: true, 'x-hot': true,
+        title: '空闲兜底间隔（分钟）',
+        description: '长时间未触发交接时，在总线空闲且有新事件游标时触发后台整理；留空关闭。',
+      },
+      'dream.worldTools': {
+        type: 'array', 'x-hot': true,
+        title: '允许整理的 World 工具白名单',
+        description: '仅填写记忆或目标管理类非行动工具名（如 mc_memory、mc_goal）。',
+      },
       'dream.maxRounds': {
         type: 'integer', minimum: 2, maximum: 24, 'x-hot': true, title: '整理轮数上限',
       },

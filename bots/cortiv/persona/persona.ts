@@ -87,18 +87,28 @@ export interface CognitionPolicy {
 export const BLUEPRINT_DIR = 'minecraft/蓝图/';
 /** 交接快照渲染给梦的字符预算(头部优先;主会话的笔记优先保留近期记录) */
 const DREAM_TRANSCRIPT_MAX_CHARS = 120_000;
+/** 工作区文本文件达到此字节数时在梦输入中列出路径与体积；按默认单次整读预算取 16 KiB，超过后只追加会持续拉大单档阅读与检索成本。 */
+export const DREAM_OVERSIZED_FILE_BYTES = 16 * 1024;
+/** 单次梦输入至多列出 8 个大文件，与一次后台整理可处理的压缩篇幅对齐，避免清单挤占会话摘录预算。 */
+const DREAM_OVERSIZED_LIST_LIMIT = 8;
+/** 工作区体积扫描跳过的系统、归档与二进制目录名。 */
+const DREAM_SCAN_SKIP_DIRS = new Set(['.git', 'archive', 'blobs', HANDOFF_DIR.replace(/\/+$/u, '')]);
 const DREAM_STARTED_STATE_KEY = 'cortiv.dreamLastStartedAt';
 export interface DreamPolicy {
   provider?: string | null;
   minIntervalMinutes: number | null;
+  idleIntervalMinutes?: number | null;
   maxRounds: number;
   maxTranscriptChars: number;
+  worldTools?: string[];
 }
 export const DEFAULT_DREAM_POLICY: Readonly<DreamPolicy> = {
   provider: null,
   minIntervalMinutes: 0,
+  idleIntervalMinutes: null,
   maxRounds: DREAM_ROUNDS,
   maxTranscriptChars: DREAM_TRANSCRIPT_MAX_CHARS,
+  worldTools: ['mc_memory'],
 };
 type DreamAdmission = 'scheduled' | 'empty' | 'disabled' | 'busy' | 'cooldown';
 /** 报 id 立档的互动门槛:低于这个数的按路过处理,不占一个文件 */
@@ -458,6 +468,8 @@ export class CortiV extends Cormini {
   private dreamChain: Promise<void> = Promise.resolve();
   private dreamPending: DreamArchiveBatch | null = null;
   private lastDreamCursor: number | null = null;
+  private lastIdleDreamCursor: number | null = null;
+  private lastDreamReflectionCursor: number | null = null;
   private nextDreamAt = 0;
   private dreamRunning = false;
   private dreamPaused = false;
@@ -754,10 +766,16 @@ export class CortiV extends Cormini {
     ].join('\n');
   }
 
-  /** 梦专属工具面：工作区文件工具 + 仅记忆存储工具 mc_memory（绝不暴露行动/发言/观察等游戏 IO）。 */
+  /** 梦专属工具面：工作区文件工具 + 配置白名单内的非行动类 World 记忆/目标工具。 */
   private dreamTools(): ToolDef[] {
-    const memoryOnly = this.ioTools().filter((t) => t.name === 'mc_memory');
-    return [...this.tools(), ...memoryOnly];
+    const rawAllow = this.dreamPolicy().worldTools ?? DEFAULT_DREAM_POLICY.worldTools ?? [];
+    const allowed = new Set(
+      rawAllow.filter((name): name is string => typeof name === 'string').map((name) => name.trim()).filter(Boolean),
+    );
+    const worldTools = allowed.size > 0
+      ? this.ioTools().filter((t) => allowed.has(t.name))
+      : [];
+    return [...this.tools(), ...worldTools];
   }
 
   /** 写类工具成功后尝试提交工作区；Git 失败不撤销文件写入。另提供版本历史与观众档案读取工具。 */
@@ -1333,6 +1351,26 @@ export class CortiV extends Cormini {
     ];
   }
 
+  onIdle(): void {
+    const core = this.core;
+    if (!core || this.dreamPaused || this.dreamBacklog > 0) return;
+    const { minIntervalMinutes, idleIntervalMinutes } = this.dreamPolicy();
+    if (minIntervalMinutes === null || !idleIntervalMinutes || idleIntervalMinutes <= 0) return;
+    const persisted = core.personaState()[DREAM_STARTED_STATE_KEY];
+    const last = this.dreamLastStartedAt ?? (typeof persisted === 'number' && Number.isFinite(persisted) ? persisted : null);
+    if (last !== null && Date.now() - last < idleIntervalMinutes * 60_000) return;
+    const snapshot = core.sessionInfo(MAIN).snapshot;
+    if (!snapshot || !snapshot.some((record) => !record.context.head && !record.context.ephemeral
+      && !hasRole(record, 'system') && !hasRole(record, 'developer'))) return;
+    const source = dreamSnapshotSource(snapshot);
+    if (source.toCursor === null || source.toCursor === this.lastIdleDreamCursor || source.toCursor === this.lastDreamCursor) return;
+    this.lastIdleDreamCursor = source.toCursor;
+    core.log.emit('info', '空闲兜底后台整理调度', {
+      event: 'dream-idle-trigger', data: { toCursor: source.toCursor, idleIntervalMinutes },
+    });
+    this.scheduleDream(snapshot);
+  }
+
   /**
    * 不可变快照按单实例队列整理，避免并发写工作区。暂时性生成失败退避重试一次；仍失败时记录结果，在下次交接中告知。
    */
@@ -1652,22 +1690,37 @@ export class CortiV extends Cormini {
     const { maxRounds, maxTranscriptChars, provider: rawProvider } = this.dreamPolicy();
     const recentFirst = maxTranscriptChars < DREAM_TRANSCRIPT_MAX_CHARS;
     const provider = typeof rawProvider === 'string' && rawProvider.trim() ? rawProvider.trim() : undefined;
-    const hasMcMemory = this.dreamTools().some((t) => t.name === 'mc_memory');
-    const sourceLine = `[旧会话快照来源] ${JSON.stringify(source)}\n\n`;
-    const body = transcript.length + sourceLine.length > maxTranscriptChars && maxTranscriptChars > sourceLine.length
-      ? `${sourceLine}${transcript.slice(-(maxTranscriptChars - sourceLine.length))}`
-      : `${sourceLine}${transcript}`;
+    const workspaceToolNames = new Set(this.tools().map((t) => t.name));
+    const worldToolNames = this.dreamTools().filter((t) => !workspaceToolNames.has(t.name)).map((t) => t.name);
+    const prefixParts = [`[旧会话快照来源] ${JSON.stringify(source)}`];
+    const sizeNotice = this.workspaceSizeNotice();
+    if (sizeNotice) prefixParts.push(sizeNotice);
+    const reflectionCandidate = this.reflection.latestCandidate();
+    if (reflectionCandidate && reflectionCandidate.cursor !== this.lastDreamReflectionCursor) {
+      this.lastDreamReflectionCursor = reflectionCandidate.cursor;
+      const refs = reflectionCandidate.citations.map((ref) => `#${ref.cursor}/${ref.id}`).join('、');
+      prefixParts.push(
+        `[后台复盘候选] 游标 #${reflectionCandidate.cursor}（证据：${refs}）\n`
+        + `待验证改法：${reflectionCandidate.nextTest}\n`
+        + `验收条件：${reflectionCandidate.expected}`,
+      );
+    }
+    const header = `${prefixParts.join('\n\n')}\n\n`;
+    const body = transcript.length + header.length > maxTranscriptChars && maxTranscriptChars > header.length
+      ? `${header}${transcript.slice(-(maxTranscriptChars - header.length))}`
+      : `${header}${transcript}`;
     const surfaced = await core.spawnFork({
       id: DREAM,
       ...(provider ? { provider } : {}),
       messages: [
-        message('system', this.dreamPrompt(maxRounds, recentFirst, hasMcMemory)),
+        message('system', this.dreamPrompt(maxRounds, recentFirst, worldToolNames)),
         message('user', body),
       ],
       capNote: `(这次后台整理没做完:${maxRounds} 轮用满被收线了,已经落盘的部分有效,剩下的没整理。)`,
       wrapUpHint: '收线:该落盘的现在写完,下一轮直接给结论,不要再调工具。',
     });
     if (generation !== this.dreamGeneration) return;
+    if (source.toCursor !== null) this.lastDreamCursor = Math.max(this.lastDreamCursor ?? 0, source.toCursor);
     // 工作区和 fork 已保存原文。诊断只登记来源，不把整理完成时间当新事件交给主会话。
     const recent = this.readRecent();
     const text = surfaced.trim();
@@ -1679,6 +1732,49 @@ export class CortiV extends Cormini {
     });
   }
 
+  /** 扫描工作区中达到阈值且非归档的文本文件，仅报告可核实的路径与体积，不自动裁剪文件。 */
+  private oversizedWorkspaceFiles(): Array<{ path: string; bytes: number }> {
+    const out: Array<{ path: string; bytes: number }> = [];
+    const stack: Array<{ abs: string; rel: string }> = [{ abs: this.memoryDir, rel: '' }];
+    while (stack.length > 0) {
+      const current = stack.pop()!;
+      let entries;
+      try {
+        entries = readdirSync(current.abs, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
+        const rel = current.rel ? `${current.rel}/${entry.name}` : entry.name;
+        const abs = join(current.abs, entry.name);
+        if (entry.isDirectory()) {
+          if (!DREAM_SCAN_SKIP_DIRS.has(entry.name)) stack.push({ abs, rel });
+          continue;
+        }
+        if (!entry.isFile() || rel === 'CONSTITUTION.md' || !/\.(?:md|txt)$/iu.test(entry.name)) continue;
+        try {
+          const bytes = statSync(abs).size;
+          if (bytes >= DREAM_OVERSIZED_FILE_BYTES) out.push({ path: rel, bytes });
+        } catch {
+          continue;
+        }
+      }
+    }
+    out.sort((a, b) => b.bytes - a.bytes || a.path.localeCompare(b.path));
+    return out.slice(0, DREAM_OVERSIZED_LIST_LIMIT);
+  }
+
+  private workspaceSizeNotice(): string | null {
+    const files = this.oversizedWorkspaceFiles();
+    if (files.length === 0) return null;
+    const thresholdKb = Math.round(DREAM_OVERSIZED_FILE_BYTES / 1024);
+    return [
+      `[工作区体积] 以下文件已达到 ${thresholdKb} KB，可在整理时合并过时段落或移入 archive/：`,
+      ...files.map((f) => `- ${f.path} (${Math.max(1, Math.round(f.bytes / 1024))} KB)`),
+    ].join('\n');
+  }
+
   /** 梦这一轮写的交接笔记;没写成就返回空串(上一场的旧文件不冒充新的) */
   private readRecent(): string {
     try {
@@ -1688,8 +1784,10 @@ export class CortiV extends Cormini {
     }
   }
 
-  private dreamPrompt(maxRounds: number, recentFirst: boolean, hasMcMemory = false): string {
+  private dreamPrompt(maxRounds: number, recentFirst: boolean, worldToolNames: readonly string[] = []): string {
     const constitution = readTextFile(join(this.memoryDir, 'CONSTITUTION.md')).trim();
+    const hasMcMemory = worldToolNames.includes('mc_memory');
+    const otherWorldTools = worldToolNames.filter((name) => name !== 'mc_memory');
     const lines = [
       '你是下面这份人格在一次上下文交接后的后台整理线程。你与新会话里的主意识是同一个“我”;',
       '主意识此刻仍醒着,在新会话里继续直播/对话。',
@@ -1699,8 +1797,8 @@ export class CortiV extends Cormini {
       recentFirst
         ? '接下来是刚交接的最近记录，按时间顺序；完整交接笔记已独立保存。'
         : '接下来是刚交接的旧会话记录(头部优先;主会话另有优先保留近期记录的交接笔记)。',
-      hasMcMemory
-        ? '你的工具只有工作区文件工具和游戏记忆工具 mc_memory（无现场行动或发言权限，不会打扰主会话）。'
+      worldToolNames.length > 0
+        ? `你的工具只有工作区文件工具和已授权的 World 状态整理工具（${worldToolNames.join('、')}，无现场行动或发言权限，不会打扰主会话）。`
         : '你的工具就是你自己的工作区文件工具。',
       `一轮里可以同时发多个互不依赖的调用——要读的档案一次读齐,整理好的文件一次写齐,`,
       `回执会一起回来。轮数有限(最多 ${maxRounds} 轮),一轮只发一个调用会让你做不完;`,
@@ -1731,6 +1829,8 @@ export class CortiV extends Cormini {
       '   更重要的是认真做事实核对与错误订正：如果快照里有玩家/观众纠正我的记忆（如装备来源、坐标、',
       '   世界名、人名关系）、或者真实工具回执与旧笔记矛盾（例如旧世界名当成当前世界、已完成的旧目标仍标未完成、',
       '   物品或据点结论被推翻），必须主动读取相关笔记并用 edit_file 订正过时或错误结论，不要让错记忆继续误导主会话。',
+      '   若消息开头附带「[工作区体积]」，对列出的大文件优先蒸馏合并过时细节或把旧流水移入 archive/，避免只追加不收缩；',
+      '   若附带「[后台复盘候选]」，核对对应快照证据后可将其沉淀到工作区笔记或记忆工具中，保留“待验证”与“已验证”的边界。',
       '   写时间用现实日期时间(记录里的回执带着它),或者锚在现实发生过的事上;',
       '   游戏内的天数对不上账,别拿它给这一段起头。',
       '   叙述部分用完整的句子、第一人称写,像我自己说话那样;坐标、清单、背包这类数据',
@@ -1755,6 +1855,12 @@ export class CortiV extends Cormini {
         '     * revise 必须传完整字段：action:"revise", id, expectedRevision, kind, source, summary（含 coords/dimension 时一并补齐），不得省略 kind/source 否则会报 INCOMPLETE_MEMORY_REVISION；',
         '     * archive 清理无长期价值的过程流水（例如“挖隧道若干格无发现”“正在赶路回家”）时必须带 expectedRevision 与 reason：{"action":"archive","id":"...","expectedRevision":1,"reason":"过程流水无长期价值"}；',
         '   - 严格依据本快照里的真实回执与对话订正，绝不凭空编造未核实的游戏事实。',
+      );
+    }
+    if (otherWorldTools.length > 0) {
+      lines.push(
+        `8. 其他已授权 World 状态整理（${otherWorldTools.join('、')}）：`,
+        '   仅依据快照中的真实回执核对并清理明显过时、已完结或被推翻的状态记录，不要替主会话新增未确认的现场行动。',
       );
     }
     lines.push(

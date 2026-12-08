@@ -46,14 +46,23 @@ function voiceAddressesDanmaku(voiceText: string, item: { user: string; text: st
   return false;
 }
 
+const IDLE_WAKE_RE = /当前无执行中或排队的身体任务|身体已原地空闲|\[system\] 已安静/u;
+/** Fallback: 连续空闲唤醒下只用 end_turn 结束而不采取任何行动时，达到此阈值后于下一轮附带一次语义提醒（不拦截 end_turn）。 */
+const IDLE_END_TURN_STREAK_NOTICE = 3;
+
 export class LiveTurnGuidance implements TurnGuidance {
   readonly silentExitTool = 'end_turn';
   private recentSpokenVoices: Array<{ text: string; at: number }> = [];
   private pendingDanmaku: Array<{ user: string; text: string; at: number; reminded: boolean }> = [];
   private readonly reflexCursors = new Set<number>();
+  private lastDeliveryHadIdleWake = false;
+  private batchHadSubstantiveAction = false;
+  private consecutiveIdleEndTurns = 0;
 
   delivered(delivered: readonly EventEnvelope[], now = Date.now()): void {
     this.pendingDanmaku = this.pendingDanmaku.filter((d) => now - d.at <= 180_000);
+    this.batchHadSubstantiveAction = false;
+    this.lastDeliveryHadIdleWake = delivered.some((e) => IDLE_WAKE_RE.test(e.text));
     for (const e of delivered) {
       if (e.origin === 'external' && (e.source === 'minecraft' && ['minecraft.task', 'minecraft.reflex'].includes(e.type)
         || e.source === 'mc-task-agent' && e.type === 'mc-task-agent.observation' && e.meta?.nativeType === 'minecraft.task')) {
@@ -128,6 +137,11 @@ export class LiveTurnGuidance implements TurnGuidance {
     const pendingCarry = this.pendingDanmaku.filter((d) => !d.reminded);
     if (pendingCarry.length > 0) {
       carryParts.push(`尚未口播回应的近期弹幕：${pendingCarry.map((d) => `[弹幕|${d.user}] ${d.text}`).join('；')}。请尽快用 avatar_voice 直接喊对方名字回应并同步行动。`);
+    }
+    if (this.consecutiveIdleEndTurns >= IDLE_END_TURN_STREAK_NOTICE) {
+      const streak = this.consecutiveIdleEndTurns;
+      this.consecutiveIdleEndTurns = 0;
+      carryParts.push(`你已连续 ${streak} 轮在空闲唤醒时直接 end_turn 未行动；若受旧失败记忆影响或原路线受阻，可先实查现场、整理/合修背包或改换其他方向，再决定是否继续休息。`);
     }
     return carryParts.join('\n');
   }
@@ -213,6 +227,21 @@ export class LiveTurnGuidance implements TurnGuidance {
         );
       }
     }
-    return ['mc_do', 'mc_escape', 'mc_stop', 'mc_command', 'mc_chat', 'mc_review_view', 'avatar_voice', 'avatar_music', 'aigc_create', 'end_turn', 'call_deferred_tool'].includes(def.name);
+    const substantive = ['mc_do', 'mc_escape', 'mc_stop', 'mc_command', 'mc_chat', 'mc_review_view', 'avatar_voice', 'avatar_music', 'aigc_create', 'call_deferred_tool'].includes(def.name);
+    if (substantive) {
+      this.batchHadSubstantiveAction = true;
+      this.consecutiveIdleEndTurns = 0;
+      return true;
+    }
+    if (def.name === 'end_turn') {
+      if (this.lastDeliveryHadIdleWake && !this.batchHadSubstantiveAction) {
+        this.consecutiveIdleEndTurns += 1;
+      } else if (!this.lastDeliveryHadIdleWake) {
+        this.consecutiveIdleEndTurns = 0;
+      }
+      this.lastDeliveryHadIdleWake = false;
+      return true;
+    }
+    return false;
   }
 }
