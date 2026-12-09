@@ -55,6 +55,7 @@ export function canSwitchDisclosureScene(cfg: NormalizedDisclosureConfig, visibl
 /** 场景核心工具白名单（按实际已挂载工具取交集）。 */
 const MC_LIVE_CORE_TOOLS: readonly string[] = [
   'mc_do',
+  'mc_worker',
   'mc_observe',
   'mc_review_view',
   'mc_bag',
@@ -70,6 +71,7 @@ const MC_LIVE_CORE_TOOLS: readonly string[] = [
   'mc_command',
   'mc_tool_help',
   'mymc_do',
+  'mymc_worker',
   'mymc_observe',
   'mymc_review_view',
   'mymc_bag',
