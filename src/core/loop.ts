@@ -1915,9 +1915,54 @@ export class MainLoop {
       const resetReads = () => { polls.clear(); pendingJobs.clear(); readCounts.clear(); };
       if (this.deliveryEpoch !== pollEpoch) { resetReads(); pollEpoch = this.deliveryEpoch; }
       const toolsStart = Date.now();
+      const isParallelSafe = (def: ToolDef | undefined): def is ToolDef =>
+        Boolean(def && !def.barrierAfter && !def.endsTurn && !def.streamsOutput
+          && (def.parallelSafe === true || (def.tags.length > 0 && def.tags.every(t => t === 'read' || t === 'snapshot'))));
 
-      for (const call of calls) {
+      for (let i = 0; i < calls.length; i++) {
         if (!this.active(generation)) return;
+
+        // 连续 2 个及以上无副作用只读/并行安全工具并发执行，结果仍按原 call 顺序回填。
+        if (!barrierHit && !flight.interrupted) {
+          const wave: Array<{ call: typeof calls[number]; def: ToolDef; args: Record<string, unknown> }> = [];
+          for (let j = i; j < calls.length; j++) {
+            const candidate = calls[j];
+            if (candidate.status !== 'completed') break;
+            const cdef = this.findExecutableTool(candidate.name);
+            if (!isParallelSafe(cdef)) break;
+            const cargs = parseToolArgs(candidate.arguments);
+            if (cargs === null) break;
+            wave.push({ call: candidate, def: cdef, args: cargs });
+          }
+          if (wave.length >= 2) {
+            const outcomes = await Promise.all(wave.map(async ({ call: wcall, def: wdef, args: wargs }) => {
+              const eagerOut = eager?.take(wcall.call_id);
+              if (eagerOut !== undefined) return eagerOut;
+              const effectiveArgs = this.guidance?.prepareArgs(wdef, wargs, outbound) ?? wargs;
+              return runToolHandler(
+                wdef, effectiveArgs, ctx, wcall.call_id, decl.id, log, this.d.toolLog,
+                () => this.active(generation), this.worldToolOwners.get(wdef.name), flight.interrupt.signal, this.toolStarted,
+              );
+            }));
+            if (!this.active(generation)) return;
+            for (let k = 0; k < wave.length; k++) {
+              const { call: wcall, def: wdef, args: wargs } = wave[k];
+              const out = outcomes[k];
+              if (out.failed) resetReads();
+              if (!out.failed && this.guidance?.accepted(wdef, wargs, out.text)) {
+                batchActionToolCalls++;
+              }
+              if (out.text.length > LARGE_RESULT_WARN_CHARS) {
+                log.warn('工具回执过长,体积归 World 管', { tool: wcall.name, chars: out.text.length, limit: LARGE_RESULT_WARN_CHARS });
+              }
+              results.push(this.toolResult(wcall.call_id, out));
+            }
+            i += wave.length - 1;
+            continue;
+          }
+        }
+
+        const call = calls[i];
         if (call.status !== 'completed') {
           log.warn('工具调用未完成,不执行', { name: call.name, callId: call.call_id, status: String(call.status) });
           results.push(functionResult(call.call_id, NOT_EXECUTED_INCOMPLETE));

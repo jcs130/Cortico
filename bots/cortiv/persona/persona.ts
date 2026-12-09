@@ -79,6 +79,10 @@ const TASK_COGNITION_SYSTEM = '只处理本次 World 提供的任务。用本轮
 export interface CognitionPolicy {
   contextMode?: 'inherit' | 'task';
   provider?: string | null;
+  /** 后台构思最大并发数（默认 2，上限 4），允许蓝图设计、脚本编写与深度诊断同时进行。 */
+  maxConcurrent?: number;
+  /** 超出并发上限时最大排队数（默认 4，上限 8）。 */
+  maxQueued?: number;
 }
 /**
  * 后台构思成品在她工作区里的落脚处。蓝图设计没有世界性(跨存档通用),
@@ -493,6 +497,8 @@ export class CortiV extends Cormini {
   private readonly cognitionEnabled: () => boolean;
   private readonly cognitionPolicy: () => Readonly<CognitionPolicy>;
   private readonly boundedContext: boolean;
+  private cognitionActive = 0;
+  private readonly cognitionWaiters: Array<() => void> = [];
 
   constructor(opts: CortiVOptions) {
     super(opts);
@@ -675,11 +681,11 @@ export class CortiV extends Cormini {
     };
   }
 
-  /** 同时只受理一个构思请求，不排队；失败或超时返回 error，成功返回 fork 最终文本。 */
+  /** 支持有界并发与 FIFO 排队（默认并发 2、队列 4），超时通过 AbortController 立即取消在途请求。 */
   private async acceptCognition(req: CognitionRequest, ctx: CognitionContext): Promise<CognitionResult> {
     const core = this.core;
     if (!core) return { error: '后台思考现在接不上(Persona还没挂上 core),这次请托没受理' };
-    const { contextMode = 'inherit', provider: configuredProvider } = this.cognitionPolicy();
+    const { contextMode = 'inherit', provider: configuredProvider, maxConcurrent: rawMax, maxQueued: rawQueue } = this.cognitionPolicy();
     if (contextMode !== 'inherit' && contextMode !== 'task') return { error: '后台构思上下文模式应为 inherit 或 task。' };
     if (configuredProvider != null && typeof configuredProvider !== 'string') return { error: '后台构思端点应填写端点实例名。' };
     const provider = configuredProvider?.trim() || undefined;
@@ -689,12 +695,20 @@ export class CortiV extends Cormini {
     if (taskMode && brief.length > TASK_COGNITION_BRIEF_CHARS) {
       return { error: `后台构思的任务说明最多 ${TASK_COGNITION_BRIEF_CHARS} 字符。请缩小任务范围。` };
     }
-    // running 含这一次:>1 就是上一件还没结束。同时看 fork 计数,别的 World 占着也算占着。
-    const mine = ctx.running > 1;
-    const others = core.sessionInfo(COGNITION).running > 0;
-    if (mine || others) return { error: '上一件后台思考还没结束,排队没开,稍后再请' };
+    const maxConcurrent = Math.max(1, Math.min(4, Number.isFinite(rawMax) ? Math.floor(rawMax!) : 2));
+    const maxQueued = Math.max(0, Math.min(8, Number.isFinite(rawQueue) ? Math.floor(rawQueue!) : 4));
+    if (this.cognitionActive >= maxConcurrent) {
+      if (this.cognitionWaiters.length >= maxQueued) {
+        return { error: `后台思考并发已满(${this.cognitionActive}/${maxConcurrent} 运行中，${this.cognitionWaiters.length}/${maxQueued} 排队)，稍后再请` };
+      }
+      await new Promise<void>((resolve) => {
+        this.cognitionWaiters.push(resolve);
+      });
+    } else {
+      this.cognitionActive++;
+    }
 
-    // withDeadline 不取消 fork;到期后 fork 在下一个轮次边界收线。
+    const controller = new AbortController();
     let timedOut = false;
     try {
       const messages: ContextRecord[] = taskMode ? [
@@ -710,6 +724,7 @@ export class CortiV extends Cormini {
           ...(provider ? { provider } : {}),
           messages,
           tools: taskMode ? [...ctx.tools] : [...ctx.tools, ...this.tools()],
+          signal: controller.signal,
           stopWhen: () => timedOut,
           capNote:
             `(没想完:这件事用满了 ${COGNITION_ROUNDS.hard} 轮工具循环被收线,` +
@@ -725,11 +740,16 @@ export class CortiV extends Cormini {
     } catch (e) {
       if (e instanceof DeadlineError) {
         timedOut = true;
+        controller.abort(e);
         return { error: '后台思考超时(15 分钟),已放弃' };
       }
       const msg = e instanceof Error ? e.message : String(e);
       this.core?.log.warn('认知外包受理出错', { worldId: ctx.worldId, err: msg });
       return { error: `后台思考没跑起来:${msg}` };
+    } finally {
+      const next = this.cognitionWaiters.shift();
+      if (next) next();
+      else this.cognitionActive = Math.max(0, this.cognitionActive - 1);
     }
   }
 

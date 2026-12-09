@@ -360,6 +360,7 @@ export class Core<C extends CoreConfig = CoreConfig> {
         log: this.log.child(`fork.${decl.id}`),
         blobs: { intern: (inputs) => this.internBlobs(inputs) },
         stopWhen: opts.stopWhen,
+        signal: opts.signal,
         wrapUpHint: opts.wrapUpHint,
         capNote: opts.capNote,
         nudge: opts.nudge,

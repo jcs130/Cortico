@@ -26,6 +26,7 @@ export interface ForkLoopOptions {
   /** 工具回执的附件内部化(新字节进日志附件库、已有句柄补 mime),与主循环同一个实现。 */
   blobs: { intern(inputs: readonly (BlobInput | BlobRef)[] | undefined): BlobRef[] | undefined };
   stopWhen?: () => boolean;
+  signal?: AbortSignal;
   wrapUpHint?: string;
   capNote?: string;
   nudge?: { when: (lastContent: string) => boolean; message: string };
@@ -46,7 +47,9 @@ export async function runForkLoop(opts: ForkLoopOptions): Promise<string> {
   let lastContent = '';
   let usedArgumentCorrection = false;
   let pendingArgumentCorrection: ContextRecord | undefined;
+  const stopped = (): boolean => Boolean(opts.signal?.aborted || opts.stopWhen?.());
   const runRound = async (round: number): Promise<'done' | 'continue'> => {
+    if (stopped()) return 'done';
     let draft = new ResponseAccumulator();
     const settledLength = observed.length;
     const outbound = pendingArgumentCorrection ? [...messages, pendingArgumentCorrection] : messages;
@@ -54,7 +57,7 @@ export async function runForkLoop(opts: ForkLoopOptions): Promise<string> {
     let generated;
     try {
       generated = await llm.respond(responseRequest(spec, outbound, schemas), {
-        role: id, sessionId: opts.track?.id, context: outbound, nativeSpec: spec,
+        role: id, sessionId: opts.track?.id, context: outbound, nativeSpec: spec, signal: opts.signal,
         onEvent: event => {
           if (event.type === 'response.created') draft = new ResponseAccumulator();
           draft.accept(event);
@@ -102,7 +105,7 @@ export async function runForkLoop(opts: ForkLoopOptions): Promise<string> {
       else {
         try {
           const args = JSON.parse(call.arguments || '{}') as Record<string, unknown>;
-          const result = await def.handler(args, { ...ctx, callId: call.call_id });
+          const result = await def.handler(args, { ...ctx, callId: call.call_id, signal: opts.signal });
           if (typeof result === 'string') out = result;
           else {
             blobs = opts.blobs.intern(result.blobs);
@@ -115,7 +118,7 @@ export async function runForkLoop(opts: ForkLoopOptions): Promise<string> {
       if (round === wrapUpAt) out += `\n[system] ${wrapUpHint}`;
       const receipt = functionResult(call.call_id, out, blobs ? { blobs } : {});
       messages.push(receipt); observed.push(receipt);
-      if (ended || opts.stopWhen?.()) {
+      if (ended || stopped()) {
         for (const skipped of calls.slice(index + 1)) {
           const receipt = functionResult(skipped.call_id, NOT_EXECUTED_THREAD_ENDED);
           messages.push(receipt); observed.push(receipt);
@@ -130,7 +133,7 @@ export async function runForkLoop(opts: ForkLoopOptions): Promise<string> {
     if (await runRound(round) === 'done') { finished = true; break; }
   }
   if (!finished) log.warn('工具循环达到硬上限,取最后内容为结果', { maxRounds });
-  if (opts.nudge && !opts.stopWhen?.() && opts.nudge.when(lastContent)) {
+  if (opts.nudge && !stopped() && opts.nudge.when(lastContent)) {
     const reminder = message('user', opts.nudge.message);
     messages.push(reminder); observed.push(reminder);
     await runRound(maxRounds);

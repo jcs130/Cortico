@@ -296,6 +296,11 @@ export interface ToolDef extends ToolSchema {
    */
   endsTurn?: boolean;
   /**
+   * 标明该工具可与同轮相邻的只读/并行安全工具并发执行（Promise.all），不改变结果回执顺序。
+   * 须保证无共享写入竞态，且不能与 barrierAfter/endsTurn 同用。
+   */
+  parallelSafe?: boolean;
+  /**
    * interrupt 事件到达时 ctx.signal 触发，handler 停止并返回已完成部分的回执；Core 等它返回，
    * 并在回执末尾注明执行期间发出过打断信号。缺省时工具执行到结束，interrupt 只跳过本轮尚未开始的调用。
    */
@@ -515,6 +520,8 @@ export interface ForkOptions {
   tools?: ToolDef[];
   /** 每次工具执行后检查；返回 true 时结束循环。 */
   stopWhen?: () => boolean;
+  /** 可选取消信号；触发时立即中止在途模型请求和工具调用。 */
+  signal?: AbortSignal;
   /** 追加到收尾轮工具结果后的提示；轮次按 rounds().soft 设置，限制在 1 至 max(1, rounds().hard - 1)。 */
   wrapUpHint?: string;
   /** 循环达到硬上限时，追加到返回正文末尾的说明。 */
