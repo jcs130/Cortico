@@ -111,12 +111,17 @@ export class ProviderRegistry {
     // 按端点名分岔的两样在这里填:模块自己的目录,与只读那个目录的密钥链。
     const { stateRoot: _stateRoot, ...base } = this.host;
     const stored = secretReader(envFile);
+    const currentEntry = () =>
+      module.normalize?.(structuredClone(this.entries()[name])) ?? this.entries()[name];
     const value = module.create(name, entry, {
       ...base,
+      keepThinking: () => {
+        const override = currentEntry()?.options?.keepPastThinking;
+        return typeof override === 'boolean' ? override : base.keepThinking();
+      },
       stateDir,
       secret: (key) => this.secretOverrides[key] ?? stored(key),
-      currentEntry: () =>
-        module.normalize?.(structuredClone(this.entries()[name])) ?? this.entries()[name],
+      currentEntry,
       resource: <T>(resource: string, create: () => T): T => {
         const id = JSON.stringify([module.id, name, resource]);
         if (!this.resources.has(id)) this.resources.set(id, create());

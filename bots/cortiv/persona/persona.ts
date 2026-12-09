@@ -83,6 +83,10 @@ export interface CognitionPolicy {
   maxConcurrent?: number;
   /** 超出并发上限时最大排队数（默认 4，上限 8）。 */
   maxQueued?: number;
+  /** 可选任务说明字符上限（默认 24000，最高 256000，适配本地长上下文模型）。 */
+  maxBriefChars?: number;
+  /** 可选工具循环硬上限轮数（默认 8，最高 24）。 */
+  maxRounds?: number;
 }
 /**
  * 后台构思成品在她工作区里的落脚处。蓝图设计没有世界性(跨存档通用),
@@ -656,7 +660,7 @@ export class CortiV extends Cormini {
       {
         id: COGNITION,
         label: '代想(World 请托的后台构思)',
-        rounds: () => ({ ...COGNITION_ROUNDS }),
+        rounds: () => this.cognitionRounds(),
         persistent: false,
         receivesEvents: false,
         // 缺省工具面(真正装配的是每次请求现拼的那一份:World 点名的 + 她的文件工具)
@@ -681,6 +685,19 @@ export class CortiV extends Cormini {
     };
   }
 
+  private cognitionRounds(): { soft: number; hard: number } {
+    const raw = this.cognitionPolicy().maxRounds;
+    if (typeof raw !== 'number' || !Number.isFinite(raw)) return { ...COGNITION_ROUNDS };
+    const hard = Math.max(2, Math.min(24, Math.floor(raw)));
+    return { soft: Math.max(1, hard - 2), hard };
+  }
+
+  private cognitionBriefMaxChars(): number {
+    const raw = this.cognitionPolicy().maxBriefChars;
+    if (typeof raw !== 'number' || !Number.isFinite(raw)) return TASK_COGNITION_BRIEF_CHARS;
+    return Math.max(4_000, Math.min(256_000, Math.floor(raw)));
+  }
+
   /** 支持有界并发与 FIFO 排队（默认并发 2、队列 4），超时通过 AbortController 立即取消在途请求。 */
   private async acceptCognition(req: CognitionRequest, ctx: CognitionContext): Promise<CognitionResult> {
     const core = this.core;
@@ -692,20 +709,30 @@ export class CortiV extends Cormini {
     const taskMode = contextMode === 'task';
     if (provider && !taskMode) return { error: '独立构思端点需要 task 上下文模式。' };
     const brief = req.brief.trim();
-    if (taskMode && brief.length > TASK_COGNITION_BRIEF_CHARS) {
-      return { error: `后台构思的任务说明最多 ${TASK_COGNITION_BRIEF_CHARS} 字符。请缩小任务范围。` };
+    const maxBriefChars = this.cognitionBriefMaxChars();
+    if (taskMode && brief.length > maxBriefChars) {
+      return { error: `后台构思的任务说明最多 ${maxBriefChars} 字符。请缩小任务范围。` };
     }
-    const maxConcurrent = Math.max(1, Math.min(4, Number.isFinite(rawMax) ? Math.floor(rawMax!) : 2));
-    const maxQueued = Math.max(0, Math.min(8, Number.isFinite(rawQueue) ? Math.floor(rawQueue!) : 4));
-    if (this.cognitionActive >= maxConcurrent) {
-      if (this.cognitionWaiters.length >= maxQueued) {
-        return { error: `后台思考并发已满(${this.cognitionActive}/${maxConcurrent} 运行中，${this.cognitionWaiters.length}/${maxQueued} 排队)，稍后再请` };
+    const roundsBudget = this.cognitionRounds();
+    const pooled = rawMax !== undefined || rawQueue !== undefined;
+    if (!pooled) {
+      if (ctx.running > 1 || (core.sessionInfo(COGNITION).running ?? 0) > 0 || this.cognitionActive > 0) {
+        return { error: '上一件后台思考还没结束,排队没开,稍后再请' };
       }
-      await new Promise<void>((resolve) => {
-        this.cognitionWaiters.push(resolve);
-      });
-    } else {
       this.cognitionActive++;
+    } else {
+      const maxConcurrent = Math.max(1, Math.min(4, Number.isFinite(rawMax) ? Math.floor(rawMax!) : 2));
+      const maxQueued = Math.max(0, Math.min(8, Number.isFinite(rawQueue) ? Math.floor(rawQueue!) : 4));
+      if (this.cognitionActive >= maxConcurrent) {
+        if (this.cognitionWaiters.length >= maxQueued) {
+          return { error: `后台思考并发已满(${this.cognitionActive}/${maxConcurrent} 运行中，${this.cognitionWaiters.length}/${maxQueued} 排队)，稍后再请` };
+        }
+        await new Promise<void>((resolve) => {
+          this.cognitionWaiters.push(resolve);
+        });
+      } else {
+        this.cognitionActive++;
+      }
     }
 
     const controller = new AbortController();
@@ -727,7 +754,7 @@ export class CortiV extends Cormini {
           signal: controller.signal,
           stopWhen: () => timedOut,
           capNote:
-            `(没想完:这件事用满了 ${COGNITION_ROUNDS.hard} 轮工具循环被收线,` +
+            `(没想完:这件事用满了 ${roundsBudget.hard} 轮工具循环被收线,` +
             '上面这段是半截话不是结论;已经落盘/已经交出去的部分照样有效。)',
           wrapUpHint: '收线:下一轮直接给结论,不要再调工具。',
         }),
@@ -778,8 +805,8 @@ export class CortiV extends Cormini {
       `另外你自己的工作区文件工具照常在手,顺手把成品存进你的分区(蓝图一类存 ${BLUEPRINT_DIR}),`
         + '键和一句描述记进笔记就够,别把整份数据抄进笔记。',
       typeof rounds === 'number'
-        ? `World 估这活儿大概 ${rounds} 轮;预算归你,最多 ${COGNITION_ROUNDS.hard} 轮工具循环、整体 15 分钟。`
-        : `预算:最多 ${COGNITION_ROUNDS.hard} 轮工具循环,整体 15 分钟。`,
+        ? `World 估这活儿大概 ${rounds} 轮;预算归你,最多 ${this.cognitionRounds().hard} 轮工具循环、整体 15 分钟。`
+        : `预算:最多 ${this.cognitionRounds().hard} 轮工具循环,整体 15 分钟。`,
       '收尾那一轮别再调工具,用第一人称写一段话说清我想出了什么、交了什么。',
       '这条后台线程与主意识是同一个“我”;不要把自己写成“她”、另一个人或旁白。',
       '**最后一段话会原样回给这个 World**,它是这次请托的返回值。',

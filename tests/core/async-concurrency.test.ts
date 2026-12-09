@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { Core } from './fixture-core.ts';
 import { runForkLoop } from '../../src/core/fork.ts';
 import { CortiV } from '../../bots/cortiv/persona/persona.ts';
+import { ProviderRegistry } from '../../src/providers/registry.ts';
+import type { ProviderModule } from '../../src/providers/base.ts';
 import { message } from '../../src/protocol/open-responses/context.ts';
 import { createResponse } from '../../src/protocol/open-responses/index.ts';
 import { unknownMeters, type ResponseClient } from '../../src/core/generation.ts';
@@ -218,5 +220,77 @@ describe('async concurrency: parallel read waves, fork AbortSignal, and multi-sl
     expect('text' in r1 && r1.text).toBeTruthy();
     expect('text' in r2 && r2.text).toBeTruthy();
     expect('text' in r3 && r3.text).toBeTruthy();
+  });
+
+  it('honors per-provider options.keepPastThinking override over global keepThinking', () => {
+    const tmp = makeTmpDir();
+    cleanups.push(async () => { tmp.cleanup(); });
+    const observed: Record<string, () => boolean> = {};
+    const fakeModule: ProviderModule = {
+      id: 'fake-compat',
+      title: 'Fake',
+      description: 'Fake',
+      describe: { protocols: ['openai-responses'], auth: ['api-key'], local: true, input: ['text'] },
+      create(name, _entry, host) {
+        observed[name] = host.keepThinking;
+        return {
+          client: {
+            bind() { return this; },
+            async respond() { throw new Error('unused'); },
+          },
+        };
+      },
+    };
+    const registry = new ProviderRegistry(
+      () => ({
+        fast: { kind: 'fake-compat', baseUrl: 'http://127.0.0.1:4000/v1', spec: { model: 'qwen4', thinking: true }, options: {} },
+        deep: { kind: 'fake-compat', baseUrl: 'http://127.0.0.1:4000/v1', spec: { model: 'qwen4', thinking: true }, options: { keepPastThinking: true } },
+        forceOff: { kind: 'fake-compat', baseUrl: 'http://127.0.0.1:4000/v1', spec: { model: 'qwen4', thinking: true }, options: { keepPastThinking: false } },
+      }),
+      {
+        stateRoot: tmp.dir,
+        log: nullLogger(),
+        readBlob: () => null,
+        keepThinking: () => false,
+      },
+      [fakeModule],
+    );
+    registry.resolve('fast');
+    registry.resolve('deep');
+    registry.resolve('forceOff');
+    expect(observed.fast()).toBe(false);
+    expect(observed.deep()).toBe(true);
+    expect(observed.forceOff()).toBe(false);
+  });
+
+  it('accepts expanded CognitionPolicy maxBriefChars and maxRounds for local deep models', async () => {
+    const tmp = makeTmpDir();
+    const probe = makeFakeIO('mc', []);
+    let host!: WorldHost;
+    const mod: World = { ...probe, start: async (h) => { host = h; await probe.start(h); } };
+
+    const persona = new CortiV({
+      memoryDir: `${tmp.dir}/persona`,
+      context: () => ({ maxTokens: 56000, softRatio: 0.8, keepRatio: 0.15, firstTurn: false }),
+      rounds: { soft: 4, hard: 6 },
+      seedConstitution: 'test',
+      worlds: [mod],
+      cognitionEnabled: () => true,
+      cognitionPolicy: () => ({ contextMode: 'task', maxBriefChars: 64_000, maxRounds: 12 }),
+    });
+    const llm = new FakeLLM();
+    llm.script(textReply('deep-ok'));
+    const config = makeCfg();
+    config.worlds.qq.enabled = false;
+    const loaded = makeLoaded({
+      config, rootDir: tmp.dir, memoryDir: `${tmp.dir}/persona`, dataDir: `${tmp.dir}/data`,
+    });
+    const core = new Core(loaded, { persona, worlds: [mod], llm });
+    cleanups.push(async () => { await core.stop(); tmp.cleanup(); });
+    await core.start();
+
+    const longBrief = 'A'.repeat(30_000);
+    const res = await host.cognition!.request({ brief: longBrief });
+    expect('text' in res && res.text).toBe('deep-ok');
   });
 });

@@ -30,6 +30,8 @@ export interface CompatOptions {
   syntheticReasoningText?: string;
   /** Plaintext replay only; default true. */
   sendSyntheticReasoning?: boolean;
+  /** Optional per-provider override of global `context.keepPastThinking`. */
+  keepPastThinking?: boolean;
 }
 export function compatOptions(entry: LLMProviderEntry): CompatOptions {
   return (entry.options ?? {}) as CompatOptions;
@@ -85,6 +87,8 @@ export default {
     if (options.syntheticReasoningText !== undefined
       && (typeof options.syntheticReasoningText !== 'string' || !options.syntheticReasoningText.trim()))
       throw new Error(S.syntheticReasoningTextValue);
+    if (options.keepPastThinking !== undefined && typeof options.keepPastThinking !== 'boolean')
+      throw new Error('options.keepPastThinking must be a boolean');
   },
   contextOverflow: isContextOverflow,
   create(name, entry, host) {
