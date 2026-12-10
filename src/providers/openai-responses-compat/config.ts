@@ -30,6 +30,9 @@ export function protocolConfig(name: string, entry: LLMProviderEntry, language: 
         [`providers.${name}.options.syntheticReasoningText`]: {
           type: 'string', title: S.syntheticReasoningText, description: S.syntheticReasoningTextDescription(SYNTHETIC_REASONING_TEXT), 'x-hot': true,
         },
+        [`providers.${name}.options.strictTools`]: {
+          type: 'boolean', title: S.strictTools, description: S.strictToolsDescription, 'x-hot': true,
+        },
       },
     },
   }];

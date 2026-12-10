@@ -9,6 +9,7 @@ import { GenerationError, standardUsage, type GenerateOptions, type Generation }
 import { NativeResponseAssembly, normalizeCompletedFunctionCalls, type ResponseAssembly, type parseChatResponse } from '../transport/response-assembly.ts';
 import { responseMeters } from '../transport/response-meters.ts';
 import { responsesInput, type ReasoningReplay, type ResponsesInputOptions } from '../transport/responses-input.ts';
+import { applyStrictTools } from './strict-tools.ts';
 
 type Item = Record<string, unknown>;
 
@@ -26,6 +27,8 @@ export interface ResponsesProviderOptions {
   syntheticReasoningText?: string;
   /** Plaintext replay only; default true. */
   sendSyntheticReasoning?: boolean;
+  /** Enable strict decoding on compatible function schemas when the endpoint supports it. */
+  strictTools?: boolean;
   log?: Logger;
 }
 
@@ -39,10 +42,12 @@ export function buildResponsesBody(
   options: GenerateOptions,
   input: ResponsesInputOptions,
   extraBody: Record<string, unknown> = {},
+  strictTools = false,
 ): Record<string, unknown> {
   const replay = responsesInput(request, options, input);
   const body: Item = {
     ...request,
+    ...(strictTools && request.tools ? { tools: applyStrictTools(request.tools) } : {}),
     input: replay.input,
     store: false,
     stream: Boolean(options.onEvent),
@@ -86,7 +91,7 @@ export class ResponsesProvider extends OpenAIHttpClient {
     return buildResponsesBody(request, options, {
       media: this.opts.media, keepThinking: this.opts.keepThinking, reasoningReplay: this.opts.reasoningReplay,
       syntheticReasoningText: this.opts.syntheticReasoningText, sendSyntheticReasoning: this.opts.sendSyntheticReasoning,
-    }, this.opts.extraBody);
+    }, this.opts.extraBody, this.opts.strictTools === true);
   }
 
   /** The Chat body builder is unreachable here: `buildResponseBody` is overridden whole. */
