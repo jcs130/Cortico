@@ -5217,7 +5217,8 @@ describe('MainLoop · 空闲纯文本独白结构化纠正（防原地静止与 
     const mcChatSent: string[] = [];
     const mcVoiceCalls: Array<{ action?: string; text?: string }> = [];
     const stageVoiceCalls: string[] = [];
-    rig = makeRig({
+    rig = guidedRig({
+      cfgPatch: (cfg) => { cfg.tools = { ...cfg.tools, disclosure: { enabled: true, scene: 'mc-live' } }; },
       worlds: [
         makeFakeIO('mc-task-agent', [
           makeArgTool('mc_chat', (args) => { mcChatSent.push(String(args.text ?? '')); return '已发送公屏'; }),
@@ -5230,15 +5231,17 @@ describe('MainLoop · 空闲纯文本独白结构化纠正（防原地静止与 
     });
     rig.llm.script(
       toolReply([{ name: 'mc_chat', args: { text: '在游戏里回弹幕' } }]),
-      toolReply([{ name: 'mc_voice', args: { action: 'speak', text: '在游戏语音里回弹幕' } }]),
+      toolReply([{ name: 'call_deferred_tool', args: {
+        name: 'mc_voice', arguments: { action: 'speak', text: '在游戏语音里回弹幕' },
+      } }]),
       toolReply([{ name: 'mc_voice', args: { action: 'status' } }]),
-      toolReply([{ name: 'avatar_voice', args: { action: 'speak', text: '收到点歌啦！', priority: 'urgent' } }]),
+      toolReply([{ name: 'avatar_voice', args: { action: 'speak', text: '观众甲，收到点歌啦！', priority: 'urgent' } }]),
       textReply('已只在直播间回复。'),
-      toolReply([{ name: 'mc_chat', args: { text: '来啦 erwt' } }]),
+      toolReply([{ name: 'mc_chat', args: { text: '来啦 Alex' } }]),
       textReply('已回复游戏玩家。'),
     );
     rig.start();
-    rig.pushEvent('[弹幕|Chips778] 放一首Attachments', { source: 'bilibili', type: 'bilibili.danmaku' });
+    rig.pushEvent('[弹幕|观众甲] 能放首歌吗？', { source: 'bilibili', type: 'bilibili.danmaku' });
     await until(() => stageVoiceCalls.length >= 1 && rig.llm.calls.length >= 5);
     expect(mcChatSent).toHaveLength(0);
     expect(mcVoiceCalls.filter((c) => c.action === 'speak')).toHaveLength(0);
@@ -5246,9 +5249,11 @@ describe('MainLoop · 空闲纯文本独白结构化纠正（防原地静止与 
     expect(JSON.stringify(rig.session.messages)).toContain('[频道隔离]');
     expect(stageVoiceCalls[0]).toContain('收到点歌啦');
 
-    rig.pushEvent('[Minecraft] [MC] erwt: 在哪呢', { source: 'mc-task-agent', type: 'mc-task-agent.chat' });
+    rig.pushEvent('[Minecraft] [MC] Alex: 在哪呢', {
+      source: 'mc-task-agent', type: 'mc-task-agent.chat', meta: { communicationKind: 'incoming' },
+    });
     await until(() => mcChatSent.length >= 1);
-    expect(mcChatSent[0]).toBe('来啦 erwt');
+    expect(mcChatSent[0]).toBe('来啦 Alex');
     assertPairing(rig.session.messages);
   });
 });

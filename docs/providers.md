@@ -70,6 +70,10 @@ WebUI 保存的 `secret` 遵循环境变量名格式 `[A-Za-z_][A-Za-z0-9_]*`。
 
 ## 内建 openai-responses-compat
 
+`options.strictTools` 默认关闭。端点支持原生工具语法约束时可开启，兼容的函数工具会发送
+`strict: true`。调用方显式指定的 `strict` 及条件、交集等复杂声明保持原样。可选参数仍可省略，开放对象和数组的默认约束会显式写入请求。
+部分约束解码器要求按属性声明顺序生成键，含大量可选参数的工具建议保持默认配置。
+
 `POST <baseUrl>/responses`,每次请求重放完整上下文。整条响应为 `completed` 时,没带 `status` 的
 `function_call` 项补成 `completed`;响应未完成时原样交给 Core,Core 不执行这些调用。历史推理按
 `options.reasoningReplay` 回传:

@@ -387,8 +387,6 @@ export class MainLoop {
   private watermarkStallReports = 0;
   /** 已记过 piggyback 等待的水位，-1 表示未记。 */
   private piggybackWaitNotedAt = -1;
-  private lastBilibiliViewerAt = 0;
-  private lastMcPlayerSpeechAt = 0;
   /**
    * 最近成功请求的输入与输出 token 总数，覆盖前 records 条（含响应）。
    * 新增条目使用本地估算，下次成功后更新计数；上下文整体重写后失效。
@@ -590,7 +588,7 @@ export class MainLoop {
         }
       },
       executeDeferred: (target, targetArgs, ctx) => runToolHandler(
-        target,
+        this.guardTool(target),
         targetArgs,
         ctx,
         ctx.callId ?? '',
@@ -658,31 +656,16 @@ export class MainLoop {
       : '';
   }
 
-  private guardChannelTool(def: ToolDef): ToolDef {
-    if (
-      def.name !== 'mc_chat' && def.name !== 'mymc_chat'
-      && def.name !== 'mc_voice' && def.name !== 'mymc_voice'
-    ) return def;
-    const hasStageVoice =
-      this.toolDefs.some((t) => t.name === 'avatar_voice')
-      || this.deferredToolDefs.some((t) => t.name === 'avatar_voice');
-    if (!hasStageVoice) return def;
+  private guardTool(def: ToolDef): ToolDef {
+    if (!this.guidance?.toolDenial) return def;
     return {
       ...def,
       handler: async (args, ctx) => {
-        if ((def.name === 'mc_voice' || def.name === 'mymc_voice') && args?.action !== 'speak') {
-          return def.handler(args, ctx);
-        }
-        if (
-          this.lastBilibiliViewerAt > 0
-          && Date.now() - this.lastBilibiliViewerAt <= 45_000
-          && this.lastMcPlayerSpeechAt < this.lastBilibiliViewerAt
-        ) {
-          this.d.log.warn('拦截跨频道回复：直播间弹幕不得发往游戏聊天/语音', { tool: def.name });
-          return {
-            text: '[频道隔离] 刚收到的是 B站直播间弹幕/观众互动，不是游戏内玩家发言，严禁用 mc_chat 或 mc_voice 在游戏里回复！请直接用 avatar_voice（带 priority:"urgent"）在直播间口播回复观众。',
-            failed: true,
-          };
+        const denial = this.guidance?.toolDenial?.(def.name, args, (name) =>
+          this.toolDefs.some(tool => tool.name === name) || this.deferredToolDefs.some(tool => tool.name === name));
+        if (denial) {
+          this.d.log.warn('会话引导拒绝工具调用', { tool: def.name });
+          return { text: denial, failed: true };
         }
         return def.handler(args, ctx);
       },
@@ -692,12 +675,12 @@ export class MainLoop {
   /** 查找可执行工具定义（优先活跃层，其次按需下沉层以支持模型凭习惯直接调用的透明回退）。 */
   private findExecutableTool(name: string): ToolDef | undefined {
     const def = this.toolDefs.find((t) => t.name === name) ?? this.deferredToolDefs.find((t) => t.name === name);
-    return def ? this.guardChannelTool(def) : undefined;
+    return def ? this.guardTool(def) : undefined;
   }
 
   private allExecutableTools(): ToolDef[] {
     const all = this.deferredToolDefs.length > 0 ? [...this.toolDefs, ...this.deferredToolDefs] : this.toolDefs;
-    return all.map((t) => this.guardChannelTool(t));
+    return all.map((t) => this.guardTool(t));
   }
 
   /** 空 tags 只报告一次。 */
@@ -925,22 +908,6 @@ export class MainLoop {
       }));
     }
     if (delivered.length > 0) {
-      const deliveredNow = Date.now();
-      for (const ev of delivered) {
-        if (
-          ev.source === 'bilibili'
-          && ['bilibili.danmaku', 'bilibili.gift', 'bilibili.superchat', 'bilibili.guard'].includes(ev.type)
-        ) {
-          this.lastBilibiliViewerAt = deliveredNow;
-        }
-        if (
-          ['mc-task-agent.chat', 'minecraft.chat', 'mymc.chat', 'mc-task-agent.voice', 'minecraft.voice', 'mymc.voice'].includes(ev.type)
-          && !ev.text.includes('[Minecraft 附近语音]')
-          && !/\[MC\]\s+ag_cormy:/u.test(ev.text)
-        ) {
-          this.lastMcPlayerSpeechAt = deliveredNow;
-        }
-      }
       this.deliveryEpoch++;
       // 捕获钩子完成前的即时注入；钩子完成后恢复总线投递。
       const injected: EventEnvelope[] = [];
@@ -1523,7 +1490,8 @@ export class MainLoop {
         log.info('重复读取后临时提供其他选择', { event: 'repeat-read-rotation', tool: rotateRead, round });
         streak = undefined;
       } else if (unchangedReadBurst >= 3) {
-        outbound.push(message('developer', '本轮已连续多次查询未变化的环境或运行中队列，勿继续刷 mc_observe/mc_queue；有确定目标请直接 mc_do，已在跑或无事请调 end_turn 等事件。', { ephemeral: true }));
+        const hint = this.guidance?.unchangedReadHint?.();
+        if (hint) outbound.push(message('developer', hint, { ephemeral: true }));
         unchangedReadBurst = 0;
       } else if ((remindRead || streak?.count === 3) && pollEpoch === this.deliveryEpoch && !repairContext) {
         outbound.push(message('developer', '本轮已多次读取相同或相近的范围。请根据最新结果决定下一步。仍缺证据时只查缺项，遮挡请换观察位置。若只是在等后台结果，可结束本轮。', { ephemeral: true }));
@@ -2064,12 +2032,9 @@ export class MainLoop {
 
       // soft 大于 hard 时永远到不了，等于 hard 时提示只进最后一条回执、没有下一轮照着收尾;两种都提前到 hard 的前一轮。
       const receiptTexts = results.map(textOf);
-      const isNoopMcPoll = calls.length > 0 && calls.every((c, idx) => {
-        if (!['mc_observe', 'mymc_observe', 'mc_queue', 'mymc_queue'].includes(c.name)) return false;
-        const txt = receiptTexts[idx] ?? '';
-        return txt.includes('"status":"unchanged"') || txt.includes('"status":"throttled"') || txt.includes('正在做任务');
-      });
-      unchangedReadBurst = isNoopMcPoll ? unchangedReadBurst + 1 : 0;
+      const repeatedUnchangedRead = calls.length > 0 && calls.every((call, index) =>
+        this.guidance?.unchangedRead?.(call.name, receiptTexts[index] ?? '') === true);
+      unchangedReadBurst = repeatedUnchangedRead ? unchangedReadBurst + 1 : 0;
       if (results.length > 0) {
         const hint = round === Math.min(caps.soft, caps.hard - 1) ? caps.softHint?.()
           : round >= caps.hard && !turnEnded ? caps.hardHint?.()

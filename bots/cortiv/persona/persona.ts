@@ -1901,6 +1901,7 @@ export class CortiV extends Cormini {
         '   - 修订（revise）或归档（archive）前务必先通过 search 或 get 拿到该条目的最新 revision（写作 expectedRevision:<数字>）：',
         '     * revise 必须传完整字段：action:"revise", id, expectedRevision, kind, source, summary（含 coords/dimension 时一并补齐），不得省略 kind/source 否则会报 INCOMPLETE_MEMORY_REVISION；',
         '     * archive 清理无长期价值的过程流水（例如“挖隧道若干格无发现”“正在赶路回家”）时必须带 expectedRevision 与 reason：{"action":"archive","id":"...","expectedRevision":1,"reason":"过程流水无长期价值"}；',
+        '   - 写入玩家关系（kind:"relationship"）时，tags 务必包含规范账号标签 player:<小写游戏账号>（例如 ["player:alex","朋友"]），便于该玩家下次出现时自动召回；',
         '   - 严格依据本快照里的真实回执与对话订正，绝不凭空编造未核实的游戏事实。',
       );
     }
@@ -1909,6 +1910,11 @@ export class CortiV extends Cormini {
         `8. 其他已授权 World 状态整理（${otherWorldTools.join('、')}）：`,
         '   仅依据快照中的真实回执核对并清理明显过时、已完结或被推翻的状态记录，不要替主会话新增未确认的现场行动。',
       );
+      if (otherWorldTools.includes('mc_social')) {
+        lines.push(
+          '   - 对 mc_social：从本次快照的对话和回执核对当前服务器的玩家账号，用 get 查询已有记录。只有发现经证实的新信息时才用 set 更新该账号，新增称呼用 addAliases。遇到账号或别名冲突留给主会话核实。',
+        );
+      }
     }
     lines.push(
       '把仍需接续的承诺写入短笺，注明原记录时间和待核验的回执。全部落盘后返回 (nothing)。',

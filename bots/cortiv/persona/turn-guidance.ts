@@ -7,6 +7,11 @@ const SYSTEM_IMITATION = /^\[\[system\]\](?:\s|$)/iu;
 const DANMAKU_STOPWORDS = new Set([
   '可以', '一下', '怎么', '什么', '这个', '那个', '去找', '看看', '我们', '你们', '还是', '或者', '现在', '这里', '那里', '大家', '知道',
 ]);
+const VIEWER_INTERACTIONS = new Set(['bilibili.danmaku', 'bilibili.gift', 'bilibili.superchat', 'bilibili.guard']);
+const GAME_CHANNELS = new Set(['mc-task-agent', 'minecraft', 'mymc']);
+const CHAT_TOOLS = new Set(['mc_chat', 'mymc_chat']);
+const VOICE_TOOLS = new Set(['mc_voice', 'mymc_voice']);
+const WORLD_STATUS_READS = new Set(['mc_observe', 'mymc_observe', 'mc_queue', 'mymc_queue']);
 
 function extractDanmaku(event: EventEnvelope): Array<{ user: string; text: string }> {
   if (event.origin !== 'external' || event.source !== 'bilibili' || event.type !== 'bilibili.danmaku'
@@ -58,12 +63,21 @@ export class LiveTurnGuidance implements TurnGuidance {
   private lastDeliveryHadIdleWake = false;
   private batchHadSubstantiveAction = false;
   private consecutiveIdleEndTurns = 0;
+  private lastViewerInteractionAt = -Infinity;
+  private lastGameSpeechAt = -Infinity;
 
   delivered(delivered: readonly EventEnvelope[], now = Date.now()): void {
     this.pendingDanmaku = this.pendingDanmaku.filter((d) => now - d.at <= 180_000);
     this.batchHadSubstantiveAction = false;
     this.lastDeliveryHadIdleWake = delivered.some((e) => IDLE_WAKE_RE.test(e.text));
     for (const e of delivered) {
+      if (e.origin === 'external' && e.contextDelivery !== 'archive-only') {
+        if (e.source === 'bilibili' && VIEWER_INTERACTIONS.has(e.type)) this.lastViewerInteractionAt = now;
+        if (GAME_CHANNELS.has(e.source) && e.type === `${e.source}.chat`
+          && (e.source !== 'mc-task-agent' || e.meta?.communicationKind === 'incoming')
+          && e.meta?.channel !== 'system' && e.meta?.outgoing !== true && e.meta?.direction !== 'outgoing'
+          && e.meta?.replyEligibility !== 'system' && e.meta?.replyEligibility !== 'bystander') this.lastGameSpeechAt = now;
+      }
       if (e.origin === 'external' && (e.source === 'minecraft' && ['minecraft.task', 'minecraft.reflex'].includes(e.type)
         || e.source === 'mc-task-agent' && e.type === 'mc-task-agent.observation' && e.meta?.nativeType === 'minecraft.task')) {
         this.reflexCursors.add(e.cursor);
@@ -77,6 +91,21 @@ export class LiveTurnGuidance implements TurnGuidance {
         }
       }
     }
+  }
+
+  toolDenial(name: string, args: Record<string, unknown>, hasTool: (name: string) => boolean, now = Date.now()) {
+    if (!(CHAT_TOOLS.has(name) || VOICE_TOOLS.has(name) && args.action === 'speak') || !hasTool('avatar_voice')) return;
+    if (now - this.lastViewerInteractionAt > 45_000 || this.lastGameSpeechAt >= this.lastViewerInteractionAt) return;
+    return '[频道隔离] 当前要回应的是直播间观众。请用 avatar_voice（priority:"urgent"）在直播间回复。';
+  }
+
+  unchangedRead(name: string, receipt: string): boolean {
+    return WORLD_STATUS_READS.has(name) && (receipt.includes('"status":"unchanged"')
+      || receipt.includes('"status":"throttled"') || receipt.includes('正在做任务'));
+  }
+
+  unchangedReadHint(): string {
+    return '本轮已多次确认环境或队列暂无变化。目标明确时提交 mc_do，已有任务在跑时用 end_turn 等待新事件。';
   }
 
   private isInActiveEmergency(outbound: readonly ContextRecord[]): boolean {

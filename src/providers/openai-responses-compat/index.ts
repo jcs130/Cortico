@@ -32,6 +32,8 @@ export interface CompatOptions {
   sendSyntheticReasoning?: boolean;
   /** Optional per-provider override of global `context.keepPastThinking`. */
   keepPastThinking?: boolean;
+  /** Enable strict decoding on compatible function schemas when the endpoint supports it. */
+  strictTools?: boolean;
 }
 export function compatOptions(entry: LLMProviderEntry): CompatOptions {
   return (entry.options ?? {}) as CompatOptions;
@@ -89,6 +91,8 @@ export default {
       throw new Error(S.syntheticReasoningTextValue);
     if (options.keepPastThinking !== undefined && typeof options.keepPastThinking !== 'boolean')
       throw new Error('options.keepPastThinking must be a boolean');
+    if (options.strictTools !== undefined && typeof options.strictTools !== 'boolean')
+      throw new Error(S.strictToolsBoolean);
   },
   contextOverflow: isContextOverflow,
   create(name, entry, host) {
@@ -112,6 +116,7 @@ export default {
       reasoningReplay,
       syntheticReasoningText: options.syntheticReasoningText,
       sendSyntheticReasoning: options.sendSyntheticReasoning,
+      strictTools: options.strictTools,
     });
     return {
       listModels: () => catalog.list(),
