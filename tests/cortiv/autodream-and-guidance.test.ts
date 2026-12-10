@@ -109,6 +109,35 @@ describe('CortiV AutoDream workspace hygiene, worldTools allowlist, idle catch-u
     const sysText = String(forks[0].messages.find((m) => m.role === 'system')!.content);
     expect(sysText).toContain('mc_memory、mc_goal');
     expect(sysText).toContain('8. 其他已授权 World 状态整理（mc_goal）');
+    expect(sysText).toContain('player:<小写游戏账号>');
+  });
+
+  it('includes mc_social Dream sync guidance when mc_social is allowlisted', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const dir = tempDir('cortiv-autodream-social-');
+    const forks: ForkOptions[] = [];
+    const p = new CortiV({
+      memoryDir: dir,
+      worlds: [fakeWorld(['mc_memory', 'mc_goal', 'mc_social', 'mc_do'])],
+      dreamPolicy: () => ({ ...DEFAULT_DREAM_POLICY, worldTools: ['mc_memory', 'mc_goal', 'mc_social'] }),
+    });
+    p.attach(makeFakeHarnessApi({
+      spawnFork: async (opts) => { forks.push(opts); return '(nothing)'; },
+    }));
+
+    const dreamDecl = p.declareSessions().find((d) => d.id === 'dream')!;
+    const toolNames = dreamDecl.tools().map((t) => t.name);
+    expect(toolNames).toContain('mc_social');
+    expect(toolNames).not.toContain('mc_do');
+
+    await p.onHandoff(records([{ role: 'user', content: '今天和队友一起探索了村子' }]), { hardTokens: null });
+    await vi.advanceTimersByTimeAsync(0);
+    const sysText = String(forks[0].messages.find((m) => m.role === 'system')!.content);
+    expect(sysText).toContain('8. 其他已授权 World 状态整理（mc_goal、mc_social）');
+    expect(sysText).toContain('用 get 查询已有记录');
+    expect(sysText).toContain('用 set 更新该账号');
+    expect(sysText).toContain('新增称呼用 addAliases');
+    expect(sysText).not.toContain('upsert');
   });
 
   it('triggers idle catch-up Dream once per new cursor when idleIntervalMinutes elapses', async () => {
