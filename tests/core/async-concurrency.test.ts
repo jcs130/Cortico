@@ -175,7 +175,7 @@ describe('async concurrency: parallel read waves, fork AbortSignal, and multi-sl
     const llm = new FakeLLM();
     const origChat = llm.chat.bind(llm);
     llm.chat = async (spec, messages, tools, opts) => {
-      if (opts?.role !== 'cognition') return textReply('');
+      if (opts?.role !== 'cognition') return { message: textReply('') };
       active++;
       maxActive = Math.max(maxActive, active);
       await new Promise<void>((resolve) => { releases.push(resolve); });
@@ -231,6 +231,8 @@ describe('async concurrency: parallel read waves, fork AbortSignal, and multi-sl
       title: 'Fake',
       description: 'Fake',
       describe: { protocols: ['openai-responses'], auth: ['api-key'], local: true, input: ['text'] },
+      reasoningTiers: [],
+      serviceTiers: [],
       create(name, _entry, host) {
         observed[name] = host.keepThinking;
         return {

@@ -1078,6 +1078,11 @@ export interface TurnGuidance {
   discard(assistant: readonly ContextRecord[], schemas: readonly ToolSchema[]): boolean;
   /** Identify assistant prose that must not be repeated as an in-context example. */
   isReservedAssistantProse?(text: string): boolean;
+  /** A Persona-specific denial for one tool call, based on events already delivered. */
+  toolDenial?(name: string, args: Record<string, unknown>, hasTool: (name: string) => boolean): string | undefined;
+  /** Identify unproductive reads and provide the prompt rendered after repeated reads. */
+  unchangedRead?(name: string, receipt: string): boolean;
+  unchangedReadHint?(): string;
   prepareArgs(def: ToolDef, args: Record<string, unknown>, outbound: readonly ContextRecord[]): Record<string, unknown>;
   /** Return true if this receipt counts as an action for this batch. */
   accepted(def: ToolDef, args: Record<string, unknown> | null, text: string): boolean;
