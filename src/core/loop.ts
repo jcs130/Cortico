@@ -1439,6 +1439,8 @@ export class MainLoop {
     const pendingJobs = new Set<string>();
     let remindRead = false;
     let unchangedReadBurst = 0;
+    let unchangedReadTotal = 0;
+    let unchangedReadTool: string | undefined;
     // The body can move between identical follow-camera reads. Compare the
     // request as well as the observed scope, without suppressing fresh data.
     let streak: { signature: string; name: string; count: number } | undefined;
@@ -1489,23 +1491,33 @@ export class MainLoop {
       if (pollEpoch !== this.deliveryEpoch || repairContext) {
         streak = undefined;
         unchangedReadBurst = 0;
+        unchangedReadTotal = 0;
+        unchangedReadTool = undefined;
       }
       // After a fourth consecutive identical opted-in read despite feedback,
-      // offer alternatives for exactly one decision. Never change the registry,
-      // drop the fourth measurement, manufacture progress or end a turn here.
-      const repeatedName = streak && streak.count >= 4 ? streak.name : undefined;
+      // or a 3-round burst of unchanged/throttled world reads, offer alternatives
+      // for one decision instead of letting the model spin in place.
+      const repeatedName = streak && streak.count >= 4
+        ? streak.name
+        : unchangedReadBurst >= 3 ? unchangedReadTool : undefined;
       const rotateRead = repeatedName && endingTools.size > 0
         && schemas.some(s => !endingTools.has(s.name) && s.name !== repeatedName)
         ? repeatedName : undefined;
       if (rotateRead) {
-        outbound.push(message('developer', '已连续四次用相同参数读取，最新结果已保留。请先决定下一步或等待事件。' +
-          rotateRead + ' 只在这一次选择中暂不列出，下一次恢复。', { ephemeral: true }));
-        log.info('重复读取后临时提供其他选择', { event: 'repeat-read-rotation', tool: rotateRead, round });
+        const hint = unchangedReadBurst >= 3 ? this.guidance?.unchangedReadHint?.() : undefined;
+        outbound.push(message('developer', hint
+          ? `${hint} ${rotateRead} 只在这一次选择中暂不列出，下一次恢复。`
+          : '已连续四次用相同参数读取，最新结果已保留。请先决定下一步或等待事件。' +
+            rotateRead + ' 只在这一次选择中暂不列出，下一次恢复。', { ephemeral: true }));
+        log.info('重复读取后临时提供其他选择', { event: 'repeat-read-rotation', tool: rotateRead, round, unchangedReadBurst });
         streak = undefined;
+        unchangedReadBurst = 0;
+        unchangedReadTool = undefined;
       } else if (unchangedReadBurst >= 3) {
         const hint = this.guidance?.unchangedReadHint?.();
         if (hint) outbound.push(message('developer', hint, { ephemeral: true }));
         unchangedReadBurst = 0;
+        unchangedReadTool = undefined;
       } else if ((remindRead || streak?.count === 3) && pollEpoch === this.deliveryEpoch && !repairContext) {
         outbound.push(message('developer', '本轮已多次读取相同或相近的范围。请根据最新结果决定下一步。仍缺证据时只查缺项，遮挡请换观察位置。若只是在等后台结果，可结束本轮。', { ephemeral: true }));
       }
@@ -2044,10 +2056,26 @@ export class MainLoop {
       flight.phase = 'done';
 
       // soft 大于 hard 时永远到不了，等于 hard 时提示只进最后一条回执、没有下一轮照着收尾;两种都提前到 hard 的前一轮。
+      let yieldedUnchanged = false;
       const receiptTexts = results.map(textOf);
       const repeatedUnchangedRead = calls.length > 0 && calls.every((call, index) =>
         this.guidance?.unchangedRead?.(call.name, receiptTexts[index] ?? '') === true);
-      unchangedReadBurst = repeatedUnchangedRead ? unchangedReadBurst + 1 : 0;
+      if (repeatedUnchangedRead) {
+        unchangedReadBurst += 1;
+        unchangedReadTotal += 1;
+        unchangedReadTool = calls.every((call) => call.name === calls[0]?.name) ? calls[0]?.name : undefined;
+        if (unchangedReadTotal >= 5 && !turnEnded) {
+          yieldedUnchanged = turnEnded = true;
+          results[results.length - 1] = withText(
+            results[results.length - 1],
+            `${textOf(results[results.length - 1])}\n[system] 本轮已连续多次无变化重复观测，自动结束本轮等待新事件，避免空转。`,
+          );
+          log.warn('连续无变化观测过多，自动结束本轮', { event: 'unchanged-read-yield', tool: unchangedReadTool, count: unchangedReadTotal, round });
+        }
+      } else {
+        unchangedReadBurst = 0;
+        unchangedReadTool = undefined;
+      }
       if (results.length > 0) {
         const hint = round === Math.min(caps.soft, caps.hard - 1) ? caps.softHint?.()
           : round >= caps.hard && !turnEnded ? caps.hardHint?.()
@@ -2089,7 +2117,7 @@ export class MainLoop {
           this.takeReadyBeforeRequest = true;
           continue;
         }
-        noteRound('ended', { toolCalls: calls.length, arrived: arrived.length, ...(yieldedPoll ? { backgroundPollYield: true } : {}), ...(yieldedPending ? { pendingEventYield: true } : {}) });
+        noteRound('ended', { toolCalls: calls.length, arrived: arrived.length, ...(yieldedPoll ? { backgroundPollYield: true } : {}), ...(yieldedPending ? { pendingEventYield: true } : {}), ...(yieldedUnchanged ? { unchangedReadYield: true } : {}) });
         this.finishTurn();
         return;
       }
