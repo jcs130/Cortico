@@ -400,6 +400,8 @@ export class MainLoop {
   private appliedVisibleWorlds: Set<string> | null = null;
   /** 当前前缀中各可见 World 的工具签名，用于检测工具表漂移。 */
   private appliedWorldTools = new Map<string, string>();
+  /** 当前前缀中各可见 World 的环境提示词修订号，用于热切服务器等场景自动重载前缀。 */
+  private appliedEnvRevisions = new Map<string, string>();
   /** 当前工具表里 World 工具的归属(工具流水的 mod 列);不在表里的是 Persona 自己的工具。 */
   private worldToolOwners = new Map<string, string>();
   /**
@@ -635,6 +637,7 @@ export class MainLoop {
   }
 
   private shouldReloadSceneAtBoundary(): boolean {
+    if (this.modulePrefixDrift().length > 0 || this.envPromptRevisionDrifted()) return true;
     const cfg = normalizeDisclosureConfig(this.d.cfg.tools?.disclosure);
     if (!cfg.enabled || !this.disclosurePartition) return cfg.enabled !== (this.disclosurePartition !== null);
     const visibleIds = new Set(this.d.worlds.visible().map((w) => w.id));
@@ -712,6 +715,7 @@ export class MainLoop {
     );
     this.appliedVisibleWorlds = visibleIds;
     this.appliedWorldTools = new Map(visible.map((m) => [m.id, (toolNames.get(m) ?? []).join(',')]));
+    this.appliedEnvRevisions = new Map(visible.map((m) => [m.id, (m as World & { envPromptRevision?: () => string }).envPromptRevision?.() ?? '']));
     this.worldToolOwners = new Map(visible.flatMap((m) => (toolNames.get(m) ?? []).map((name) => [name, m.id] as const)));
     this.assembleTools(hiddenToolNames, visibleIds);
     return { visible, failed };
@@ -816,6 +820,15 @@ export class MainLoop {
         if (applied.has(id) !== !!mod) return true;
         return !!mod && this.appliedWorldTools.get(id) !== toolSignature(mod);
       });
+  }
+
+  private envPromptRevisionDrifted(): boolean {
+    if (!this.appliedVisibleWorlds) return false;
+    for (const mod of this.d.worlds.visible()) {
+      const rev = (mod as World & { envPromptRevision?: () => string }).envPromptRevision?.() ?? '';
+      if ((this.appliedEnvRevisions.get(mod.id) ?? '') !== rev) return true;
+    }
+    return false;
   }
 
   /** 工具回执落库:附件内部化,每份的文本形态接在正文后。 */
