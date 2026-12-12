@@ -824,7 +824,8 @@ export class Cormini implements Persona {
     const frameTokens = 64;
     const textBudget = Math.max(0, deliveryBudget - frameTokens);
     const wake = clipHandoffText(this.handoffNote(), Math.floor(textBudget / 2));
-    const delivery = renderHandoffDelivery(snapshot, { ...noteOpts, budgetTokens: textBudget - estimateTokens(wake) }, {
+    const liveState = this.core?.visibleHandoffStates?.();
+    const delivery = renderHandoffDelivery(snapshot, { ...noteOpts, liveState, budgetTokens: textBudget - estimateTokens(wake) }, {
       path: file,
       version,
     });
@@ -844,7 +845,7 @@ export class Cormini implements Persona {
     // State cards use the same provenance as the summaries so the next handoff can exclude both.
     for (const part of parts) this.core?.injectExternal(part, HANDOFF_NOTE_TYPE);
     this.core?.log.emit('info', '交接状态卡投递', { event: 'handoff-delivery', data: {
-      archivePath: file, version, budgetTokens: deliveryBudget,
+      archivePath: file, version, budgetTokens: deliveryBudget, liveStates: liveState?.size ?? 0,
       estimatedTokens: (wake || parts.length > 0 ? frameTokens : 0) + estimateTokens(wake) +
         parts.reduce((sum, part) => sum + estimateTokens(part), 0),
       parts: parts.length,

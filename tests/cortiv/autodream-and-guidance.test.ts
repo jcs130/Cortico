@@ -84,6 +84,26 @@ describe('CortiV AutoDream workspace hygiene, worldTools allowlist, idle catch-u
     expect(userText).not.toContain('2026-12-08T00-00-00Z.md');
   });
 
+  it('does not send mixed or stale partitions to game memory even when a fork lives across a transfer', async () => {
+    let current = 'scope-a';
+    const calls: any[] = [];
+    const p = new CortiV({ memoryDir:tempDir('scoped-dream-'), worlds:[fakeWorld(['mc_memory'])],
+      dreamPolicy:()=>({...DEFAULT_DREAM_POLICY,worldTools:['mc_memory']}) });
+    const api=makeFakeHarnessApi({});
+    Object.assign(api, {
+      visibleHandoffStates:()=>new Map([['world',{scope:current,receipts:[],blockers:[],pending:[]}]]),
+      spawnFork:async (opts:unknown)=>{ calls.push(opts); return ''; },
+    });
+    p.attach(api);
+    const run=(partitions?:string[]) => (p as any).runDreamTranscript({partitions,toCursor:1}, 'mention', 1);
+    const tool=()=>calls.at(-1).tools.find((t:ToolDef)=>t.name==='mc_memory');
+    await run(['scope-b']); expect(tool()).toBeUndefined();
+    await run(['scope-a','scope-b']); expect(tool()).toBeUndefined();
+    await run(); expect(tool()).toBeUndefined();
+    await run(['scope-a']); expect(await tool().handler({},{})).toBe('ok');
+    current='scope-b'; expect(await tool().handler({},{})).toMatchObject({failed:true});
+  });
+
   it('respects configurable dream.worldTools allowlist and never exposes unconfigured action tools', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const dir = tempDir('cortiv-autodream-tools-');

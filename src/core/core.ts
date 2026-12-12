@@ -243,6 +243,7 @@ export class Core<C extends CoreConfig = CoreConfig> {
       personaState: () => this.state.data.persona,
       savePersonaState: () => this.state.save(),
       toolsTagged: (tag) => this.loop.getToolsTagged(tag),
+      visibleHandoffStates: () => this.loop.visibleHandoffStates(),
       blob: (handle) => this.resolveBlob(handle),
       log: this.log.child('persona'),
     };

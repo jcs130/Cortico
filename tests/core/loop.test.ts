@@ -3435,6 +3435,25 @@ describe("MainLoop endsTurn", () => {
     assertPairing(rig.session.messages);
   });
 
+  it('yields on an explicitly final refusal and wakes on a later event', async () => {
+    const say: ToolDef = { ...makeTool('say',''), handler: async () => ({
+      text: 'not sent', failed: true, terminalNoRetry: true,
+    }) };
+    rig = makeRig({ worlds:[makeFakeIO('qq',[say,endTurn])] });
+    rig.start();
+    await until(()=>rig.llm.calls.length>=1);
+    const base=rig.llm.calls.length;
+    rig.llm.script(toolReply([{name:'say',id:'no-send'}]));
+    rig.llm.script(toolReply([{name:'end_turn',id:'later'}]));
+    rig.pushEvent('start');
+    await until(()=>rig.session.messages.some(m=>m.tool_call_id==='no-send'));
+    await sleep(80);
+    expect(rig.llm.calls).toHaveLength(base+1);
+    rig.pushEvent('distinct request');
+    await until(()=>rig.session.messages.some(m=>m.tool_call_id==='later'));
+    assertPairing(rig.session.messages);
+  });
+
   it('waits for one promised event only after the same job repeats and still accepts its completion', async () => {
     let n = 0;
     const job: ToolDef = { ...makeTool('job',''), handler: async () => ({

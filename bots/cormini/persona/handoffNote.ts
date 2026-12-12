@@ -40,6 +40,7 @@ const INTERNAL_LINE_RE = /^\[[^\[\]\r\n]{1,80}\]/u;
 const REFERENCE_BUDGET_TOKENS = 512;
 
 export interface HandoffNoteOptions {
+  liveState?: ReadonlyMap<string, import('cortico/core/types.ts').WorldHandoffState>;
   /** speak 类工具名(core 按 'speak' tag 现场给) */
   speechTools: ReadonlySet<string>;
   /** flow 类工具名:整类不进笔记 */
@@ -486,10 +487,20 @@ function cardFromEntries(entries: readonly Entry[], speechTools: ReadonlySet<str
   };
 }
 
+function effectiveCard(entries: readonly Entry[], opts: HandoffNoteOptions, recentSpeech: string[]): HandoffStateCard {
+  if (!opts.liveState?.size) return cardFromEntries(entries, opts.speechTools, recentSpeech);
+  const rows = [...opts.liveState.values()];
+  const take = (key: 'receipts' | 'blockers' | 'pending') =>
+    rows.flatMap(row => row.scope ? row[key] : key === 'blockers' ? ['当前世界未确认，等待实测'] : [])
+      .filter(Boolean).slice(0, 5).map(value => oneLinePreview(value, 280));
+  const goal = rows.flatMap(row => row.scope && row.goal ? [oneLinePreview(row.goal, 420)] : []).join(' | ');
+  return { ...(goal ? { goal } : {}), receipts: take('receipts'), blockers: take('blockers'), pending: take('pending') };
+}
+
 export function extractHandoffStateCard(snapshot: readonly ContextRecord[], opts: HandoffNoteOptions): HandoffStateCard {
   const { entries } = collectHandoffEntries(snapshot, opts);
   const recentSpeech = extractRecentAcceptedSpeech(snapshot, opts.speechTools);
-  return cardFromEntries(entries, opts.speechTools, recentSpeech);
+  return effectiveCard(entries, opts, recentSpeech);
 }
 
 function renderStateCardText(card: HandoffStateCard, archive?: HandoffArchiveRef): string {
@@ -528,7 +539,7 @@ export function renderHandoffDelivery(
 ): HandoffDelivery {
   const prepared = collectHandoffEntries(snapshot, opts);
   const recentSpeech = extractRecentAcceptedSpeech(snapshot, opts.speechTools);
-  const stateCard = cardFromEntries(prepared.entries, opts.speechTools, recentSpeech);
+  const stateCard = effectiveCard(prepared.entries, opts, recentSpeech);
   const hasCardContent = Boolean(
     stateCard.goal || stateCard.receipts.length || stateCard.blockers.length || stateCard.pending.length || stateCard.recentSpeech?.length,
   );
@@ -543,7 +554,8 @@ export function renderHandoffDelivery(
     foldTokens: Math.min(opts.foldTokens ?? HANDOFF_FOLD_TOKENS, 768),
   });
   const parts: HandoffNotePart[] = [];
-  for (const part of [...note.parts].reverse()) {
+  // The archive remains available, but an older tool or chat claim is not current state.
+  for (const part of opts.liveState?.size ? [] : [...note.parts].reverse()) {
     if (remainingBudget <= 0) break;
     // When the oldest part no longer fits, keep the newest evidence within that part.
     const text = clipHandoffText(part.text, remainingBudget, true);

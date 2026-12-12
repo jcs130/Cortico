@@ -253,6 +253,8 @@ function frameEventRefs(events: EventEnvelope[], base: number): FrameEventRef[] 
   return events.map((e) => {
     const ref: FrameEventRef = { cursor: e.cursor, ts: e.ts, type: e.type, source: e.source, start, chars: e.text.length };
     if (e.tags?.length) ref.tags = e.tags;
+    const scope = e.meta?.contextScope;
+    if (typeof scope === 'string' && /^[a-zA-Z0-9:._-]{1,128}$/.test(scope)) ref.contextScope = scope;
     start += e.text.length + 1;
     return ref;
   });
@@ -2003,6 +2005,10 @@ export class MainLoop {
           if (pastBarrier && !streamedNames.includes(def.name)) streamedNames.push(def.name);
           if (def.barrierAfter) barrierHit = true;
           if (def.endsTurn) turnEnded = true;
+          if (out.terminalNoRetry === true && calls.length === 1 && !flight.interrupted) {
+            turnEnded = true;
+            log.info('本轮未执行，等待新事件', { event: 'terminal-no-retry', tool: def.name, round });
+          }
           // A repeated pending subscription is distinct from measurable progress.
           // Never yield on first reads, mixed calls, errors or attachments. Normal end-of-turn handling persists the receipt,
           // preserves pending replies and requeues events arriving during tools.
@@ -2772,6 +2778,16 @@ export class MainLoop {
   }
 
   /** 按标签查询全部已绑定工具（含渐进披露下沉层），供交接笔记等语义归类使用。 */
+  visibleHandoffStates() {
+    const result = new Map<string, import('./types.ts').WorldHandoffState>();
+    for (const world of this.d.worlds.visible()) {
+      if (!world.handoffState) continue;
+      try { result.set(world.id, world.handoffState()); }
+      catch { result.set(world.id, { scope: null, receipts: [], pending: [], blockers: ['当前状态不可读，需重新核验'] }); }
+    }
+    return result;
+  }
+
   getToolsTagged(tag: ToolTag): Set<string> {
     return new Set(this.allExecutableTools().filter((t) => t.tags.includes(tag)).map((t) => t.name));
   }

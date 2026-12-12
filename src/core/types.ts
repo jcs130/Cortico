@@ -270,6 +270,8 @@ export interface ToolOutcome {
   repeatReadKey?: string;
   /** An outstanding asynchronous job with guaranteed terminal event delivery. */
   pendingEventKey?: string;
+  /** Final no-op. A single rejected operation has no model retry until new input. */
+  terminalNoRetry?: true;
   text: string;
   blobs?: BlobInput[];
   /** 执行失败；工具调用记录据此标记 failed。 */
@@ -343,6 +345,8 @@ export type BlobInput =
 
 /** 上下文记录中的事件索引；正文位置为 content.slice(start, start + chars)。 */
 export interface FrameEventRef {
+  /** Opaque world-supplied partition. Never parsed from chat or prose. */
+  contextScope?: string;
   cursor: number;
   ts: string;
   type: string;
@@ -599,6 +603,7 @@ export interface CoreApi {
   savePersonaState(): void;
   /** 当前主 session 工具表中带有指定标签的工具名。 */
   toolsTagged(tag: ToolTag): ReadonlySet<string>;
+  visibleHandoffStates?(): ReadonlyMap<string, WorldHandoffState>;
   /** 解析 log:/mem: 句柄；规则与 WorldHost.blob 相同。 */
   blob(handle: string): { bytes: Uint8Array; mime: string } | null;
   log: Logger;
@@ -969,7 +974,17 @@ export interface IncompleteTurnContext {
 }
 
 /** World 的环境描述、事件和工具契约。 */
+export interface WorldHandoffState {
+  scope: string | null;
+  goal?: string;
+  receipts: string[];
+  blockers: string[];
+  pending: string[];
+}
+
 export interface World {
+  /** Bounded synchronous state from the current world only. A null scope disables history reuse. */
+  handoffState?(): WorldHandoffState;
   id: string;
   /**
    * 环境模板的当前变量值；文本来自 role=envPrompt 的 promptDocs 模板。
