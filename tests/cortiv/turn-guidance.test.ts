@@ -53,3 +53,19 @@ describe('LiveTurnGuidance channel routing', () => {
     expect(guidance.unchangedReadHint()).toContain('end_turn');
   });
 });
+
+it('rotates skipped game messages without treating a quote, a failure or a successful send as a skipped turn', () => {
+  const g = new LiveTurnGuidance();
+  const duplicate = '[Minecraft] 近期已发过相同或几乎相同的消息，本次已跳过；勿重试。';
+  const throttled = '[游戏聊天] 触发防刷屏频率限制，本次未发出；请直接继续。';
+  const tool = { name: 'mc_chat' } as Parameters<LiveTurnGuidance['accepted']>[0];
+  for (const line of [duplicate, throttled]) {
+    expect(g.unchangedRead('mc_chat', line)).toBe(true);
+    expect(g.unchangedRead('mymc_chat', line)).toBe(true);
+    expect(g.accepted(tool, {}, line)).toBe(false);
+    expect(g.unchangedRead('avatar_voice', line)).toBe(false);
+    expect(g.unchangedRead('mc_chat', '[游戏聊天] 已发送：' + line)).toBe(false);
+    expect(g.accepted(tool, {}, '[游戏聊天] 已发送：' + line)).toBe(true);
+  }
+  expect(g.unchangedRead('mc_chat', '发送结果未知')).toBe(false);
+});

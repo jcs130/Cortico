@@ -10,6 +10,13 @@ const DANMAKU_STOPWORDS = new Set([
 const VIEWER_INTERACTIONS = new Set(['bilibili.danmaku', 'bilibili.gift', 'bilibili.superchat', 'bilibili.guard']);
 const GAME_CHANNELS = new Set(['mc-task-agent', 'minecraft', 'mymc']);
 const CHAT_TOOLS = new Set(['mc_chat', 'mymc_chat']);
+// Fallback for older Worlds that return a skipped write as successful tool execution.
+// Match only the local receipt header. A delivered message may quote the same words.
+function skippedChat(name: string, receipt: string): boolean {
+  return CHAT_TOOLS.has(name) && (receipt.startsWith('[Minecraft] 近期已发过相同或几乎相同的消息，本次已跳过')
+    || receipt.startsWith('[游戏聊天] 触发防刷屏频率限制，本次未发出'));
+}
+
 const VOICE_TOOLS = new Set(['mc_voice', 'mymc_voice']);
 const WORLD_STATUS_READS = new Set(['mc_observe', 'mymc_observe', 'mc_queue', 'mymc_queue']);
 
@@ -100,12 +107,13 @@ export class LiveTurnGuidance implements TurnGuidance {
   }
 
   unchangedRead(name: string, receipt: string): boolean {
+    if (skippedChat(name, receipt)) return true;
     return WORLD_STATUS_READS.has(name) && (receipt.includes('"status":"unchanged"')
       || receipt.includes('"status":"throttled"') || receipt.includes('正在做任务'));
   }
 
   unchangedReadHint(): string {
-    return '本轮已多次确认环境或队列暂无变化。目标明确时提交 mc_do，已有任务在跑时用 end_turn 等待新事件。';
+    return '本轮重复查询或发言没有新进展。被跳过的发言不必改写重试。目标明确时提交 mc_do，已有任务在跑时用 end_turn 等待新事件。';
   }
 
   private isInActiveEmergency(outbound: readonly ContextRecord[]): boolean {
@@ -242,6 +250,7 @@ export class LiveTurnGuidance implements TurnGuidance {
   }
 
   accepted(def: ToolDef, voiceArgs: Record<string, unknown> | null, text: string) {
+    if (skippedChat(def.name, text)) return false;
     if (def.name === 'avatar_voice') {
       const spoken = typeof voiceArgs?.text === 'string' ? voiceArgs.text.trim() : '';
       const skipped = /"accepted"\s*:\s*false|"status"\s*:\s*"skipped"/i.test(text);
