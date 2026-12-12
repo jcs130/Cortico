@@ -17,6 +17,8 @@ export interface ContextMeta {
   /** 合成开头的项:不写入 session,交接时不进保留内容。 */
   head?: true;
   frame?: { events: FrameEventRef[] };
+  /** Runtime only. Null means an unpartitioned tool. Missing on legacy receipts. */
+  worldReceipt?: { source: string; scope: string | null } | null;
   blobs?: BlobRef[];
   responseId?: string;
   responseStatus?: string;

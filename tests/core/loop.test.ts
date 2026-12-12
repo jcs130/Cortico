@@ -3435,6 +3435,34 @@ describe("MainLoop endsTurn", () => {
     assertPairing(rig.session.messages);
   });
 
+  it('persists the scoped event and receipt, including a transfer mid-call, without publishing metadata', async () => {
+    let scope = 'private-scope-A';
+    const world = makeFakeIO('arena', [makeTool('inspect', 'view'), makeTool('transfer', () => {
+      scope = 'private-scope-B';
+      return 'moved';
+    }), makeTool('threw', () => { throw new Error('connection lost'); }), endTurn]);
+    world.handoffState = () => ({ scope, receipts: [], blockers: [], pending: [] });
+    rig = makeRig({ worlds: [world] });
+    rig.start();
+    await until(() => rig.llm.calls.length >= 1);
+    rig.llm.script(toolReply([{name:'inspect', id:'initial'}]));
+    rig.llm.script(toolReply([{name:'transfer', id:'move'}]));
+    rig.llm.script(toolReply([{name:'threw', id:'failed'}]));
+    rig.llm.script(toolReply([{name:'end_turn', id:'finish'}]));
+    rig.pushEvent('start', { source:'arena', meta: { contextScope: scope } });
+    await until(() => rig.session.messages.some(m => m.tool_call_id === 'finish'));
+    const disk = new SessionLog(rig.tmp.dir);
+    disk.load();
+    const receipt = (id: string) => disk.records.find(r => r.item.type === 'function_call_output'
+      && r.item.call_id === id)?.context.worldReceipt;
+    expect(disk.records.flatMap(r => r.context.frame?.events ?? []).some(ref => ref.contextScope === 'private-scope-A')).toBe(true);
+    expect(receipt('initial')).toEqual({ source: 'arena', scope: 'private-scope-A' });
+    expect(receipt('move')).toEqual({ source: 'arena', scope: null });
+    expect(receipt('failed')).toEqual({ source: 'arena', scope: null });
+    expect(receipt('finish')).toEqual({ source: 'arena', scope: 'private-scope-B' });
+    expect(JSON.stringify(disk.records.map(r => r.item))).not.toContain('private-scope');
+  });
+
   it('yields on an explicitly final refusal and wakes on a later event', async () => {
     const say: ToolDef = { ...makeTool('say',''), handler: async () => ({
       text: 'not sent', failed: true, terminalNoRetry: true,

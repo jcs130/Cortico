@@ -247,6 +247,16 @@ function userEventFrames(records: readonly ContextRecord[]): ContextRecord[] {
   return projected;
 }
 
+const receiptScope = Symbol('receiptScope');
+type ScopedOutcome = ToolOutcome & { [receiptScope]?: ContextRecord['context']['worldReceipt'] };
+
+function currentScope(world: World): string | null {
+  try {
+    const scope = world.handoffState?.().scope;
+    return typeof scope === 'string' && /^[a-zA-Z0-9:._-]{1,128}$/.test(scope) ? scope : null;
+  } catch { return null; }
+}
+
 /** 事件正文的位置元数据；各事件 text 用换行拼接，base 是事件块在整条正文中的起点。 */
 function frameEventRefs(events: EventEnvelope[], base: number): FrameEventRef[] {
   let start = base;
@@ -662,7 +672,9 @@ export class MainLoop {
   }
 
   private guardTool(def: ToolDef): ToolDef {
-    if (!this.guidance?.toolDenial) return def;
+    const owner = this.worldToolOwners.get(def.name);
+    const world = owner ? this.d.worlds.visible().find(w => w.id === owner && w.handoffState) : undefined;
+    if (!this.guidance?.toolDenial && !world) return def;
     return {
       ...def,
       handler: async (args, ctx) => {
@@ -672,7 +684,21 @@ export class MainLoop {
           this.d.log.warn('会话引导拒绝工具调用', { tool: def.name });
           return { text: denial, failed: true };
         }
-        return def.handler(args, ctx);
+        if (!world) return def.handler(args, ctx);
+        // Stamp at dispatch. Eager and parallel calls can settle after a transfer.
+        const before = currentScope(world);
+        let raw: string | ToolOutcome;
+        try { raw = await def.handler(args, ctx); }
+        catch (error) {
+          const rejected: ScopedOutcome = { failed: true, text: toolFailed(error instanceof Error ? error.message : String(error)),
+            [receiptScope]: { source: world.id, scope: null } };
+          return rejected;
+        }
+        const out = typeof raw === 'string' ? { text: raw } : raw;
+        if (!out || typeof out.text !== 'string') return raw;
+        const scope = before && this.d.worlds.visible().includes(world) && currentScope(world) === before ? before : null;
+        const result: ScopedOutcome = { ...out, [receiptScope]: { source: world.id, scope } };
+        return result;
       },
     };
   }
@@ -836,7 +862,9 @@ export class MainLoop {
   /** 工具回执落库:附件内部化,每份的文本形态接在正文后。 */
   private toolResult(callId: string, out: ToolOutcome): ContextRecord {
     const blobs = this.d.blobs.intern(out.blobs);
-    return functionResult(callId, withBlobLines(out.text, blobs), blobs ? { blobs } : {});
+    return functionResult(callId, withBlobLines(out.text, blobs), {
+      ...(blobs ? { blobs } : {}), worldReceipt: (out as ScopedOutcome)[receiptScope] ?? null,
+    });
   }
 
   /** 一轮结束时先通知 Persona，再通知可见 World。 */
