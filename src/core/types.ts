@@ -280,6 +280,8 @@ export interface ToolOutcome {
 
 /** handler 抛错，或返回值既不是字符串也不是带字符串 text 的对象，Core 都转为失败回执。 */
 export interface ToolDef extends ToolSchema {
+  /** 主循环每轮发请求前同步查询。仅 false 暂时隐藏工具，执行权限仍由 handler 校验。 */
+  availableToModel?(): boolean;
   /** 装配层按标签筛选。空数组表示不分类，组装主工具表时会告警。 */
   tags: readonly ToolTag[];
   /**

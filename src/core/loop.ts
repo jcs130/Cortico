@@ -1446,7 +1446,8 @@ export class MainLoop {
 
   private async roundsInScope(generation: number): Promise<void> {
     const { llm, session, log, bus, decl, persona } = this.d;
-    const schemas = this.getToolSchemas();
+    const batchSchemas = this.getToolSchemas();
+    const conditionalTools = this.toolDefs.filter(def => def.availableToModel);
     const endingTools = new Set(this.toolDefs.filter(def => def.endsTurn).map(def => def.name));
     const silentExit = this.guidance?.silentExitTool;
     const caps = decl.rounds();
@@ -1524,13 +1525,21 @@ export class MainLoop {
         unchangedReadTotal = 0;
         unchangedReadTool = undefined;
       }
+      // Availability affects this request only. A stale call still goes through the tool's own handler.
+      let schemas = batchSchemas;
+      for (const def of conditionalTools) {
+        try {
+          if (def.availableToModel?.() === false) schemas = schemas.filter(s => s.name !== def.name);
+        } catch { /* Keep the tool visible if the availability check fails. */ }
+      }
       // After a fourth consecutive identical opted-in read despite feedback,
       // or a 3-round burst of unchanged/throttled world reads, offer alternatives
       // for one decision instead of letting the model spin in place.
       const repeatedName = streak && streak.count >= 4
         ? streak.name
         : unchangedReadBurst >= 3 ? unchangedReadTool : undefined;
-      const rotateRead = repeatedName && endingTools.size > 0
+      const rotateRead = repeatedName && schemas.some(s => s.name === repeatedName)
+        && schemas.some(s => endingTools.has(s.name))
         && schemas.some(s => !endingTools.has(s.name) && s.name !== repeatedName)
         ? repeatedName : undefined;
       if (rotateRead) {
@@ -1656,7 +1665,8 @@ export class MainLoop {
           const request = responseRequest(spec, outbound, rotateRead ? schemas.filter(s => s.name !== rotateRead) : schemas);
           // One correction only. Require a choice only when the model can
           // explicitly remain silent without taking any external action.
-          if (repairingTextOnly && silentExit && endingTools.has(silentExit)) request.tool_choice = 'required';
+          if (repairingTextOnly && silentExit && endingTools.has(silentExit)
+            && request.tools?.some(tool => tool.name === silentExit)) request.tool_choice = 'required';
           res = await llm.respond(request, {
             context: outbound, nativeSpec: spec, onEvent,
             ...(persona.onToolGenerationRejected ? { toolGenerationRecovery: true } : {}),
@@ -2803,7 +2813,7 @@ export class MainLoop {
     return { event };
   }
 
-  /** 当前发给模型的工具 schema，供模型与 WebUI 使用；run() 前为空。tags 保留声明方的分类。 */
+  /** 已挂载的工具 schema，含仅在个别轮次隐藏的工具。run() 前为空。 */
   getToolSchemas(): Array<ToolSchema & { tags: readonly ToolTag[] }> {
     return this.toolDefs.map(({ name, description, parameters, tags }) => ({
       name, description, parameters, tags,

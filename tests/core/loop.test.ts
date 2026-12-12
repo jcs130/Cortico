@@ -5,7 +5,7 @@ import { GenerationError, unknownMeters, type GenerateOptions, type ProviderAtte
 import { FixtureStream, FixtureTap as OutputTap } from './fixture-protocol.ts';
 import type { ResponseClient } from '../../src/core/generation.ts';
 import type { Request } from '../../src/protocol/open-responses/index.ts';
-import { ResponsesProvider } from '../../src/providers/openai-responses-compat/native.ts';
+import { buildResponsesBody, ResponsesProvider } from '../../src/providers/openai-responses-compat/native.ts';
 import { existsSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -3536,6 +3536,52 @@ describe("MainLoop endsTurn", () => {
     expect(rig.llm.calls.filter(c=>JSON.stringify(c.messages).includes('本轮已多次读取'))).toHaveLength(1);
     expect(JSON.stringify(rig.session.messages)).not.toContain('本轮已多次读取');
     expect(JSON.stringify(rig.session.messages)).toContain('measurement-4');
+    assertPairing(rig.session.messages);
+  });
+
+  it('temporarily omits an unavailable tool from native requests without changing dispatch or the mounted list', async () => {
+    let ready = true;
+    let sends = 0;
+    const send: ToolDef = { ...makeTool('post', () => { sends++; ready = false; return 'sent'; }),
+      availableToModel: () => ready };
+    const poll: ToolDef = { ...makeTool('poll', () => { ready = true; return 'ready'; }),
+      availableToModel: () => { throw new Error('no state yet'); } };
+    rig = makeRig({
+      worlds: [makeFakeIO('chat', [send, poll, endTurn])],
+      cfgPatch: cfg => { cfg.tools = { ...cfg.tools, disclosure: {
+        enabled: true, scene: 'chat-stream', alwaysActive: ['post', 'poll'],
+      } }; },
+    });
+    const native: string[][] = [];
+    const respond = rig.llm.respond.bind(rig.llm);
+    rig.llm.respond = async (req, options) => {
+      const body = buildResponsesBody(req, options ?? {}, {});
+      native.push((body.tools as Array<{ name: string }>).map(t => t.name));
+      return respond(req, options);
+    };
+    rig.start();
+    await until(() => rig.llm.calls.length > 0);
+    const base = native.length;
+    rig.llm.script(
+      toolReply([{ name: 'post', id: 'one' }]),
+      toolReply([{ name: 'post', id: 'stale' }]),
+      toolReply([{ name: 'poll', id: 'check' }]),
+      toolReply([{ name: 'end_turn', id: 'done' }]),
+    );
+    rig.pushEvent('start');
+    await until(() => rig.session.messages.some(m => m.tool_call_id === 'done'));
+    const offers = native.slice(base);
+    expect(offers.map(names => names.includes('post'))).toEqual([true, false, false, true]);
+    expect(offers.every(names => names.includes('poll') && names.includes('end_turn'))).toBe(true);
+    expect(offers[0]).toEqual(offers[3]);
+    expect(sends).toBe(2);
+    expect(rig.loop.getToolSchemas().some(t => t.name === 'post')).toBe(true);
+    rig.llm.script(toolReply([{ name: 'end_turn', id: 'weather' }]));
+    ready = false;
+    rig.pushEvent('unrelated event');
+    await until(() => rig.session.messages.some(m => m.tool_call_id === 'weather'));
+    expect(native.at(-1)).not.toContain('post');
+    expect(rig.loop.getToolSchemas().some(t => t.name === 'post')).toBe(true);
     assertPairing(rig.session.messages);
   });
 
