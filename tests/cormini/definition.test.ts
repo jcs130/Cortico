@@ -358,6 +358,8 @@ describe('激活 / 停用 / 重启经 HTTP(热生效)', () => {
 
 describe('可见性开关经 HTTP', () => {
   it('关掉后清单反映状态,并报告前缀尚未跟上', async () => {
+    // Freeze delivery so the lifecycle event cannot refresh the prefix between POST and GET.
+    expect((await postJ('/api/run/pause', {})).status).toBe(200);
     const off = await postJ('/api/worlds/visibility', { id: 'console', visible: false });
     expect(off.status).toBe(200);
     expect(off.body.driftedWorlds).toEqual(['console']);
@@ -373,5 +375,6 @@ describe('可见性开关经 HTTP', () => {
     expect(t2.prefixDrifted).toBe(false);
 
     await postJ('/api/worlds/visibility', { id: 'console', visible: true });
+    expect((await postJ('/api/run/resume', {})).status).toBe(200);
   });
 });
