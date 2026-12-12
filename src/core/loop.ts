@@ -1932,6 +1932,7 @@ export class MainLoop {
       // endsTurn 工具真正执行过(没被屏障跳过、参数合法)才算数
       let turnEnded = false;
       let yieldedPoll = false;
+      let terminalCount = 0;
       const priorRead: { signature: string; count: number } | undefined = streak;
       streak = undefined;
       let yieldedPending = false;
@@ -1971,6 +1972,7 @@ export class MainLoop {
             for (let k = 0; k < wave.length; k++) {
               const { call: wcall, def: wdef, args: wargs } = wave[k];
               const out = outcomes[k];
+              if (out.terminalNoRetry === true) terminalCount++;
               if (out.failed) resetReads();
               if (!out.failed && this.guidance?.accepted(wdef, wargs, out.text)) {
                 batchActionToolCalls++;
@@ -2033,10 +2035,7 @@ export class MainLoop {
           if (pastBarrier && !streamedNames.includes(def.name)) streamedNames.push(def.name);
           if (def.barrierAfter) barrierHit = true;
           if (def.endsTurn) turnEnded = true;
-          if (out.terminalNoRetry === true && calls.length === 1 && !flight.interrupted) {
-            turnEnded = true;
-            log.info('本轮未执行，等待新事件', { event: 'terminal-no-retry', tool: def.name, round });
-          }
+          if (out.terminalNoRetry === true) terminalCount++;
           // A repeated pending subscription is distinct from measurable progress.
           // Never yield on first reads, mixed calls, errors or attachments. Normal end-of-turn handling persists the receipt,
           // preserves pending replies and requeues events arriving during tools.
@@ -2081,6 +2080,12 @@ export class MainLoop {
           log.warn('工具回执过长,体积归 World 管', { tool: call.name, chars: out.text.length, limit: LARGE_RESULT_WARN_CHARS });
         }
         results.push(this.toolResult(call.call_id, out));
+      }
+      // Do not strand a legitimate action mixed with a final refusal. A batch
+      // of pure no-ops yields only after preserving every original call ID.
+      if (terminalCount === calls.length && !flight.interrupted) {
+        turnEnded = true;
+        log.info('本轮未执行，等待新事件', { event: 'terminal-no-retry', tool: calls[0]?.name, count: terminalCount, round });
       }
       if (streamedNames.length > 0) {
         const note = streamedPastBarrier(streamedNames);
