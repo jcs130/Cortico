@@ -235,8 +235,8 @@ export function renderDreamTranscript(snapshot: ContextRecord[], maxChars = DREA
   let used = 0;
   let cut = 0;
   for (const m of recentFirst ? [...snapshot].reverse() : snapshot) {
-    if (m.context.ephemeral || (recentFirst && m.context.frame?.events.every(
-      (event) => event.source === 'persona' && event.type === 'handoff-note'))) continue;
+    if (m.context.ephemeral || m.context.frame?.events.every(
+      (event) => event.source === 'persona' && event.type === 'handoff-note')) continue;
     let piece: string | null = null;
     if (hasRole(m, 'user')) {
       const text = dreamInputText(m);
@@ -244,7 +244,10 @@ export function renderDreamTranscript(snapshot: ContextRecord[], maxChars = DREA
     }
     else if (hasRole(m, 'assistant') && textOf(m).trim()) piece = `[assistant]\n${clip(textOf(m), 1500)}`;
     else if (m.item.type === 'function_call') piece = `[调用 ${m.item.name}] ${clip(m.item.arguments, 300)}`;
-    else if (m.item.type === 'function_call_output') piece = `[工具回执]\n${clip(textOf(m), 800)}`;
+    else if (m.item.type === 'function_call_output') {
+      const text = m.context.frame ? dreamInputText(m) : textOf(m);
+      if (text.trim()) piece = `[工具回执]\n${clip(text, 800)}`;
+    }
     if (piece === null) continue;
     // 预算一旦耗尽就整体停止追加:不做挑小块回填,保持时间顺序完整
     const space = recentFirst ? maxChars - 48 - parts.length * 2 : maxChars;
@@ -267,7 +270,7 @@ function dreamInputText(record: ContextRecord): string {
   const text = textOf(record);
   const refs = record.context.frame?.events;
   if (!refs?.length) return /^\[memory\] (?:最近在说的事|后台整理浮现)[:：]/u.test(text.trimStart()) ? '' : text;
-  const oldDreams = refs.filter(ref => ref.source === 'persona' && ref.type === 'dream').sort((a, b) => a.start - b.start);
+  const oldDreams = refs.filter(ref => ref.source === 'persona' && (ref.type === 'dream' || ref.type === 'handoff-note')).sort((a, b) => a.start - b.start);
   if (!oldDreams.length) return text;
   const retained: string[] = [];
   let from = 0;
@@ -280,20 +283,33 @@ function dreamInputText(record: ContextRecord): string {
   return retained.join('');
 }
 
-function dreamSnapshotSource(snapshot: readonly ContextRecord[]) {
+function dreamSnapshotSource(snapshot: readonly ContextRecord[], scoped?: ReadonlyMap<string, unknown>) {
   let fromAt: string | null = null;
   let toAt: string | null = null;
   const partitions = new Set<string>();
+  let owner: string | undefined;
+  let unresolved = false;
+  const noteScope = (source: string, scope?: string | null) => {
+    if (!scoped?.has(source)) return;
+    if (!scope || (owner && owner !== source)) unresolved = true;
+    owner = source;
+    if (scope) partitions.add(scope);
+  };
   let earliest = Infinity;
   let latest = -Infinity;
   let fromCursor: number | null = null;
   let toCursor: number | null = null;
   for (const record of snapshot) {
+    const receipt = record.context.worldReceipt;
+    if (receipt) noteScope(receipt.source, receipt.scope);
+    // Pre-partition results have no trusted provenance. Explicit null marks an unrelated tool.
+    if (scoped?.size && receipt === undefined && record.item.type === 'function_call_output'
+      && !record.context.frame) unresolved = true;
     for (const ref of record.context.frame?.events ?? []) {
+      noteScope(ref.source, ref.contextScope);
       // Persona notices and prior handoffs can contain the same original story.
       const at = Date.parse(ref.ts);
       if (ref.source === 'persona' || !Number.isFinite(at) || !Number.isSafeInteger(ref.cursor)) continue;
-      if (ref.contextScope) partitions.add(ref.contextScope);
       if (at < earliest) {
         earliest = at;
         fromAt = ref.ts;
@@ -306,7 +322,8 @@ function dreamSnapshotSource(snapshot: readonly ContextRecord[]) {
       if (toCursor === null || ref.cursor > toCursor) toCursor = ref.cursor;
     }
   }
-  return { fromAt, toAt, fromCursor, toCursor, ...(partitions.size ? { partitions: [...partitions].slice(0, 2) } : {}) };
+  return { fromAt, toAt, fromCursor, toCursor, ...(owner ? { owner } : {}),
+    ...(unresolved ? { unresolved: true } : {}), ...(partitions.size ? { partitions: [...partitions].slice(0, 2) } : {}) };
 }
 
 type DreamSource = ReturnType<typeof dreamSnapshotSource>;
@@ -323,9 +340,12 @@ type PendingDreamCooldown = {
 
 function mergeDreamSources(earliest: DreamSource, latest: DreamSource): DreamSource {
   return {
-    ...((earliest.partitions || latest.partitions)
-      ? { partitions: [...new Set([...(earliest.partitions ?? ['unknown']), ...(latest.partitions ?? ['unknown'])])].slice(0, 2) }
-      : {}),
+    ...((earliest.partitions || latest.partitions || earliest.unresolved || latest.unresolved)
+      ? {
+        owner: earliest.owner,
+        partitions: [...new Set([...(earliest.partitions ?? []), ...(latest.partitions ?? [])])].slice(0, 2),
+        unresolved: Boolean(earliest.unresolved || latest.unresolved || !earliest.owner || earliest.owner !== latest.owner),
+      } : {}),
     fromAt: earliest.fromAt ?? latest.fromAt,
     toAt: latest.toAt ?? earliest.toAt,
     fromCursor: earliest.fromCursor ?? latest.fromCursor,
@@ -819,15 +839,38 @@ export class CortiV extends Cormini {
   }
 
   /** 梦专属工具面：工作区文件工具 + 配置白名单内的非行动类 World 记忆/目标工具。 */
-  private dreamTools(): ToolDef[] {
+  private dreamTools(source?: DreamSource): ToolDef[] {
     const rawAllow = this.dreamPolicy().worldTools ?? DEFAULT_DREAM_POLICY.worldTools ?? [];
     const allowed = new Set(
       rawAllow.filter((name): name is string => typeof name === 'string').map((name) => name.trim()).filter(Boolean),
     );
-    const worldTools = allowed.size > 0
-      ? this.ioTools().filter((t) => allowed.has(t.name))
-      : [];
-    return [...this.tools(), ...worldTools];
+    const workspace = this.tools();
+    if (!allowed.size) return workspace;
+    const scoped = this.core?.visibleHandoffStates?.();
+    let historicalRead = false;
+    const worldTools = this.sortedWorlds().flatMap(world => {
+      const tools = world.tools().filter(t => allowed.has(t.name));
+      if (!world.handoffState && !scoped?.has(world.id)) return tools;
+      const key = source?.partitions?.length === 1 ? source.partitions[0] : undefined;
+      if (!key || source?.unresolved || source?.owner !== world.id || scoped?.get(world.id)?.scope !== key) return [];
+      return tools.map((t): ToolDef => ({ ...t, handler: async (args, ctx) =>
+        !historicalRead && this.core?.visibleHandoffStates?.().get(world.id)?.scope === key
+          ? t.handler(args, ctx)
+          : { failed: true, text: '当前资料未核实属于同一世界，未执行此操作。' } }));
+    });
+    if (scoped?.size && worldTools.length) {
+      // Workspace archives predate scoped receipts. Reading them cannot authorize a current-world write.
+      for (const t of workspace) {
+        if (!['read_file', 'git_show', 'grep_files'].includes(t.name)) continue;
+        const handler = t.handler;
+        t.handler = async (args, ctx) => {
+          const path = String(args.path ?? '').replaceAll('\\', '/');
+          if (t.name !== 'read_file' || /(?:^|\/)(?:archive|handoffs|sessions)\//i.test(path)) historicalRead = true;
+          return handler(args, ctx);
+        };
+      }
+    }
+    return [...workspace, ...worldTools];
   }
 
   /** 写类工具成功后尝试提交工作区；Git 失败不撤销文件写入。另提供版本历史与观众档案读取工具。 */
@@ -1403,6 +1446,12 @@ export class CortiV extends Cormini {
     ];
   }
 
+  private dreamSource(snapshot: readonly ContextRecord[]): DreamSource {
+    const scoped = new Map<string, unknown>(this.core?.visibleHandoffStates?.());
+    for (const w of this.sortedWorlds()) if (w.handoffState) scoped.set(w.id, true);
+    return dreamSnapshotSource(snapshot, scoped);
+  }
+
   onIdle(): void {
     const core = this.core;
     if (!core || this.dreamPaused || this.dreamBacklog > 0) return;
@@ -1414,7 +1463,7 @@ export class CortiV extends Cormini {
     const snapshot = core.sessionInfo(MAIN).snapshot;
     if (!snapshot || !snapshot.some((record) => !record.context.head && !record.context.ephemeral
       && !hasRole(record, 'system') && !hasRole(record, 'developer'))) return;
-    const source = dreamSnapshotSource(snapshot);
+    const source = this.dreamSource(snapshot);
     if (source.toCursor === null || source.toCursor === this.lastIdleDreamCursor || source.toCursor === this.lastDreamCursor) return;
     this.lastIdleDreamCursor = source.toCursor;
     core.log.emit('info', '空闲兜底后台整理调度', {
@@ -1494,7 +1543,7 @@ export class CortiV extends Cormini {
   }
 
   private enqueueCooldownDream(snapshot: readonly ContextRecord[], archive: string): void {
-    const source = dreamSnapshotSource(snapshot);
+    const source = this.dreamSource(snapshot);
     const old = this.dreamCooldownPending;
     const archives = old ? (old.archives.includes(archive) ? [...old.archives] : [...old.archives, archive]) : [archive];
     const bounded = archives.length > DREAM_COOLDOWN_MAX_ARCHIVES
@@ -1627,7 +1676,7 @@ export class CortiV extends Cormini {
   private enqueueDreamArchive(snapshot: readonly ContextRecord[], archive: string): void {
     const core = this.core;
     if (!core || this.dreamPending?.last === archive) return;
-    const source = dreamSnapshotSource(snapshot);
+    const source = this.dreamSource(snapshot);
     const meaningfulEvent = snapshot.some(entry => entry.context.frame?.events.some(ref =>
       ref.source !== 'persona' && !ref.tags?.includes('snapshot') && ref.cursor > (this.lastDreamCursor ?? -1),
     ));
@@ -1717,7 +1766,7 @@ export class CortiV extends Cormini {
   private async runDream(snapshot: ContextRecord[], generation: number): Promise<void> {
     const { maxTranscriptChars } = this.dreamPolicy();
     const recentFirst = maxTranscriptChars < DREAM_TRANSCRIPT_MAX_CHARS;
-    const currentSource = dreamSnapshotSource(snapshot);
+    const currentSource = this.dreamSource(snapshot);
     const snapText = renderDreamTranscript(snapshot, maxTranscriptChars, recentFirst);
     const pending = this.takeCooldownDream();
     if (!snapText.trim() && !pending) return;
@@ -1744,24 +1793,13 @@ export class CortiV extends Cormini {
     const provider = typeof rawProvider === 'string' && rawProvider.trim() ? rawProvider.trim() : undefined;
     const workspaceToolNames = new Set(this.tools().map((t) => t.name));
     const scoped = core.visibleHandoffStates?.();
-    const sourceKey = source.partitions?.length === 1 ? source.partitions[0] : undefined;
-    const valid = () => {
-      if (!scoped?.size) return true;
-      const live = core.visibleHandoffStates?.();
-      return Boolean(sourceKey && live?.size === 1 && [...live.values()][0]?.scope === sourceKey);
-    };
-    const selected = this.dreamTools().flatMap((t): ToolDef[] => {
-      if (workspaceToolNames.has(t.name) || !scoped?.size) return [t];
-      if (!valid()) return [];
-      return [{ ...t, handler: async (args, ctx) => valid() ? t.handler(args, ctx)
-        : { failed: true, text: '整理期间世界已切换，未执行此操作。' } }];
-    });
+    const selected = this.dreamTools(source);
     const worldToolNames = selected.filter((t) => !workspaceToolNames.has(t.name)).map((t) => t.name);
     const prefixParts = [`[旧会话快照来源] ${JSON.stringify(source)}`];
     const sizeNotice = this.workspaceSizeNotice();
     if (sizeNotice) prefixParts.push(sizeNotice);
     const reflectionCandidate = this.reflection.latestCandidate();
-    if (reflectionCandidate && reflectionCandidate.cursor !== this.lastDreamReflectionCursor) {
+    if ((!scoped?.size || !worldToolNames.length) && reflectionCandidate && reflectionCandidate.cursor !== this.lastDreamReflectionCursor) {
       this.lastDreamReflectionCursor = reflectionCandidate.cursor;
       const refs = reflectionCandidate.citations.map((ref) => `#${ref.cursor}/${ref.id}`).join('、');
       prefixParts.push(
@@ -1776,7 +1814,7 @@ export class CortiV extends Cormini {
       : `${header}${transcript}`;
     const surfaced = await core.spawnFork({
       id: DREAM,
-      ...(scoped?.size ? { tools: selected } : {}),
+      tools: selected,
       ...(provider ? { provider } : {}),
       messages: [
         message('system', this.dreamPrompt(maxRounds, recentFirst, worldToolNames)),

@@ -1,4 +1,5 @@
 import { describe, expect, it, afterEach, vi } from 'vitest';
+import { functionResult, type ContextRecord } from '../../src/protocol/open-responses/context.ts';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -91,17 +92,65 @@ describe('CortiV AutoDream workspace hygiene, worldTools allowlist, idle catch-u
       dreamPolicy:()=>({...DEFAULT_DREAM_POLICY,worldTools:['mc_memory']}) });
     const api=makeFakeHarnessApi({});
     Object.assign(api, {
-      visibleHandoffStates:()=>new Map([['world',{scope:current,receipts:[],blockers:[],pending:[]}]]),
+      visibleHandoffStates:()=>new Map([['mc-task-agent',{scope:current,receipts:[],blockers:[],pending:[]}]]),
       spawnFork:async (opts:unknown)=>{ calls.push(opts); return ''; },
     });
     p.attach(api);
-    const run=(partitions?:string[]) => (p as any).runDreamTranscript({partitions,toCursor:1}, 'mention', 1);
+    const run=(partitions?:string[]) => (p as any).runDreamTranscript({owner:'mc-task-agent',partitions,toCursor:1}, 'mention', 1);
     const tool=()=>calls.at(-1).tools.find((t:ToolDef)=>t.name==='mc_memory');
     await run(['scope-b']); expect(tool()).toBeUndefined();
     await run(['scope-a','scope-b']); expect(tool()).toBeUndefined();
     await run(); expect(tool()).toBeUndefined();
     await run(['scope-a']); expect(await tool().handler({},{})).toBe('ok');
     current='scope-b'; expect(await tool().handler({},{})).toMatchObject({failed:true});
+  });
+
+  it('checks mixed frames, queued archives and receipt provenance before granting world tools', async () => {
+    const world = fakeWorld(['mc_memory']);
+    world.handoffState = () => ({scope:'live',receipts:[],blockers:[],pending:[]});
+    const p = new CortiV({ memoryDir: tempDir('scoped-frames-'), worlds: [world],
+      dreamPolicy: () => ({ ...DEFAULT_DREAM_POLICY, worldTools: ['mc_memory'] }) });
+    const forks: ForkOptions[] = [];
+    const api = makeFakeHarnessApi({ spawnFork: async opts => { forks.push(opts); return ''; } });
+    api.visibleHandoffStates = () => new Map([['mc-task-agent', {scope:'live',receipts:[],blockers:[],pending:[]}]]);
+    p.attach(api);
+    const frame = (source: string, contextScope?: string) => functionResult('f', 'abc', {
+      frame: { events: [{ source, contextScope, cursor: 1, ts: '2026-01-02T01:00:00Z', type:'message', start:0, chars:3 }] },
+    });
+    const live = frame('mc-task-agent', 'live');
+    const other = frame('mc-task-agent', 'away');
+    const unknown = frame('mc-task-agent');
+    const unrelated = frame('bilibili');
+    const check = async (...snapshot: ContextRecord[]) => {
+      await (p as any).runDream(snapshot, 1);
+      return forks.at(-1)?.tools?.some(t => t.name === 'mc_memory');
+    };
+    expect(await check(live, unrelated, functionResult('x','chat',{worldReceipt:null}))).toBe(true);
+    expect(await check(unrelated, frame('bilibili','live'))).toBe(false);
+    expect(await check(live, unknown)).toBe(false);
+    expect(await check(other, live)).toBe(false);
+    expect(await check(live, functionResult('x','legacy'))).toBe(false);
+    expect(await check(live, functionResult('x','transferred',{worldReceipt:{source:'mc-task-agent',scope:null}}))).toBe(false);
+    expect(await check(live, functionResult('x','old',{worldReceipt:{source:'mc-task-agent',scope:'away'}}))).toBe(false);
+    (p as any).enqueueCooldownDream([unknown],'old.md');
+    expect(await check(live)).toBe(false);
+    (p as any).enqueueCooldownDream([other],'other.md');
+    expect(await check(live)).toBe(false);
+    (p as any).enqueueCooldownDream([live],'live.md');
+    expect(await check(live)).toBe(true);
+    const mixedFrame = functionResult('f','oldchat', {frame:{events:[
+      {source:'persona',type:'handoff-note',cursor:1,ts:'2026-01-01T00:00:00Z',start:0,chars:3},
+      {source:'mc-task-agent',type:'message',contextScope:'live',cursor:2,ts:'2026-01-02T01:00:00Z',start:3,chars:4},
+    ]}});
+    expect(await check(mixedFrame)).toBe(true);
+    const text = forks.at(-1)?.messages.at(-1)?.content;
+    expect(text).toContain('chat');
+    expect(text).not.toContain('oldchat');
+    const tool = (name: string) => forks.at(-1)!.tools!.find(t => t.name === name)!;
+    await tool('read_file').handler({path:'handoffs/legacy.md'}, {role:'dream',log:api.log});
+    expect(await tool('mc_memory').handler({}, {role:'dream',log:api.log})).toMatchObject({failed:true});
+    api.visibleHandoffStates = () => new Map();
+    expect(await check(live)).toBe(false);
   });
 
   it('respects configurable dream.worldTools allowlist and never exposes unconfigured action tools', async () => {

@@ -922,7 +922,7 @@ export class Cormini implements Persona {
     return [...new Set([...this.tools(), ...this.mainTailTools()].map((t) => t.name))];
   }
 
-  private sortedWorlds(): World[] {
+  protected sortedWorlds(): World[] {
     return [...this.worlds].sort((a, b) => a.id.localeCompare(b.id));
   }
 
