@@ -193,11 +193,16 @@ export class LiveTurnGuidance implements TurnGuidance {
       recentWindow.lastIndexOf('收下了,排在'),
       recentWindow.lastIndexOf('正在做任务'),
       recentWindow.lastIndexOf('排进队尾'),
+      recentWindow.lastIndexOf('已在后台接手推进'),
+      recentWindow.lastIndexOf('已在后台从断点续推'),
+      recentWindow.lastIndexOf('[后台任务执行中]'),
+      recentWindow.lastIndexOf('"status":"running"'),
     );
     const lastTerminalIdx = Math.max(
       recentWindow.lastIndexOf('"phase":"completed"'),
       recentWindow.lastIndexOf('"phase":"blocked"'),
       recentWindow.lastIndexOf('"phase":"cancelled"'),
+      recentWindow.lastIndexOf('[MC 执行 Worker 结束]'),
       recentWindow.lastIndexOf('当前无执行中或排队的身体任务'),
       recentWindow.lastIndexOf('身体已原地空闲'),
       recentWindow.lastIndexOf('手上没有在做的事'),
@@ -265,7 +270,7 @@ export class LiveTurnGuidance implements TurnGuidance {
         );
       }
     }
-    const substantive = ['mc_do', 'mc_escape', 'mc_stop', 'mc_command', 'mc_chat', 'mc_review_view', 'avatar_voice', 'avatar_music', 'aigc_create', 'call_deferred_tool'].includes(def.name);
+    const substantive = ['mc_do', 'mc_worker', 'mc_analyze', 'mc_escape', 'mc_stop', 'mc_command', 'mc_chat', 'mc_review_view', 'avatar_voice', 'avatar_music', 'aigc_create', 'call_deferred_tool'].includes(def.name);
     if (substantive) {
       this.batchHadSubstantiveAction = true;
       this.consecutiveIdleEndTurns = 0;
