@@ -8,6 +8,27 @@ import {
   asText, checkExample, messages, object, plain, toolDefinitions, type Evidence, type Example, type ObjectRow, type Tool,
 } from './messages.ts';
 
+export type TraceSlice = {
+  run?: string;
+  providerModel?: string;
+  thinkingEffort?: string;
+  serverScope?: string;
+  worldReleaseVersion?: string;
+  systemPromptSha256?: string;
+  toolSchemaSha256?: string;
+  maxSystemChars?: number;
+};
+export function validateSlice(slice: TraceSlice) {
+  for (const [key, value] of Object.entries(slice)) {
+    if (value === undefined) continue;
+    if (key === 'maxSystemChars') {
+      if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) throw Error('bad system size limit');
+      continue;
+    }
+    if (typeof value !== 'string' || !value.trim() || (key.endsWith('Sha256') && !/^[a-f0-9]{64}$/.test(value))
+      || (key === 'run' && !/^r-\d{8}-\d{6}-[0-9a-f]{4}$/.test(value))) throw Error('bad request filter');
+  }
+}
 type Log = (reason: string) => void;
 export async function* lines(path: string, skip: Log): AsyncGenerator<ObjectRow | null> {
   if (!existsSync(path)) return;
@@ -87,10 +108,10 @@ async function index(dir: string, skip: Log) {
 
 type Index = Awaited<ReturnType<typeof index>>;
 type Frame = { meta: ObjectRow; items: ObjectRow[]; tools: Tool[]; answer: ObjectRow[]; feedback: ObjectRow[]; log: ObjectRow[] };
-async function* frames(dir: string, ix: Index, snapshots: ReturnType<typeof verifiedSnapshots>, skip: Log): AsyncGenerator<Frame> {
+async function* frames(dir: string, ix: Index, snapshots: ReturnType<typeof verifiedSnapshots>, skip: Log, slice: TraceSlice): AsyncGenerator<Frame> {
   let last: ObjectRow[] | null = null, expected = 1;
   for await (const meta of lines(join(dir, 'request-context.jsonl'), skip)) {
-    if (!meta || meta.run !== basename(dir) || meta.traceVersion !== 1 || typeof meta.seq !== 'number' ||
+    if (!meta || meta.run !== basename(dir) || meta.traceVersion !== 1 || typeof meta.seq !== 'number' || !Number.isSafeInteger(meta.seq) || meta.seq < expected ||
         typeof meta.keep !== 'number' || !Number.isSafeInteger(meta.keep) || meta.keep < 0 ||
         (meta.keep !== 0 && (meta.seq !== expected || !last || meta.keep > last.length)) ||
         !Array.isArray(meta.append) || !meta.append.every(object)) {
@@ -104,9 +125,12 @@ async function* frames(dir: string, ix: Index, snapshots: ReturnType<typeof veri
         ![meta.providerModel, meta.thinkingEffort, meta.worldReleaseVersion, meta.serverScope].every(s => typeof s === 'string' && !!s)) {
       skip('unsupported_request'); continue;
     }
+    // Preserve the delta chain even when the active prompt changes mid-run.
+    if (fingerprint.some(k => slice[k] !== undefined && meta[k] !== slice[k])) { skip('other_version'); continue; }
     let tools: Tool[];
     try {
       const snap = snapshots(meta);
+      if (slice.maxSystemChars !== undefined && snap.system.length > slice.maxSystemChars) { skip('long_system'); continue; }
       tools = snap.tools;
       const text = items.filter(m => m.type === 'message' && m.role === 'system').map(m => plain(m.content)).join('\n');
       if (!text || text !== snap.system) throw Error('system mismatch');
@@ -148,16 +172,19 @@ function proof(row: ObjectRow, ix: Index, redact: Redactor): Evidence {
 }
 
 const rejected = new Set(['fail_schema', 'fail_busy', 'fail_cooldown', 'fail_duplicate']);
-const fingerprint = ['providerModel', 'thinkingEffort', 'serverScope', 'worldReleaseVersion', 'systemPromptSha256', 'toolSchemaSha256'];
+const fingerprint = ['providerModel', 'thinkingEffort', 'serverScope', 'worldReleaseVersion', 'systemPromptSha256', 'toolSchemaSha256'] as const;
 function immediateEnd(frame: Frame, next: Frame | undefined): ObjectRow[] | null {
   if (!next || next.meta.seq !== Number(frame.meta.seq) + 1 || next.log.length !== 1 ||
     next.log[0].tool !== 'end_turn' || next.log[0].outcomeKind !== 'ok' || next.log[0].failed ||
     fingerprint.some(k => k !== 'toolSchemaSha256' && next.meta[k] !== frame.meta[k])) return null;
+  const end = frame.tools.find(t => t.function.name === 'end_turn');
+  if (!end || !isDeepStrictEqual(end, next.tools.find(t => t.function.name === 'end_turn'))) return null;
   let last = next.items.length - 1;
   while (last >= 0 && next.items[last].type !== 'function_call_output') last--;
   if (last < frame.feedback.length - 1) return null;
   const tail = next.items.slice(last - frame.feedback.length + 1, last + 1);
-  if (frame.feedback.some((f, i) => f.call_id !== tail[i].call_id)) return null;
+  if (frame.feedback.some((f, i) => tail[i].type !== 'function_call_output' || f.call_id !== tail[i].call_id ||
+    plain(f.output) !== plain(tail[i].output))) return null;
   const gap = next.items.slice(last + 1);
   if (gap.some(item => item.role !== 'developer' || !plain(item.content).startsWith('[STATE]'))) return null;
   return [...gap, ...next.answer, ...next.feedback];
@@ -171,7 +198,7 @@ function candidate(frame: Frame, next: Frame | undefined, ix: Index, redact: Red
   const { meta, log, answer, feedback, items, tools } = frame;
   const evidence = log.map(e => proof(e, ix, redact));
   const first = log[0];
-  const label = first.redundantPoll === true && !first.failed ? 'redundant_poll'
+  const label = first.redundantPoll === true && !first.failed && first.outcomeKind === 'ok_reused' ? 'redundant_poll'
     : first.failed && rejected.has(asText(first.outcomeKind)) ? asText(first.outcomeKind) : '';
   const negative = !!label && log.length === 1;
   const follow: ObjectRow[] = [];
@@ -209,7 +236,7 @@ function candidate(frame: Frame, next: Frame | undefined, ix: Index, redact: Red
   return row;
 }
 
-export async function* replay(dir: string, header: ObjectRow, redact: Redactor, val: number, skip: Log) {
+export async function* replay(dir: string, header: ObjectRow, redact: Redactor, val: number, skip: Log, slice: TraceSlice = {}) {
   const snapshots = verifiedSnapshots(dir, redact);
   try { snapshots(header); } catch { skip('bad_run_fingerprint'); return; }
   const ix = await index(dir, skip);
@@ -220,7 +247,7 @@ export async function* replay(dir: string, header: ObjectRow, redact: Redactor, 
     try { return candidate(f, next, ix, redact, episode, val, skip); }
     catch { skip('invalid_sample'); return; }
   }
-  for await (const frame of frames(dir, ix, snapshots, skip)) {
+  for await (const frame of frames(dir, ix, snapshots, skip, slice)) {
     if (previous) {
       const row = make(previous, frame);
       if (row) yield row;

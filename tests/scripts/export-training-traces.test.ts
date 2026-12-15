@@ -63,6 +63,8 @@ function example(runs: string, id = 'r-20260101-000000-cafe', mode = 'done') {
   } as EventEnvelope);
   step('act', 'ok', true);
   if (mode === 'interruption') input.push({ type:'message', role:'user', content:'new data' });
+  if (mode === 'shrink-menu') tools.splice(0, 1);
+  if (mode === 'stale-receipt') Object.assign(input.at(-1)!, {output:'overwritten'});
   step('end_turn', 'ok');
   step('query', 'fail_busy');
   step('query', 'ok_reused');
@@ -89,6 +91,13 @@ it('exports complete tool receipts, context and commentary without label leakage
   const negative = examples.find(e => e.label === 'fail_busy')!;
   expect(JSON.stringify(negative.messages)).not.toMatch(/call3|call4/);
   expect(negative.receipts?.[0].content).toContain('receipt full call3');
+  expect(() => checkExample({...negative, label:'fail_duplicate'})).toThrow('negative');
+  const forged = structuredClone(positive);
+  const action = forged.messages[forged.targetStart].tool_calls![0];
+  forged.messages[forged.targetStart].tool_calls!.push({...action, id:'callExtra'});
+  forged.messages.splice(forged.targetStart+2, 0, {role:'tool',content:'x',tool_call_id:'callExtra'});
+  forged.evidence.splice(1,0,{...forged.evidence[0], id:'callExtra', taskId:'test:2',terminalStatus:'blocked'});
+  expect(() => checkExample(forged)).toThrow('positive');
   expect(read(join(dir, 'request-context.jsonl'))).toContain('041258');
   expect((await exportTraces({...args, out:join(args.root, 'again')})).files).toEqual(result.files);
   await expect(exportTraces(args)).rejects.toThrow('empty');
@@ -119,4 +128,34 @@ it('redacts nested JSON arguments while keeping names and literal strings parsea
   expect(JSON.parse(clean)).toMatchObject({token:'[redacted]', label:'ok'});
   expect(clean).not.toMatch(/secret|other|123456/);
   expect(r.text('Cookie: a=one; b=two\nAuthorization: Bearer keykeykey\nhttps://u:pw@host')).not.toMatch(/one|two|keykey|u:pw/);
+});
+
+it('matches request fingerprints after dynamic menus change and still replays prefix deltas', async () => {
+  const args = setup();
+  const dir = example(args.runs, undefined, 'shrink-menu');
+  const rows = read(join(dir,'request-context.jsonl')).trim().split('\n').map(line=>JSON.parse(line));
+  expect(rows[1].toolSchemaSha256).not.toEqual(rows[0].toolSchemaSha256);
+  const all = await exportTraces(args);
+  expect(all.sft).toBe(1);
+  const run = rows[0].run;
+  const { systemPromptSha256, providerModel, serverScope, worldReleaseVersion, thinkingEffort } = rows[0];
+  const base = {run,systemPromptSha256,providerModel,serverScope,worldReleaseVersion,thinkingEffort};
+  const pick = (i:number) => exportTraces({...args,out:join(args.root,'slice'+i),slice:{...base,toolSchemaSha256:rows[i].toolSchemaSha256}});
+  expect(await pick(0)).toMatchObject({examples:0,skipped:{other_version:3}});
+  expect(await pick(1)).toMatchObject({examples:2,sft:0,dpoRejected:2,skipped:{other_version:1}});
+  expect(await exportTraces({...args,out:join(args.root,'limit'),slice:{maxSystemChars:5}}))
+    .toMatchObject({examples:0,skipped:{long_system:4}});
+  await expect(exportTraces({...args,out:join(args.root,'bad'),slice:{toolSchemaSha256:'none'}})).rejects.toThrow('filter');
+});
+it('requires identical receipt contents when joining an end turn',async()=>{
+  const args=setup();
+  example(args.runs,undefined,'stale-receipt');
+  expect((await exportTraces(args)).sft).toBe(0);
+});
+it('protects nested session material, password commands and non-English labels', () => {
+  const r=redactor();
+  expect(r.text('管理端PIN码为 422332，控制台的PIN是SAFEhidden。 /login confidential'))
+    .not.toMatch(/422332|hidden|confidential/);
+  const value=JSON.stringify({tags:[{session_id:'secretA',adminToken:'secretB',consolePin:2123}]});
+  expect(r.payload(value)).not.toMatch(/secretA|secretB|2123/);
 });
