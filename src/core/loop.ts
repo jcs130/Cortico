@@ -89,6 +89,7 @@ import {
   toolFailed,
   toolFailedBadReturn,
 } from './markers.ts';
+import { compactUnknownCalls } from './rejected-tool-history.ts';
 import { fixPairing, rebuildTail } from './truncate.ts';
 
 import { estimateTokens, nowIso, prefixFingerprint, renderEventLines } from './util.ts';
@@ -794,7 +795,8 @@ export class MainLoop {
    * 继承快照的 fork 保留相同的请求前缀；开头为空时仅复制原上下文。
    */
   outboundMessages(): ContextRecord[] {
-    let stored = this.d.session.records;
+    let stored = compactUnknownCalls(this.d.session.records,
+      [...this.toolDefs,...this.deferredToolDefs].map(t=>t.name));
     if (this.guidance?.isReservedAssistantProse) {
       const seen = new Set<string>(), repeated = new Set<string>();
       const notices = new Map<ContextRecord, string>();
@@ -1479,6 +1481,7 @@ export class MainLoop {
     const polls = new Map<string, number>();
     const readCounts = new Map<string, number>();
     const pendingJobs = new Set<string>();
+    const unknownNames = new Map<string,number>();
     let remindRead = false;
     let unchangedReadBurst = 0;
     let unchangedReadTotal = 0;
@@ -1530,13 +1533,7 @@ export class MainLoop {
         const carry = this.guidance?.carry();
         if (carry) outbound.push(message('developer', carry, { ephemeral: true }));
       }
-      for (const world of this.d.worlds.visible()) {
-        if (!world.requestState) continue;
-        try {
-          const hint = world.requestState();
-          if (hint) outbound.push(message('developer', hint, { ephemeral: true }));
-        } catch (err) { log.warn('World 状态读取失败', { id: world.id, err }); }
-      }
+      if (pollEpoch !== this.deliveryEpoch) unknownNames.clear();
       if (pollEpoch !== this.deliveryEpoch || repairContext) {
         streak = undefined;
         unchangedReadBurst = 0;
@@ -1586,6 +1583,13 @@ export class MainLoop {
       if (repairContext) {
         outbound.push(repairContext);
         repairContext = undefined;
+      }
+      for (const world of this.d.worlds.visible()) {
+        if (!world.requestState) continue;
+        try {
+          const hint = world.requestState();
+          if (hint) outbound.push(message('developer', hint, { ephemeral: true }));
+        } catch (err) { log.warn('World 状态读取失败', { id: world.id, err }); }
       }
       const ctx: ToolCallContext = {
         role: decl.id, decisionModel: spec.model,
@@ -2041,7 +2045,10 @@ export class MainLoop {
         let out: ToolOutcome;
         if (!def) {
           const available = schemas.filter(s => s.name !== rotateRead).map(s => s.name);
-          out = { text: unknownToolReceipt(call.name, available), failed: true, trace: { outcomeKind: 'fail_schema' } };
+          const count = (unknownNames.get(call.name) ?? 0) + 1;
+          unknownNames.set(call.name,count);
+          if (count >= 2) terminalCount++;
+          out = { text: unknownToolReceipt(call.name, available, schemas), failed: true, trace: { outcomeKind: 'fail_schema' } };
           withAnchors({ call: call.call_id }, () => recordToolCall(this.d.toolLog, decl.id, call.name, null, Date.now(), out));
         } else {
           const args = parseToolArgs(call.arguments);
@@ -2112,7 +2119,9 @@ export class MainLoop {
         if (out.text.length > LARGE_RESULT_WARN_CHARS) {
           log.warn('工具回执过长,体积归 World 管', { tool: call.name, chars: out.text.length, limit: LARGE_RESULT_WARN_CHARS });
         }
-        results.push(this.toolResult(call.call_id, out));
+        const receipt = this.toolResult(call.call_id, out);
+        if (!def) receipt.context.unknownTool = true;
+        results.push(receipt);
       }
       // Do not strand a legitimate action mixed with a final refusal. A batch
       // of pure no-ops yields only after preserving every original call ID.

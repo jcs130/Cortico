@@ -14,6 +14,8 @@ export interface ContextMeta {
   ephemeral?: true;
   /** A Persona's one-request response to a rejected tool generation. */
   toolGenerationRepair?: true;
+  /** Recorded only at non-dispatch, never inferred from a tool’s own status. */
+  unknownTool?: true;
   /** 合成开头的项:不写入 session,交接时不进保留内容。 */
   head?: true;
   frame?: { events: FrameEventRef[] };

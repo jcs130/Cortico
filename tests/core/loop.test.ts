@@ -3784,6 +3784,30 @@ describe('MainLoop 工具调用流水', () => {
     s.tmp.cleanup();
   });
 
+  it('ends repeated unknown dispatches without consuming the next wake or losing the audit trail', async () => {
+    rig = makeRig();
+    rig.start();
+    await until(() => rig.loop.getStatus().batchesHandled >= 1);
+    rig.llm.script(
+      toolReply([{ name:'app_send', id:'bad1' }]),
+      toolReply([{ name:'app_send', id:'bad2' }]),
+      toolReply([{ name:'app_send', id:'bad3' }]),
+      textReply('done'),
+    );
+    rig.pushEvent('一');
+    await until(() => rig.loop.getStatus().batchesHandled >= 2);
+    expect(rig.loop.getStatus().roundsLastBatch).toBe(2);
+    const outputs = (rows: readonly {item:{type?:string|null;call_id?:string|null}}[]) =>
+      rows.filter(x=>x.item.type==='function_call_output' && x.item.call_id?.startsWith('bad')).map(x=>x.item.call_id);
+    expect(outputs(rig.session.records)).toEqual(['bad1','bad2']);
+    expect(outputs(rig.loop.outboundMessages())).toEqual(['bad2']);
+    rig.pushEvent('二');
+    await until(() => rig.loop.getStatus().batchesHandled >= 3);
+    expect(rig.loop.getStatus().roundsLastBatch).toBe(2);
+    expect(outputs(rig.session.records)).toEqual(['bad1','bad2','bad3']);
+    assertPairing(rig.session.messages);
+  });
+
   it('an invented prefix gets the visible spelling without dispatching the real tool', async () => {
     const s = sink();
     rig = makeRig({ toolLog: s.log });
