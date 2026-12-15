@@ -98,6 +98,7 @@ export interface Evidence {
   kind: string;
   taskId?: string;
   terminalStatus?: string;
+  skill?: string;
   milestone?: boolean | null;
   operationId?: string;
   decisionId?: string;

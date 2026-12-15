@@ -37,16 +37,17 @@ function example(runs: string, id = 'r-20260101-000000-cafe', mode = 'done') {
   ];
   const state = { type: 'message', role: 'developer', content: '[STATE] idle' };
   let number = 0;
-  function step(name: string, kind: string, submitted = false) {
+  function step(name: string, kind: string, submitted = false, seconds = 0, extra?: object) {
     number++;
     const cid = 'call' + number, resp = 'response' + number;
     const feedback = { type: 'function_call_output', call_id: cid, output: 'receipt full ' + cid + ' *'.repeat(400) };
     const text = { type: 'message', role: 'assistant', phase: 'commentary', content: 'One step' };
-    const args = { what: 'hello' };
+    const args = extra ?? { what: 'hello' };
     const call = { type: 'function_call', name, arguments: JSON.stringify(args), call_id: cid };
     trace.prepare({ model: 'sample', input: [...input, state], tools, reasoning: { effort: 'none' } } as Request, [world])!(
       { responseId: resp, model: 'sample', status: 'completed', inputTokens: 1000 });
-    const entry = { seq: number, ts: new Date().toISOString(), run: id, call: cid, tool: name, role: 'main', resp,
+    const entry = { seq: number, ts: new Date(Date.UTC(2026,0,1,0,0,seconds)).toISOString(), run: id,
+      ...(kind === 'fail_cooldown' && {code:'write_throttled'}), call: cid, tool: name, role: 'main', resp,
       mod: world.id, args, outcomeKind: kind, failed: kind.startsWith('fail') || undefined, durMs: 5,
       redundantPoll: kind === 'ok_reused' ? true : undefined,
       ...(submitted && {submitted:true, taskId:'test:1', decisionId:'decision'}),
@@ -68,6 +69,13 @@ function example(runs: string, id = 'r-20260101-000000-cafe', mode = 'done') {
   step('end_turn', 'ok');
   step('query', 'fail_busy');
   step('query', 'ok_reused');
+  if (mode === 'denials') {
+    step('query', 'fail_busy', false, 299);
+    step('query', 'fail_busy', false, 300);
+    step('query', 'fail_cooldown', false, 301, {action:'post', message:'one'});
+    step('query', 'fail_cooldown', false, 302, {action:'post', message:'two'});
+    step('query', 'fail_cooldown', false, 302, {action:'update', message:'two'});
+  }
   return dir;
 }
 
@@ -167,4 +175,38 @@ it('protects nested session material, password commands and non-English labels',
     .not.toMatch(/422332|hidden|confidential/);
   const value=JSON.stringify({tags:[{session_id:'secretA',adminToken:'secretB',consolePin:2123}]});
   expect(r.payload(value)).not.toMatch(/secretA|secretB|2123/);
+});
+
+it('strict turn verification needs a unique matching end acknowledgement on the main session', async () => {
+  const args = setup();
+  const dir = example(args.runs), run = 'r-20260101-000000-cafe';
+  const ack = { event:'round', run, round: 2, sess: 'main', resp:'response2', data: { outcome:'ended' } };
+  const at = (n: number) => exportTraces({...args, out: args.out+n, curation: { strictTurns:true }});
+  const log = (...entries: object[]) => writeFileSync(join(dir, 'log.jsonl'), entries.map(x => JSON.stringify(x)).join('\n'));
+  const omitted = { sft:0, dpoRejected:2, skipped:{unconfirmed_end:1} };
+  expect(await at(0)).toMatchObject(omitted);
+  const calls = join(dir, 'toolcalls.jsonl');
+  writeFileSync(calls, read(calls).trim().split('\n').map((s,i) => JSON.stringify({...JSON.parse(s), round:i+1})).join('\n'));
+  log({...ack, data:{outcome:'hard-cap'}});
+  expect(await at(1)).toMatchObject(omitted);
+  log({...ack, round:1}, {...ack, sess:'different'}, {...ack, run:'other'});
+  expect(await at(2)).toMatchObject(omitted);
+  log(ack,ack);
+  expect(await at(3)).toMatchObject(omitted);
+  log(ack);
+  expect(await at(4)).toMatchObject({sft:1,dpoRejected:2, sftBySkill:{act:1}});
+});
+
+it('caps repeated negative decisions only within the selected time, run and menu, without shifting the anchor', async () => {
+  const args=setup();
+  example(args.runs,'r-20260101-000000-cafe','denials');
+  example(args.runs,'r-20260101-000100-cafe','denials');
+  const base = await exportTraces(args);
+  expect(base.dpoRejected).toBe(14);
+  const curated = await exportTraces({ ...args,out:args.out+'-curated',curation:{dedupRejectionsSeconds:300} });
+  expect(curated).toMatchObject({sft:2,dpoRejected:10,skipped:{repeated_rejection:4},
+    byReason:{fail_busy:4,redundant_poll:2,fail_cooldown:4}});
+  for (const n of [NaN, -1, 1.5, 3601]) {
+    await expect(exportTraces({...args,curation:{dedupRejectionsSeconds:n}})).rejects.toThrow(/dedup seconds/);
+  }
 });
