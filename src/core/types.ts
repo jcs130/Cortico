@@ -230,6 +230,8 @@ export interface EventDescribe {
 }
 
 export interface ToolCallContext {
+  /** Model identifier of the current model request. Omitted for operator and local calls. */
+  decisionModel?: string;
   /** Persona 定义的 session id；Core 仅用于查询、用量统计和日志关联。 */
   role: string;
   log: Logger;
@@ -259,6 +261,8 @@ export interface ToolCallContext {
  * 附件随回执保存，句柄由 Core 分配，文本说明附在正文后。
  */
 export interface ToolOutcome {
+  /** Producer-owned labels for local diagnostics. Never rendered as model input. */
+  trace?: ToolTrace;
   /**
    * Optional advisory for a repeatable status read of autonomous work.
    * Only set when a later event will report completion or blockage. Key must
@@ -984,7 +988,34 @@ export interface WorldHandoffState {
   pending: string[];
 }
 
+export type OutcomeKind = 'ok' | 'ok_reused' | 'ok_repeat_warn' | 'fail_schema' | 'fail_cooldown'
+  | 'fail_busy' | 'fail_duplicate' | 'fail_precondition' | 'fail_auth_guard' | 'fail_exec';
+
+export interface ToolTrace {
+  outcomeKind?: OutcomeKind;
+  /** Mark only the original admission. Polls and cancellation requests must omit this flag. */
+  submitted?: true;
+  taskId?: string;
+  operationId?: string;
+  decisionId?: string;
+  skill?: string;
+  code?: string;
+  /** A read of the state just returned by the preceding submission. */
+  redundantPoll?: true;
+}
+
+export interface WorldTraceIdentity {
+  worldReleaseVersion: string;
+  serverScope: string | null;
+}
+
 export interface World {
+  /** Cached, non-secret identities. Scope changes whenever data may no longer be shared. */
+  traceIdentity?(): WorldTraceIdentity | null;
+  /** A short, synchronous request suffix. Not saved into the session. */
+  requestState?(): string | null;
+  /** Only new external events from this World. Null suppresses a view, never the original event. */
+  projectEventBatch?(events: readonly EventEnvelope[]): ReadonlyMap<number, string | null>;
   /** Bounded synchronous state from the current world only. A null scope disables history reuse. */
   handoffState?(): WorldHandoffState;
   id: string;

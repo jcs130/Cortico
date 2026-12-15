@@ -1,0 +1,122 @@
+import { afterEach, expect, it } from 'vitest';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { exportTraces } from '../../scripts/export-training-traces.ts';
+import { checkExample, type Example } from '../../scripts/training/messages.ts';
+import { redactor } from '../../scripts/training/redaction.ts';
+import { RunTrace } from '../../src/core/run-trace.ts';
+import { writeRunJson } from '../../src/core/run.ts';
+import type { World, EventEnvelope } from '../../src/core/types.ts';
+import type { ToolCallEntry } from '../../src/core/tool-log.ts';
+import type { Request } from '../../src/protocol/open-responses/index.ts';
+
+const temps: string[] = [];
+afterEach(() => { for (const dir of temps.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+const read = (file: string) => readFileSync(file, 'utf8');
+function setup() {
+  const root = mkdtempSync(join(tmpdir(), 'train-export-'));
+  temps.push(root);
+  return { root, runs: join(root, 'runs'), out: join(root, 'out'),
+    from: '2026-01-01', to: '2026-01-02', deny: ['hiddenName'] };
+}
+function example(runs: string, id = 'r-20260101-000000-cafe', mode = 'done') {
+  const dir = join(runs, id);
+  mkdirSync(dir, { recursive: true });
+  const run = { id, dir, runsDir: runs, startedAt: new Date().toISOString(), previousRun: null };
+  writeRunJson(run, { bot: 'test' });
+  const trace = new RunTrace(run, err => { throw Error(err); });
+  const world = { id: 'sample', traceIdentity: () => ({ worldReleaseVersion: 'v1', serverScope: 'local' }) } as World;
+  const append = (file: string, row: object) => appendFileSync(join(dir, file), JSON.stringify({run: id, ...row}) + '\n');
+  const tools = ['act', 'query', 'end_turn'].map(name => ({ type: 'function', name,
+    parameters: { type: 'object', properties: { what: { type: 'string' } } }, description: 'sample' }));
+  const input: object[] = [
+    { type: 'message', role: 'system', content: 'prefix PIN: 041258\nCookie: sid=private; more=123\nTest' },
+    { type: 'function_call', name: 'external_event_frame', arguments: '{}', call_id: 'e1' },
+    { type: 'function_call_output', output: 'hiddenName\nBearer tokentest123\n192.168.1.6:80', call_id: 'e1' },
+  ];
+  const state = { type: 'message', role: 'developer', content: '[STATE] idle' };
+  let number = 0;
+  function step(name: string, kind: string, submitted = false) {
+    number++;
+    const cid = 'call' + number, resp = 'response' + number;
+    const feedback = { type: 'function_call_output', call_id: cid, output: 'receipt full ' + cid + ' *'.repeat(400) };
+    const text = { type: 'message', role: 'assistant', phase: 'commentary', content: 'One step' };
+    const args = { what: 'hello' };
+    const call = { type: 'function_call', name, arguments: JSON.stringify(args), call_id: cid };
+    trace.prepare({ model: 'sample', input: [...input, state], tools, reasoning: { effort: 'none' } } as Request, [world])!(
+      { responseId: resp, model: 'sample', status: 'completed', inputTokens: 1000 });
+    const entry = { seq: number, ts: new Date().toISOString(), run: id, call: cid, tool: name, role: 'main', resp,
+      mod: world.id, args, outcomeKind: kind, failed: kind.startsWith('fail') || undefined, durMs: 5,
+      redundantPoll: kind === 'ok_reused' ? true : undefined,
+      ...(submitted && {submitted:true, taskId:'test:1', decisionId:'decision'}),
+      chars: feedback.output.length, receipt: 'cut' } as ToolCallEntry;
+    trace.onTool(entry);
+    append('toolcalls.jsonl', entry);
+    for (const item of [text, call, feedback]) append('transcript.jsonl', {kind:'item', sess:'main', item,
+      ...(item !== feedback && {context: {responseId:resp, responseStatus:'completed'}})});
+    input.push(text, call, feedback);
+  }
+  if (mode !== 'pending') trace.onEvent('sample', {
+    origin:'external', ts: new Date().toISOString(), type:'sample.task', cursor:5, source:'sample', text:'result',
+    meta:{taskOutcome:{taskId:'test:1', terminalStatus:mode === 'blocked' ? 'blocked' : 'done', durationMs:4}},
+  } as EventEnvelope);
+  step('act', 'ok', true);
+  if (mode === 'interruption') input.push({ type:'message', role:'user', content:'new data' });
+  step('end_turn', 'ok');
+  step('query', 'fail_busy');
+  step('query', 'ok_reused');
+  return dir;
+}
+
+it('exports complete tool receipts, context and commentary without label leakage or credentials', async () => {
+  const args = setup();
+  const dir = example(args.runs);
+  const result = await exportTraces(args);
+  expect(result).toMatchObject({sft:1, dpoRejected:2, meanInputTokens:1000, byReason:{fail_busy:1,redundant_poll:1}});
+  const examples: Example[] = Object.keys(result.files).flatMap(name => {
+    const text = read(join(args.out, name));
+    expect(text).not.toMatch(/hiddenName|private|041258|more=123|tokentest123|192\.168/);
+    return text.trim() ? text.trim().split('\n').map(s => JSON.parse(s)) : [];
+  });
+  expect(new Set(examples.map(e => e.split)).size).toBe(1);
+  for (const s of examples) checkExample(s);
+  const positive = examples.find(e => e.kind === 'sft')!;
+  expect(positive.messages[positive.targetStart]).toMatchObject({role:'assistant', phase:'commentary', content:'One step'});
+  expect(positive.messages.at(-1)?.content?.length).toBeGreaterThan(600);
+  expect(positive.tools.map(t => t.function.name)).toEqual(['act','query','end_turn']);
+  expect(positive.evidence[0]).toMatchObject({id:'call1', taskId:'test:1', decisionId:'decision', terminalStatus:'done'});
+  const negative = examples.find(e => e.label === 'fail_busy')!;
+  expect(JSON.stringify(negative.messages)).not.toMatch(/call3|call4/);
+  expect(negative.receipts?.[0].content).toContain('receipt full call3');
+  expect(read(join(dir, 'request-context.jsonl'))).toContain('041258');
+  expect((await exportTraces({...args, out:join(args.root, 'again')})).files).toEqual(result.files);
+  await expect(exportTraces(args)).rejects.toThrow('empty');
+  await expect(exportTraces({...args, out:join(dir, 'not-safe')})).rejects.toThrow('outside');
+});
+it.each(['blocked','pending','interruption'])('rejects an unverified or interrupted positive (%s)', async mode => {
+  const args = setup();
+  example(args.runs, undefined, mode);
+  expect((await exportTraces(args)).sft).toBe(0);
+});
+it('quarantines stale, forged and incomplete request contexts', async () => {
+  const args = setup();
+  const a = example(args.runs);
+  const b = example(args.runs, 'r-20260101-000000-beef');
+  const c = example(args.runs, 'r-20260102-000000-beef');
+  const header = JSON.parse(read(join(a, 'run.json')));
+  writeFileSync(join(a, header.toolSchemaPath), '[]');
+  writeFileSync(join(b, 'run.json'), '{}');
+  const log = join(c, 'request-context.jsonl');
+  writeFileSync(log, read(log).replace('prefix PIN', 'forged PIN') + '{"incomplete');
+  expect(await exportTraces(args)).toMatchObject({examples:0, skipped:{
+    bad_run_fingerprint:1, unversioned_or_provisional:1, input_hash:1, broken_line:1,
+  }});
+});
+it('redacts nested JSON arguments while keeping names and literal strings parseable', () => {
+  const r = redactor();
+  const clean = r.args(JSON.stringify({ token:'secret', nested:[{ api_key:'other', note:'PIN为123456' }], label:'ok' }));
+  expect(JSON.parse(clean)).toMatchObject({token:'[redacted]', label:'ok'});
+  expect(clean).not.toMatch(/secret|other|123456/);
+  expect(r.text('Cookie: a=one; b=two\nAuthorization: Bearer keykeykey\nhttps://u:pw@host')).not.toMatch(/one|two|keykey|u:pw/);
+});

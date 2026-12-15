@@ -27,6 +27,7 @@
     "check:extension": "tsx scripts/extension-check.ts",
     "describe:extension": "tsx scripts/extension-describe.ts",
     "logq": "tsx scripts/logq.ts",
+    "export-training-traces": "tsx scripts/export-training-traces.ts",
     "dev:webui": "tsx scripts/dev-webui.ts",
     "bots": "tsx src/launcher.ts --list"
   },

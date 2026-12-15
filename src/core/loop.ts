@@ -63,6 +63,8 @@ import {
   type PartitionedTools,
   type ResolvedDisclosureScene,
 } from './tool-disclosure.ts';
+import { eventView } from './event-view.ts';
+import type { RunTrace } from './run-trace.ts';
 import { recordToolCall, type ToolCallLog } from './tool-log.ts';
 import type { Transcript } from './transcript.ts';
 import { setAnchors, withAnchors } from './log-context.ts';
@@ -154,6 +156,7 @@ export interface MainLoopDeps {
   tracker?: SessionTracker;
   /** 模型工具调用流水(可选;不接则不落盘) */
   toolLog?: ToolCallLog;
+  trace?: RunTrace;
   /** 主 session 的只追加副本;交接、清空、前缀重载在这里留边界记录 */
   transcript?: Transcript;
   /** 同一批内模型失败后重新请求的预算，缺省使用 DEFAULT_RESUBMIT。 */
@@ -971,7 +974,9 @@ export class MainLoop {
     const internals: EventEnvelope[] = [];
     const ephemeralInternals: EventEnvelope[] = [];
     let ephemeralCount = 0;
-    for (const e of delivered) {
+    const projected = eventView(delivered, this.d.worlds.visible(),
+      (id, err) => this.d.log.warn('World 事件保留原文', { id, err }));
+    for (const e of projected) {
       if (e.origin === 'internal') {
         if (e.ephemeral && e.meta?.standaloneEphemeral === true) ephemeralInternals.push(e);
         else {
@@ -1006,7 +1011,7 @@ export class MainLoop {
         { ephemeral: true, ...(blobs.length > 0 ? { blobs } : {}) }));
     }
     const worldIds = new Set(this.d.worlds.all().map((world) => world.id));
-    this.noteInput(session.records.slice(appendedFrom), delivered.map((e) => ({ source: worldIds.has(e.source) ? e.source : null, text: e.text })));
+    this.noteInput(session.records.slice(appendedFrom), projected.map((e) => ({ source: worldIds.has(e.source) ? e.source : null, text: e.text })));
     this.noteHandled(delivered, generation);
     this.notifySettled(delivered, 'delivered');
     const changed = lines.length > 0 || events.length > 0 || ephemeralInternals.length > 0;
@@ -1355,6 +1360,12 @@ export class MainLoop {
       await this.bootstrap(generation);
       if (!this.active(generation)) return;
 
+      if (this.d.trace) {
+        try {
+          this.d.trace.bootstrap(responseRequest(this.d.spec(), this.outboundMessages(), this.getToolSchemas()), this.d.worlds.visible());
+        } catch (err) { log.warn('初始轨迹暂不可用', { err }); }
+      }
+
       const stopSignal = new Promise<'stop'>((resolve) => {
         this.stopFn = () => resolve('stop');
       });
@@ -1519,6 +1530,13 @@ export class MainLoop {
         const carry = this.guidance?.carry();
         if (carry) outbound.push(message('developer', carry, { ephemeral: true }));
       }
+      for (const world of this.d.worlds.visible()) {
+        if (!world.requestState) continue;
+        try {
+          const hint = world.requestState();
+          if (hint) outbound.push(message('developer', hint, { ephemeral: true }));
+        } catch (err) { log.warn('World 状态读取失败', { id: world.id, err }); }
+      }
       if (pollEpoch !== this.deliveryEpoch || repairContext) {
         streak = undefined;
         unchangedReadBurst = 0;
@@ -1570,7 +1588,7 @@ export class MainLoop {
         repairContext = undefined;
       }
       const ctx: ToolCallContext = {
-        role: decl.id,
+        role: decl.id, decisionModel: spec.model,
         log,
         round: roundNo,
         // interruptible 工具在 runToolHandler 里再合并本轮的 interrupt 信号。
@@ -1667,6 +1685,7 @@ export class MainLoop {
           // explicitly remain silent without taking any external action.
           if (repairingTextOnly && silentExit && endingTools.has(silentExit)
             && request.tools?.some(tool => tool.name === silentExit)) request.tool_choice = 'required';
+          const record = this.d.trace?.prepare(request, this.d.worlds.visible());
           res = await llm.respond(request, {
             context: outbound, nativeSpec: spec, onEvent,
             ...(persona.onToolGenerationRejected ? { toolGenerationRecovery: true } : {}),
@@ -1674,6 +1693,9 @@ export class MainLoop {
             sessionId: this.mainTrack?.id,
             signal: flight.controller.signal,
           });
+          ctx.decisionModel = res.origin.model || spec.model;
+          record?.({ responseId: res.response.id, status: res.response.status ?? 'unknown',
+            model: res.origin.model, inputTokens: res.attempts.at(-1)?.meters.input });
         } finally {
           llmMs = Date.now() - llmStart;
         }
@@ -2018,7 +2040,7 @@ export class MainLoop {
 
         let out: ToolOutcome;
         if (!def) {
-          out = { text: UNKNOWN_TOOL };
+          out = { text: UNKNOWN_TOOL, failed: true, trace: { outcomeKind: 'fail_schema' } };
           withAnchors({ call: call.call_id }, () => recordToolCall(this.d.toolLog, decl.id, call.name, null, Date.now(), out));
         } else {
           const args = parseToolArgs(call.arguments);
@@ -2028,7 +2050,7 @@ export class MainLoop {
             if (!this.active(generation)) return;
           } else {
             if (args === null) {
-              out = { text: TOOL_FAILED_BAD_ARGS, failed: true };
+              out = { text: TOOL_FAILED_BAD_ARGS, failed: true, trace: { outcomeKind: 'fail_schema' } };
               withAnchors({ call: call.call_id }, () =>
                 recordToolCall(this.d.toolLog, decl.id, def.name, null, Date.now(), out, this.worldToolOwners.get(def.name)));
               results.push(functionResult(call.call_id, out.text));

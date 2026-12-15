@@ -38,6 +38,7 @@ import { LogBlobStore, blobScheme, mimeOfHandle, withBlobLines } from './blobs.t
 import { TimerStore } from './timers.ts';
 import { SessionTracker, type SessionHandle } from './sessions.ts';
 import { UsageLog } from './usage-log.ts';
+import { RunTrace } from './run-trace.ts';
 import { ToolCallLog } from './tool-log.ts';
 import { Transcript } from './transcript.ts';
 import { openRun, writeRunJson, type RunInfo } from './run.ts';
@@ -106,6 +107,7 @@ export class Core<C extends CoreConfig = CoreConfig> {
   readonly usageLog: UsageLog;
   /** 主循环每次模型工具调用的持久化流水(工具名/原始参数/耗时/回执) */
   readonly toolLog: ToolCallLog;
+  private readonly trace: RunTrace;
   /** Persona注册的 session 声明;core 只按 id 查表,不对值分支 */
   readonly sessionDecls = new Map<string, SessionDecl>();
   /** 挂载表。与装配层共用同一个数组:运行中挂载/卸载就地增删。 */
@@ -178,7 +180,10 @@ export class Core<C extends CoreConfig = CoreConfig> {
     this.timers = new TimerStore(dataDir, this.log.child('timer'));
 
     this.usageLog = new UsageLog(join(dataDir, 'usage.jsonl'), message => this.log.error(message));
-    this.toolLog = new ToolCallLog(join(this.run.dir, 'toolcalls.jsonl'), { timezone: cfg.timezone, run: this.run.id });
+    this.trace = new RunTrace(this.run, err => this.log.warn('运行轨迹写入失败', { err }));
+    this.toolLog = new ToolCallLog(join(this.run.dir, 'toolcalls.jsonl'), {
+      timezone: cfg.timezone, run: this.run.id, onEntry: entry => this.trace.onTool(entry),
+    });
     this.sessions = new SessionTracker(cfg.timezone, (rec) => {
       const { round } = currentAnchors();
       this.usageLog.append({ ...rec, run: this.run.id, ...(round !== undefined ? { round } : {}) });
@@ -217,6 +222,7 @@ export class Core<C extends CoreConfig = CoreConfig> {
       log: this.log.child('loop'),
       tracker: this.sessions,
       toolLog: this.toolLog,
+      trace: this.trace,
       transcript: this.transcript,
     });
     this.bus.setPreemptHandler((trigger) => {
@@ -534,6 +540,7 @@ export class Core<C extends CoreConfig = CoreConfig> {
           origin: e.origin ?? 'external',
           contextDelivery: deliver ? 'deliver' : 'archive-only',
         });
+        this.trace.onEvent(mod.id, envelope);
         // 隐藏 World 的事件仍归档，不投递。
         if (deliver) {
           this.bus.push({ event: envelope }, { trigger: opts?.trigger });
