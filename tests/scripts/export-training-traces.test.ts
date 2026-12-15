@@ -37,11 +37,13 @@ function example(runs: string, id = 'r-20260101-000000-cafe', mode = 'done') {
     { type: 'function_call_output', output: 'hiddenName\nBearer tokentest123\n192.168.1.6:80', call_id: 'e1' },
   ];
   if (mode === 'unknown') Object.assign(input.at(-1)!, {output:'[unknown tool] previous'});
-  const state = { type: 'message', role: 'developer', content: '[STATE] idle' };
+  // A resumed session can keep only the external event while all inputs and target IDs differ.
+  const resumed = mode === 'only-history-shared';
+  const state = { type: 'message', role: 'developer', content: resumed ? '[STATE] updated' : '[STATE] idle' };
   let number = 0;
   function step(name: string, kind: string, submitted = false, seconds = 0, extra?: object) {
     number++;
-    const cid = 'call' + number, resp = 'response' + number;
+    const cid = (resumed ? 'fresh' : 'call') + number, resp = 'response' + number;
     const feedback = { type: 'function_call_output', call_id: cid, output: 'receipt full ' + cid + ' *'.repeat(400) };
     const text = { type: 'message', role: 'assistant', phase: 'commentary', content: 'One step' };
     const args = extra ?? { what: 'hello' };
@@ -231,4 +233,24 @@ it('omits invalid history and over-budget turns without changing their neighbour
   });
   expect(await exportTraces({...args, out:args.out+'-default'})).toMatchObject({sft:2,dpoRejected:4});
   await expect(exportTraces({...args, curation:{maxInputTokens:0}})).rejects.toThrow(/positive max input/);
+});
+
+it('excludes carried history between differently partitioned runs in one pinned export', async () => {
+  const args = setup();
+  const a = example(args.runs, 'r-20260101-000000-cafe'); // train
+  const b = example(args.runs, 'r-20260101-000008-cafe', 'only-history-shared'); // val, only e1 persists
+  const runPins = [a,b].map(dir=>{
+    const {run,systemPromptSha256,toolSchemaSha256} = JSON.parse(read(join(dir,'run.json')));
+    return {run,systemPromptSha256,toolSchemaSha256};
+  });
+  const batch = await exportTraces({...args, runPins:runPins.slice().reverse()});
+  expect(batch).toMatchObject({sft:1,dpoRejected:2,skipped:{cross_split_context:3},runPins});
+  expect(Object.keys(batch.byRun)).toEqual([runPins[0].run]);
+  const only = await exportTraces({...args,out:args.out+'-val',runPins:[runPins[1]]});
+  expect(only.byRun[runPins[1].run]).toEqual({split:'val',examples:3});
+  const bad={...args,out:args.out+'-bad'};
+  await expect(exportTraces({...bad,runPins:[runPins[0],runPins[0]]})).rejects.toThrow(/multiple pins/);
+  await expect(exportTraces({...bad,runPins,slice:{run:runPins[0].run}})).rejects.toThrow(/conflict/);
+  await expect(exportTraces({...bad,runPins:[{...runPins[0],run:'r-20260102-000001-cafe'}]})).rejects.toThrow(/missing/);
+  await expect(exportTraces({...bad,runPins:[{...runPins[0],toolSchemaSha256:'wrong'}]})).rejects.toThrow(/filter/);
 });
