@@ -102,6 +102,10 @@ export interface Evidence {
   operationId?: string;
   decisionId?: string;
 }
+export function verifiedProgress(e: Evidence): boolean {
+  return e.terminalStatus === 'done' || (e.terminalStatus === 'partial' && e.milestone === true);
+}
+
 export interface Example {
   version: 1;
   runId: string;
@@ -142,7 +146,7 @@ export function checkExample(row: Example): void {
   if (row.kind === 'sft') {
     const work = row.evidence.slice(0, -1);
     if (!work.length || work.length > 3 || row.label !== 'verified_end_turn' || work.some(e =>
-      !e.taskId || e.tool === 'end_turn' || (e.terminalStatus !== 'done' && e.milestone !== true)) ||
+      !e.taskId || e.tool === 'end_turn' || !verifiedProgress(e)) ||
       row.evidence.some(e => e.kind !== 'ok') || row.evidence.at(-1)?.tool !== 'end_turn' ||
       row.rejected || row.receipts) throw Error('invalid positive');
   } else if (row.messages.length !== row.targetStart || !row.rejected?.every(m => m.role === 'assistant') ||

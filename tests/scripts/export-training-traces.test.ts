@@ -98,6 +98,15 @@ it('exports complete tool receipts, context and commentary without label leakage
   forged.messages.splice(forged.targetStart+2, 0, {role:'tool',content:'x',tool_call_id:'callExtra'});
   forged.evidence.splice(1,0,{...forged.evidence[0], id:'callExtra', taskId:'test:2',terminalStatus:'blocked'});
   expect(() => checkExample(forged)).toThrow('positive');
+  const measured = structuredClone(positive);
+  const evidence = measured.evidence[0];
+  for (const terminal of [undefined, 'blocked', 'failed', 'cancelled', 'unknown', 'partial']) {
+    evidence.terminalStatus = terminal;
+    evidence.milestone = terminal !== 'partial';
+    expect(() => checkExample(measured)).toThrow('positive');
+  }
+  evidence.milestone = true;
+  expect(() => checkExample(measured)).not.toThrow();
   expect(read(join(dir, 'request-context.jsonl'))).toContain('041258');
   expect((await exportTraces({...args, out:join(args.root, 'again')})).files).toEqual(result.files);
   await expect(exportTraces(args)).rejects.toThrow('empty');
