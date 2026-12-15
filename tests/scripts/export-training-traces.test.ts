@@ -29,12 +29,14 @@ function example(runs: string, id = 'r-20260101-000000-cafe', mode = 'done') {
   const world = { id: 'sample', traceIdentity: () => ({ worldReleaseVersion: 'v1', serverScope: 'local' }) } as World;
   const append = (file: string, row: object) => appendFileSync(join(dir, file), JSON.stringify({run: id, ...row}) + '\n');
   const tools = ['act', 'query', 'end_turn'].map(name => ({ type: 'function', name,
-    parameters: { type: 'object', properties: { what: { type: 'string' } } }, description: 'sample' }));
+    parameters: { type: 'object', properties: { what: { type: mode === 'invalid-schema' ? 'unsupported' : 'string' } },
+      ...((mode === 'missing-' + name || mode === 'missing-all') && {required: ['missing']}) }, description: 'sample' }));
   const input: object[] = [
     { type: 'message', role: 'system', content: 'prefix PIN: 041258\nCookie: sid=private; more=123\nTest' },
     { type: 'function_call', name: 'external_event_frame', arguments: '{}', call_id: 'e1' },
     { type: 'function_call_output', output: 'hiddenName\nBearer tokentest123\n192.168.1.6:80', call_id: 'e1' },
   ];
+  if (mode === 'unknown') Object.assign(input.at(-1)!, {output:'[unknown tool] previous'});
   const state = { type: 'message', role: 'developer', content: '[STATE] idle' };
   let number = 0;
   function step(name: string, kind: string, submitted = false, seconds = 0, extra?: object) {
@@ -45,7 +47,7 @@ function example(runs: string, id = 'r-20260101-000000-cafe', mode = 'done') {
     const args = extra ?? { what: 'hello' };
     const call = { type: 'function_call', name, arguments: JSON.stringify(args), call_id: cid };
     trace.prepare({ model: 'sample', input: [...input, state], tools, reasoning: { effort: 'none' } } as Request, [world])!(
-      { responseId: resp, model: 'sample', status: 'completed', inputTokens: 1000 });
+      { responseId: resp, model: 'sample', status: 'completed', inputTokens: mode === 'long-end' && name === 'end_turn' ? 1001 : 1000 });
     const entry = { seq: number, ts: new Date(Date.UTC(2026,0,1,0,0,seconds)).toISOString(), run: id,
       ...(kind === 'fail_cooldown' && {code:'write_throttled'}), call: cid, tool: name, role: 'main', resp,
       mod: world.id, args, outcomeKind: kind, failed: kind.startsWith('fail') || undefined, durMs: 5,
@@ -209,4 +211,24 @@ it('caps repeated negative decisions only within the selected time, run and menu
   for (const n of [NaN, -1, 1.5, 3601]) {
     await expect(exportTraces({...args,curation:{dedupRejectionsSeconds:n}})).rejects.toThrow(/dedup seconds/);
   }
+});
+
+it('checks positive targets against their recorded schema including a later end, leaving rejected arguments intact', async () => {
+  const args = setup();
+  for (const [i, mode] of ['missing-act','missing-end_turn','missing-all','invalid-schema','done'].entries()) {
+    example(args.runs, 'r-20260101-00000' + i + '-cafe', mode);
+  }
+  const result = await exportTraces(args);
+  expect(result).toMatchObject({sft:1, dpoRejected:8, skipped:{invalid_sft_arguments:3, bad_tool_schema:3}});
+});
+
+it('omits invalid history and over-budget turns without changing their neighbours', async () => {
+  const args = setup();
+  example(args.runs, 'r-20260101-000001-cafe', 'long-end');
+  example(args.runs, 'r-20260101-000002-cafe', 'unknown');
+  expect(await exportTraces({...args, curation:{maxInputTokens:1000, excludeUnknownHistory:true}})).toMatchObject({
+    sft:0, dpoRejected:2, skipped:{unknown_history:3,input_limit:1},
+  });
+  expect(await exportTraces({...args, out:args.out+'-default'})).toMatchObject({sft:2,dpoRejected:4});
+  await expect(exportTraces({...args, curation:{maxInputTokens:0}})).rejects.toThrow(/positive max input/);
 });

@@ -8,6 +8,7 @@ import { parseArgs } from 'node:util';
 import { readTextFile } from '../src/core/util.ts';
 import { object } from './training/messages.ts';
 import { redactor } from './training/redaction.ts';
+import { targetValidator } from './training/target-validator.ts';
 import { replay, type CurationOptions, type TraceSlice, validateCuration, validateSlice } from './training/replay.ts';
 
 const day = (s: string) => {
@@ -26,8 +27,12 @@ export async function exportTraces(args: {
 }) {
   const slice = args.slice ?? {};
   validateSlice(slice);
-  const curation = { strictTurns: args.curation?.strictTurns ?? false, dedupRejectionsSeconds: args.curation?.dedupRejectionsSeconds ?? 0 };
+  const curation = {
+    strictTurns: args.curation?.strictTurns ?? false, dedupRejectionsSeconds: args.curation?.dedupRejectionsSeconds ?? 0,
+    maxInputTokens: args.curation?.maxInputTokens, excludeUnknownHistory: args.curation?.excludeUnknownHistory,
+  };
   validateCuration(curation);
+  const check = targetValidator();
   const start = day(args.from), end = day(args.to);
   const val = args.val ?? 0.1;
   if (end < start || !Number.isFinite(val) || val < 0 || val >= 1) throw Error('bad date range or validation fraction');
@@ -69,6 +74,8 @@ export async function exportTraces(args: {
       }
       stats.audited++;
       for await (const row of replay(dir, meta, redact, val, skip, slice, curation)) {
+        const problem = check(row);
+        if (problem) { skip(problem); continue; }
         const record = JSON.stringify(row) + '\n';
         if (args.deny?.some(s => record.includes(s))) { skip('sensitive'); continue; }
         const stream = files.get(row.kind + '.' + row.split + '.jsonl')!;
@@ -100,6 +107,7 @@ export async function exportTraces(args: {
 
 async function main() {
   const {values: v} = parseArgs({ options: {
+    'max-input-tokens': {type:'string'}, 'exclude-unknown-history': {type:'boolean'},
     'strict-turns': {type:'boolean'}, 'dedup-rejections-seconds': {type:'string'},
     'system-sha256': {type:'string'}, 'tools-sha256': {type:'string'}, 'max-system-chars': {type:'string'},
     'world-release': {type:'string'}, 'server-scope': {type:'string'}, model: {type:'string'}, effort: {type:'string'}, run: {type:'string'},
@@ -110,6 +118,8 @@ async function main() {
   const deny = v.redact ? JSON.parse(readTextFile(v.redact)) : [];
   if (!Array.isArray(deny) || !deny.every(v => typeof v === 'string')) throw Error('expected a local JSON array of strings');
   const stats = await exportTraces({runs:v.runs, from:v.from, to:v.to, out:v.out, val:Number(v.val), deny, curation: {
+    maxInputTokens:v['max-input-tokens'] === undefined ? undefined : Number(v['max-input-tokens']),
+    excludeUnknownHistory:v['exclude-unknown-history'],
     strictTurns:v['strict-turns'], dedupRejectionsSeconds:Number(v['dedup-rejections-seconds'] ?? '0'),
   }, slice:{
     systemPromptSha256:v['system-sha256']?.toLowerCase(), toolSchemaSha256:v['tools-sha256']?.toLowerCase(),
