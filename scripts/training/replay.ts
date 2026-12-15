@@ -2,6 +2,7 @@ import { createReadStream, existsSync, realpathSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { isDeepStrictEqual } from 'node:util';
+import { UNKNOWN_TOOL } from '../../src/core/markers.ts';
 import { readTextFile } from '../../src/core/util.ts';
 import { digest, type Redactor } from './redaction.ts';
 import {
@@ -204,9 +205,18 @@ export function partition(key: string, val: number): 'train' | 'val' {
   return parseInt(digest('v1:' + key).slice(0, 8), 16) / 0x100000000 < val ? 'val' : 'train';
 }
 
-export type CurationOptions = { strictTurns?: boolean; dedupRejectionsSeconds?: number };
+export type CurationOptions = {
+  strictTurns?: boolean; dedupRejectionsSeconds?: number;
+  maxInputTokens?: number; excludeUnknownHistory?: boolean;
+};
 export function validateCuration(options: CurationOptions) {
   if (options.strictTurns !== undefined && typeof options.strictTurns !== 'boolean') throw Error('expected boolean strictTurns');
+  if (options.excludeUnknownHistory !== undefined && typeof options.excludeUnknownHistory !== 'boolean') {
+    throw Error('expected boolean excludeUnknownHistory');
+  }
+  if (options.maxInputTokens !== undefined && (!Number.isSafeInteger(options.maxInputTokens) || options.maxInputTokens < 1)) {
+    throw Error('expected positive max input tokens');
+  }
   const n = options.dedupRejectionsSeconds ?? 0;
   if (!Number.isSafeInteger(n) || n < 0 || n > 3600) throw Error('expected 0..3600 dedup seconds');
 }
@@ -304,6 +314,18 @@ export async function* replay(dir: string, header: ObjectRow, redact: Redactor, 
   function make(f: Frame, next?: Frame) {
     try {
       const row = candidate(f, next, ix, redact, episode, val, skip, !!options.strictTurns);
+      if (row && options.maxInputTokens !== undefined) {
+        // Both actual requests must fit. Never trim a prefix or split a call/receipt pair.
+        const sizes = [row.inputTokens];
+        if (row.prompt.endTurnToolSchemaSha256) {
+          const size = next?.meta.inputTokens;
+          sizes.push(typeof size === 'number' ? size : null);
+        }
+        if (sizes.some(n => !n || !Number.isSafeInteger(n) || n < 0)) { skip('missing_input_size'); return; }
+        if (Math.max(...sizes.map(n => n ?? 0)) > options.maxInputTokens) { skip('input_limit'); return; }
+      }
+      if (row && options.excludeUnknownHistory && row.messages.slice(0, row.targetStart).some(
+        m => m.role === 'tool' && m.content?.startsWith(UNKNOWN_TOOL))) { skip('unknown_history'); return; }
       if (repeated(f, row)) { skip('repeated_rejection'); return; }
       return row;
     }

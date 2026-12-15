@@ -58,6 +58,7 @@
     "@types/react-dom": "^19.2.4",
     "@types/tar-stream": "3.1.4",
     "@types/ws": "^8.5.13",
+    "ajv": "8.20.0",
     "esbuild": "^0.28.2",
     "jsdom": "^30.0.1",
     "tailwindcss": "^4.3.3",
