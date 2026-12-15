@@ -78,7 +78,7 @@ export function verifiedSnapshots(dir: string, redact: Redactor) {
   };
 }
 
-async function index(dir: string, skip: Log) {
+async function index(dir: string, skip: Log, strictTurns: boolean) {
   const runId = basename(dir);
   const calls = new Map<string, ObjectRow | null>(), receipts = new Map<string, ObjectRow | null>();
   const outcomes = new Map<string, ObjectRow | null>(), outputs = new Map<string, ObjectRow[]>();
@@ -103,7 +103,12 @@ async function index(dir: string, skip: Log) {
       outputs.set(id, list);
     }
   }
-  return { calls, receipts, outcomes, outputs };
+  const ends = new Map<string, ObjectRow | null>();
+  if (strictTurns) for await (const row of lines(join(dir, 'log.jsonl'), skip)) {
+    if (row?.run !== runId || row.sess !== 'main' || row.event !== 'round' || typeof row.resp !== 'string') continue;
+    unique(ends, row.resp, { round: row.round, ended: object(row.data) && row.data.outcome === 'ended' });
+  }
+  return { calls, receipts, outcomes, outputs, ends };
 }
 
 type Index = Awaited<ReturnType<typeof index>>;
@@ -171,6 +176,7 @@ function proof(row: ObjectRow, ix: Index, redact: Redactor): Evidence {
     ...(typeof row.operationId === 'string' && { operationId: redact.text(row.operationId) }),
     ...(typeof row.decisionId === 'string' && { decisionId: redact.text(row.decisionId) }),
     ...(verified && done && { terminalStatus: asText(done.terminalStatus),
+      ...(typeof done.skill === 'string' && /^[\w,.-]{1,160}$/u.test(done.skill) && { skill: redact.text(done.skill) }),
       milestone: typeof done.goalMilestoneAdvanced === 'boolean' ? done.goalMilestoneAdvanced : null }),
   };
 }
@@ -198,7 +204,52 @@ export function partition(key: string, val: number): 'train' | 'val' {
   return parseInt(digest('v1:' + key).slice(0, 8), 16) / 0x100000000 < val ? 'val' : 'train';
 }
 
-function candidate(frame: Frame, next: Frame | undefined, ix: Index, redact: Redactor, episode: string, val: number, skip: Log) {
+export type CurationOptions = { strictTurns?: boolean; dedupRejectionsSeconds?: number };
+export function validateCuration(options: CurationOptions) {
+  if (options.strictTurns !== undefined && typeof options.strictTurns !== 'boolean') throw Error('expected boolean strictTurns');
+  const n = options.dedupRejectionsSeconds ?? 0;
+  if (!Number.isSafeInteger(n) || n < 0 || n > 3600) throw Error('expected 0..3600 dedup seconds');
+}
+
+// An end_turn call and a successfully ended turn are different facts. Only
+// request the optional round log for the strict offline verifier.
+function confirmedEnd(frame: Frame | undefined, ix: Index): boolean {
+  if (!frame || typeof frame.meta.responseId !== 'string') return false;
+  const ack = ix.ends.get(frame.meta.responseId);
+  return !!ack && ack.ended === true && frame.log.every(t => Number.isSafeInteger(t.round) && t.round === ack.round);
+}
+
+/** Bound repeated denials within a run and an exact prompt/menu. Only explicit
+ * cooldowns with matching machine codes can group paraphrases of the same op.
+ * Other denials must have identical arguments. Never reuse an anchor across
+ * a successful call to that tool. Never modify the recorded prompt or log. */
+function rejectionWindow(seconds: number) {
+  const seen = new Map<string, { at: number; tool: string }>();
+  return (frame: Frame, row?: Example) => {
+    if (!seconds) return false;
+    for (const call of frame.log) {
+      if (call.failed || call.outcomeKind !== 'ok') continue;
+      for (const [key, value] of seen) if (value.tool === call.tool) seen.delete(key);
+    }
+    if (row?.kind !== 'dpo_rejected') return false;
+    const first = frame.log[0], tool = asText(first.tool);
+    const at = typeof first.ts === 'string' ? Date.parse(first.ts) : NaN;
+    if (!Number.isFinite(at)) return false;
+    const args = first.args;
+    const discriminator = object(args) ? [args.action, args.op] : [];
+    const group = first.outcomeKind === 'fail_cooldown' && typeof first.code === 'string' && first.code
+      && discriminator.some(name => typeof name === 'string' && name.length > 0);
+    const key = digest(JSON.stringify([fingerprint.map(k => frame.meta[k]), first.mod, tool, row.label, first.code,
+      group && object(args) ? [discriminator, Object.keys(args).sort()] : args]));
+    const previous = seen.get(key);
+    if (previous && at >= previous.at && at - previous.at < seconds * 1000) return true;
+    if (seen.size >= 2048) seen.clear();
+    seen.set(key, { at, tool });
+    return false;
+  };
+}
+
+function candidate(frame: Frame, next: Frame | undefined, ix: Index, redact: Redactor, episode: string, val: number, skip: Log, strict: boolean) {
   const { meta, log, answer, feedback, items, tools } = frame;
   const evidence = log.map(e => proof(e, ix, redact));
   const first = log[0];
@@ -220,6 +271,7 @@ function candidate(frame: Frame, next: Frame | undefined, ix: Index, redact: Red
       follow.push(...tail);
       evidence.push(proof(next.log[0], ix, redact));
     }
+    if (strict && !confirmedEnd(hasEnd ? frame : next, ix)) { skip('unconfirmed_end'); return; }
   }
 
   const target = messages([...answer, ...feedback, ...follow], redact);
@@ -240,15 +292,21 @@ function candidate(frame: Frame, next: Frame | undefined, ix: Index, redact: Red
   return row;
 }
 
-export async function* replay(dir: string, header: ObjectRow, redact: Redactor, val: number, skip: Log, slice: TraceSlice = {}) {
+export async function* replay(dir: string, header: ObjectRow, redact: Redactor, val: number, skip: Log, slice: TraceSlice = {}, options: CurationOptions = {}) {
+  validateCuration(options);
+  const repeated = rejectionWindow(options.dedupRejectionsSeconds ?? 0);
   const snapshots = verifiedSnapshots(dir, redact);
   try { snapshots(header); } catch { skip('bad_run_fingerprint'); return; }
-  const ix = await index(dir, skip);
+  const ix = await index(dir, skip, !!options.strictTurns);
   // A supplied episode key may span several runs. Never split inside one run.
   const episode = typeof header.episode === 'string' && header.episode ? digest(header.episode) : basename(dir);
   let previous: Frame | undefined;
   function make(f: Frame, next?: Frame) {
-    try { return candidate(f, next, ix, redact, episode, val, skip); }
+    try {
+      const row = candidate(f, next, ix, redact, episode, val, skip, !!options.strictTurns);
+      if (repeated(f, row)) { skip('repeated_rejection'); return; }
+      return row;
+    }
     catch { skip('invalid_sample'); return; }
   }
   for await (const frame of frames(dir, ix, snapshots, skip, slice)) {
