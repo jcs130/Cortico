@@ -11,7 +11,10 @@
 
 | 文件 | 内容 |
 |---|---|
-| `run.json` | 这次运行的 World 清单与配置指纹 |
+| `run.json` | 运行清单和首个有效请求的配置、模型、作用域与版本指纹。登录期间 `provisional` 可能为真 |
+| `snapshots/<sha256>.txt`、`snapshots/<sha256>.json` | 系统文本与实际请求的工具定义，按内容去重 |
+| `request-context.jsonl` | 主循环在调用前冻结文本输入，返回后按响应 ID 关联并增量存储 |
+| `task_outcomes.jsonl` | 同一个 World 与任务 ID 下，能和首次提交关联的异步终态 |
 | `events.jsonl` | 事件库分片;cursor 跨 run 全局单调 |
 | `log.jsonl` | 运行日志,64 MiB 轮转成 `log.1.jsonl`… |
 | `transcript.jsonl` | 模型调用的上下文记录 |
@@ -53,3 +56,21 @@ pnpm logq --bot <部署名> [--run latest|<id>|<前缀>] [子命令] [过滤]
 `--resp`、`--task`、`--limit N`(默认 200)、`--format text|jsonl`、`--streams`、`--full`。
 
 查询不修改源日志，大文件通过流式读取处理。`bundle` 将导出文件写入 `--out` 指定的目录。
+
+## 离线导出训练候选
+
+在仓库根目录用以下命令导出本地数据。日期取运行 ID 里的本地日期，首尾均包含。输出目录需为空且在 runs 之外。
+
+```sh
+pnpm export-training-traces --runs ./data/runs --from 2026-01-01 --to 2026-01-31 --out ../training-samples --val 0.1
+```
+
+每个请求各自保存模型、推理选项、World 版本、作用域和系统及工具指纹。请求内容按上一条的前 `keep` 项加上 `append` 恢复，核对 `inputSha256`，每 128 个请求有一次完整检查点。只记录送给模型的文本、函数调用和返回值，不保存模型推理项、连接凭据配置、传输头或二进制媒体。含非文本输入的请求、未完成的响应、缺失快照的旧运行和损坏的增量链不参与选择。重放需从运行目录起点开始，损坏后在下一个检查点恢复。运行中的最后几条可能还在等待终态，冻结实验请使用已关闭的运行。
+
+`toolcalls.jsonl` 保留调用 ID、摘要与 `outcomeKind`。只有提交方能标记 `submitted`。任务终态依照相同来源的 `taskId` 连接到 `submittedCallId`，乱序同样可以关联。没有可靠目标证据时 `goalMilestoneAdvanced` 保持空值。回执全文从 `transcript.jsonl` 按调用 ID 读取。
+
+- `sft.{train,val}.jsonl` 保留完整上下文、工具和输出。在 `targetStart` 之前屏蔽损失，其后仅训练助手消息。只采纳无警告、执行完成或有进度证据并紧接 `end_turn` 的短决策。
+- `dpo_rejected.{train,val}.jsonl` 的 `messages` 到错误决策之前为止。`rejected` 保存单条失败决策或无效轮询，`receipts` 与 `evidence` 单列供核验。需要离线生成并审核纠偏答案，不能直接当成偏好对训练。
+- `report.json` 记录标签和工具分布、实际输入 token 均值、跳过原因、每个文件行数和 SHA-256。以运行或声明的 episode 为单位哈希分组，小样本可能只有一个分区。
+
+原始快照和历史对话可能包含私人信息。导出时会遮蔽常见凭据和内网地址，可用 `--redact <本地文件>` 追加本机专用的敏感词表，格式为 JSON 字符串数组。输入和输出均应保存在私有区域。公开或用于训练前仍需审核授权、脱敏效果与误标。提交代码时不要附上数据。

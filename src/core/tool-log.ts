@@ -4,13 +4,14 @@
  * 完整回执可通过 call 在 transcript.jsonl 中查找。
  */
 import { appendFileSync, existsSync, statSync, writeFileSync } from 'node:fs';
+import type { ToolTrace } from './types.ts';
 import { currentAnchors } from './log-context.ts';
 import { nowIso, SYSTEM_TIMEZONE } from './util.ts';
 
 /** 回执正文进流水的上限;全长另记在 chars,全文在 transcript 里 */
 const RECEIPT_CHARS = 600;
 
-export interface ToolCallInput {
+export interface ToolCallInput extends ToolTrace {
   /** 发起调用的 session 声明 id */
   role: string;
   tool: string;
@@ -39,6 +40,7 @@ export interface ToolCallEntry extends ToolCallInput {
 }
 
 export interface ToolCallLogOptions {
+  onEntry?: (entry: ToolCallEntry) => void;
   timezone?: string;
   run?: string;
 }
@@ -48,9 +50,11 @@ export class ToolCallLog {
   private seq = 0;
   private readonly timezone: string;
   private readonly run: string;
+  private readonly onEntry?: (entry: ToolCallEntry) => void;
 
   constructor(private readonly file: string | null, opts: ToolCallLogOptions = {}) {
     this.timezone = opts.timezone ?? SYSTEM_TIMEZONE;
+    this.onEntry = opts.onEntry;
     this.run = opts.run ?? 'r-none';
   }
 
@@ -64,9 +68,11 @@ export class ToolCallLog {
       ...(anchors.resp !== undefined ? { resp: anchors.resp } : {}),
       ...(anchors.call !== undefined ? { call: anchors.call } : {}),
       ...input,
+      outcomeKind: input.outcomeKind ?? (input.failed ? 'fail_exec' : 'ok'),
       receipt: input.receipt.slice(0, RECEIPT_CHARS),
     };
     this.append(entry);
+    try { this.onEntry?.(entry); } catch { /* Diagnostics cannot change a receipt. */ }
     return entry;
   }
 
@@ -111,11 +117,22 @@ export function recordToolCall(
   tool: string,
   args: Record<string, unknown> | null,
   startedAt: number,
-  out: { text: string; blobs?: unknown[]; failed?: true },
+  out: { text: string; blobs?: unknown[]; failed?: true; trace?: ToolTrace },
   mod?: string,
 ): void {
   if (!log) return;
+  const t = out.trace;
+  const trace: ToolTrace = {};
+  for (const key of ['taskId', 'operationId', 'decisionId', 'skill', 'code'] as const) {
+    const value = t?.[key];
+    if (typeof value === 'string' && value.length && value.length <= 256) trace[key] = value;
+  }
+  if (t?.submitted === true && !out.failed && trace.taskId) trace.submitted = true;
+  if (t?.redundantPoll === true) trace.redundantPoll = true;
+  const kind = t?.outcomeKind;
+  if (typeof kind === 'string' && kind.startsWith('fail_') === Boolean(out.failed)) trace.outcomeKind = kind;
   log.write({
+    ...trace,
     role,
     tool,
     ...(mod ? { mod } : {}),

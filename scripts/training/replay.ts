@@ -1,0 +1,234 @@
+import { createReadStream, existsSync, realpathSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { isDeepStrictEqual } from 'node:util';
+import { readTextFile } from '../../src/core/util.ts';
+import { digest, type Redactor } from './redaction.ts';
+import {
+  asText, checkExample, messages, object, plain, toolDefinitions, type Evidence, type Example, type ObjectRow, type Tool,
+} from './messages.ts';
+
+type Log = (reason: string) => void;
+export async function* lines(path: string, skip: Log): AsyncGenerator<ObjectRow | null> {
+  if (!existsSync(path)) return;
+  if (realpathSync(path) !== resolve(path)) throw Error('linked input');
+  const stream = createReadStream(path, { encoding: 'utf8' });
+  const input = createInterface({ input: stream, crlfDelay: Infinity });
+  try {
+    for await (const line of input) {
+      if (!line.trim()) continue;
+      let row: unknown;
+      try { row = JSON.parse(line); } catch { /* Count a torn line without copying its contents. */ }
+      if (!object(row)) { skip('broken_line'); yield null; continue; }
+      yield row;
+    }
+  } finally { input.close(); stream.destroy(); }
+}
+
+function unique(map: Map<string, ObjectRow | null>, key: string, row: ObjectRow) {
+  map.set(key, map.has(key) ? null : row);
+}
+export function verifiedSnapshots(dir: string, redact: Redactor) {
+  const memo = new Map<string, string>();
+  const defs = new Map<string, Tool[]>();
+  function read(path: unknown, sha: unknown, suffix: string) {
+    if (typeof sha !== 'string' || !/^[0-9a-f]{64}$/.test(sha) || path !== 'snapshots/' + sha + suffix) throw Error('bad digest');
+    const hit = memo.get(path);
+    if (hit !== undefined) return hit;
+    const file = join(dir, path);
+    if (realpathSync(file) !== resolve(file)) throw Error('linked snapshot');
+    const content = readTextFile(file);
+    if (digest(content) !== sha) throw Error('changed snapshot');
+    if (memo.size >= 64) memo.delete(memo.keys().next().value!);
+    memo.set(path, content);
+    return content;
+  }
+  return (meta: ObjectRow) => {
+    const system = read(meta.systemPromptPath, meta.systemPromptSha256, '.txt');
+    const key = asText(meta.toolSchemaSha256);
+    const json = read(meta.toolSchemaPath, key, '.json');
+    let tools = defs.get(key);
+    if (!tools) {
+      tools = toolDefinitions(JSON.parse(json), redact);
+      if (defs.size >= 48) defs.delete(defs.keys().next().value!);
+      defs.set(key, tools);
+    }
+    return { system, tools };
+  };
+}
+
+async function index(dir: string, skip: Log) {
+  const runId = basename(dir);
+  const calls = new Map<string, ObjectRow | null>(), receipts = new Map<string, ObjectRow | null>();
+  const outcomes = new Map<string, ObjectRow | null>(), outputs = new Map<string, ObjectRow[]>();
+  for await (const row of lines(join(dir, 'toolcalls.jsonl'), skip)) {
+    if (row?.run !== runId || row.role !== 'main' || typeof row.call !== 'string') continue;
+    unique(calls, row.call, row);
+  }
+  for await (const row of lines(join(dir, 'task_outcomes.jsonl'), skip)) {
+    if (row?.run !== runId || typeof row.submittedCallId !== 'string') continue;
+    unique(outcomes, row.submittedCallId, row);
+  }
+  for await (const row of lines(join(dir, 'transcript.jsonl'), skip)) {
+    if (row?.run !== runId || row.kind !== 'item' || row.sess !== 'main' || !object(row.item)) continue;
+    const item = row.item;
+    if (item.type === 'function_call_output' && typeof item.call_id === 'string' && calls.has(item.call_id)) {
+      unique(receipts, item.call_id, item);
+    } else if (object(row.context) && typeof row.context.responseId === 'string' && row.context.responseStatus === 'completed') {
+      if (item.type === 'reasoning') continue;
+      const id = row.context.responseId;
+      const list = outputs.get(id) ?? [];
+      list.push(item);
+      outputs.set(id, list);
+    }
+  }
+  return { calls, receipts, outcomes, outputs };
+}
+
+type Index = Awaited<ReturnType<typeof index>>;
+type Frame = { meta: ObjectRow; items: ObjectRow[]; tools: Tool[]; answer: ObjectRow[]; feedback: ObjectRow[]; log: ObjectRow[] };
+async function* frames(dir: string, ix: Index, snapshots: ReturnType<typeof verifiedSnapshots>, skip: Log): AsyncGenerator<Frame> {
+  let last: ObjectRow[] | null = null, expected = 1;
+  for await (const meta of lines(join(dir, 'request-context.jsonl'), skip)) {
+    if (!meta || meta.run !== basename(dir) || meta.traceVersion !== 1 || typeof meta.seq !== 'number' ||
+        typeof meta.keep !== 'number' || !Number.isSafeInteger(meta.keep) || meta.keep < 0 ||
+        (meta.keep !== 0 && (meta.seq !== expected || !last || meta.keep > last.length)) ||
+        !Array.isArray(meta.append) || !meta.append.every(object)) {
+      last = null; skip('missing_checkpoint'); continue;
+    }
+    const items: ObjectRow[] = [...(last ?? []).slice(0, meta.keep), ...meta.append];
+    expected = meta.seq + 1;
+    if (digest(JSON.stringify(items)) !== meta.inputSha256) { last = null; skip('input_hash'); continue; }
+    last = items;
+    if (meta.status !== 'completed' || meta.multimodal !== false || typeof meta.responseId !== 'string' ||
+        ![meta.providerModel, meta.thinkingEffort, meta.worldReleaseVersion, meta.serverScope].every(s => typeof s === 'string' && !!s)) {
+      skip('unsupported_request'); continue;
+    }
+    let tools: Tool[];
+    try {
+      const snap = snapshots(meta);
+      tools = snap.tools;
+      const text = items.filter(m => m.type === 'message' && m.role === 'system').map(m => plain(m.content)).join('\n');
+      if (!text || text !== snap.system) throw Error('system mismatch');
+    } catch { skip('snapshot'); continue; }
+    const answer = ix.outputs.get(meta.responseId) ?? [];
+    const issued = answer.filter(m => m.type === 'function_call');
+    if (!issued.length) { skip('no_calls'); continue; }
+    const log: ObjectRow[] = [], feedback: ObjectRow[] = [];
+    try {
+      for (const call of issued) {
+        const id = asText(call.call_id);
+        const entry = ix.calls.get(id), receipt = ix.receipts.get(id);
+        if (!entry || !receipt || entry.resp !== meta.responseId || entry.tool !== call.name ||
+            !isDeepStrictEqual(JSON.parse(asText(call.arguments)), entry.args) ||
+            typeof entry.outcomeKind !== 'string' || !entry.outcomeKind ||
+            receipt.status === 'failed' || !plain(receipt.output).trim()) throw Error('receipt mismatch');
+        feedback.push(receipt);
+        log.push(entry);
+      }
+    } catch { skip('call_mismatch'); continue; }
+    yield { meta, items, tools, answer, feedback, log };
+  }
+}
+
+function proof(row: ObjectRow, ix: Index, redact: Redactor): Evidence {
+  const call = asText(row.call);
+  const done = ix.outcomes.get(call);
+  const verified = row.submitted === true && typeof row.taskId === 'string' && !!row.taskId &&
+    typeof row.mod === 'string' && done && done.source === row.mod && done.taskId === row.taskId &&
+    done.operationId === row.operationId && done.decisionId === row.decisionId;
+  return {
+    id: redact.text(call), tool: asText(row.tool), kind: asText(row.outcomeKind),
+    ...(typeof row.taskId === 'string' && { taskId: redact.text(row.taskId) }),
+    ...(typeof row.operationId === 'string' && { operationId: redact.text(row.operationId) }),
+    ...(typeof row.decisionId === 'string' && { decisionId: redact.text(row.decisionId) }),
+    ...(verified && done && { terminalStatus: asText(done.terminalStatus),
+      milestone: typeof done.goalMilestoneAdvanced === 'boolean' ? done.goalMilestoneAdvanced : null }),
+  };
+}
+
+const rejected = new Set(['fail_schema', 'fail_busy', 'fail_cooldown', 'fail_duplicate']);
+const fingerprint = ['providerModel', 'thinkingEffort', 'serverScope', 'worldReleaseVersion', 'systemPromptSha256', 'toolSchemaSha256'];
+function immediateEnd(frame: Frame, next: Frame | undefined): ObjectRow[] | null {
+  if (!next || next.meta.seq !== Number(frame.meta.seq) + 1 || next.log.length !== 1 ||
+    next.log[0].tool !== 'end_turn' || next.log[0].outcomeKind !== 'ok' || next.log[0].failed ||
+    fingerprint.some(k => k !== 'toolSchemaSha256' && next.meta[k] !== frame.meta[k])) return null;
+  let last = next.items.length - 1;
+  while (last >= 0 && next.items[last].type !== 'function_call_output') last--;
+  if (last < frame.feedback.length - 1) return null;
+  const tail = next.items.slice(last - frame.feedback.length + 1, last + 1);
+  if (frame.feedback.some((f, i) => f.call_id !== tail[i].call_id)) return null;
+  const gap = next.items.slice(last + 1);
+  if (gap.some(item => item.role !== 'developer' || !plain(item.content).startsWith('[STATE]'))) return null;
+  return [...gap, ...next.answer, ...next.feedback];
+}
+
+export function partition(key: string, val: number): 'train' | 'val' {
+  return parseInt(digest('v1:' + key).slice(0, 8), 16) / 0x100000000 < val ? 'val' : 'train';
+}
+
+function candidate(frame: Frame, next: Frame | undefined, ix: Index, redact: Redactor, episode: string, val: number, skip: Log) {
+  const { meta, log, answer, feedback, items, tools } = frame;
+  const evidence = log.map(e => proof(e, ix, redact));
+  const first = log[0];
+  const label = first.redundantPoll === true && !first.failed ? 'redundant_poll'
+    : first.failed && rejected.has(asText(first.outcomeKind)) ? asText(first.outcomeKind) : '';
+  const negative = !!label && log.length === 1;
+  const follow: ObjectRow[] = [];
+  if (!negative) {
+    const hasEnd = log.at(-1)?.tool === 'end_turn';
+    const work = hasEnd ? log.slice(0, -1) : log;
+    if (!work.length || work.length > 3 || log.some(e => e.outcomeKind !== 'ok' || e.failed || e.redundantPoll) ||
+        work.some(e => e.submitted !== true || !e.taskId)) { skip('not_single_decision'); return; }
+    if (work.some((_, i) => evidence[i].terminalStatus !== 'done' && evidence[i].milestone !== true)) {
+      skip('not_verified'); return;
+    }
+    if (!hasEnd) {
+      const tail = immediateEnd(frame, next);
+      if (!tail || !next) { skip('not_immediate_end'); return; }
+      follow.push(...tail);
+      evidence.push(proof(next.log[0], ix, redact));
+    }
+  }
+
+  const target = messages([...answer, ...feedback, ...follow], redact);
+  if (target.filter(m => m.role === 'assistant').some(m => m.content && m.content.length > 480)) {
+    skip('verbose_target'); return;
+  }
+  const context = messages(items, redact);
+  const row: Example = {
+    version: 1, runId: asText(meta.run), episode, split: partition(episode, val),
+    kind: negative ? 'dpo_rejected' : 'sft', label: negative ? label : 'verified_end_turn', seq: Number(meta.seq),
+    prompt: Object.fromEntries([...fingerprint, 'inputSha256'].map(k => [k, redact.text(asText(meta[k]))])),
+    inputTokens: typeof meta.inputTokens === 'number' && meta.inputTokens > 0 ? meta.inputTokens : null,
+    messages: negative ? context : [...context, ...target], tools, targetStart: context.length, evidence,
+    ...(negative && { rejected: target.filter(m => m.role === 'assistant'), receipts: target.filter(m => m.role === 'tool') }),
+  };
+  if (follow.length && next) row.prompt.endTurnToolSchemaSha256 = asText(next.meta.toolSchemaSha256);
+  checkExample(row);
+  return row;
+}
+
+export async function* replay(dir: string, header: ObjectRow, redact: Redactor, val: number, skip: Log) {
+  const snapshots = verifiedSnapshots(dir, redact);
+  try { snapshots(header); } catch { skip('bad_run_fingerprint'); return; }
+  const ix = await index(dir, skip);
+  // A supplied episode key may span several runs. Never split inside one run.
+  const episode = typeof header.episode === 'string' && header.episode ? digest(header.episode) : basename(dir);
+  let previous: Frame | undefined;
+  function make(f: Frame, next?: Frame) {
+    try { return candidate(f, next, ix, redact, episode, val, skip); }
+    catch { skip('invalid_sample'); return; }
+  }
+  for await (const frame of frames(dir, ix, snapshots, skip)) {
+    if (previous) {
+      const row = make(previous, frame);
+      if (row) yield row;
+    }
+    previous = frame;
+  }
+  if (previous) {
+    const row = make(previous);
+    if (row) yield row;
+  }
+}

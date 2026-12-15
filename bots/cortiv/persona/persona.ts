@@ -1431,11 +1431,26 @@ export class CortiV extends Cormini {
   }
 
   /**
-   * 凡特(Phant)的主档常驻前缀:一对一合播的关系记忆,住工作区顶层 PHANT.md,
+   * 凡特(Phant)的主档摘要常驻前缀:一对一合播的关系记忆,住工作区顶层 PHANT.md,
    * 细目在 phant/ 下。她自己与梦都能改;viewers/ 里他的档案只留一行指路。
    */
   protected override partnerDocFile(): string {
     return join(this.memoryDir, 'PHANT.md');
+  }
+
+  protected override partnerDoc(): string {
+    // Keep the source editable. Older partner files mixed notes, dated session logs
+    // and console credentials. None of those should follow every request.
+    const lines: string[] = [];
+    let details = false;
+    for (const raw of super.partnerDoc().split(/\r?\n/)) {
+      const line = raw.trim();
+      if (/^#+\s/.test(line)) details = /场次|待验证|流水|复盘|历史|日志|session log|history/i.test(line);
+      if (details || /复盘候选|(?:^|^[-*]\s*)\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}/.test(line)) continue;
+      if (/\b(?:pin|password|cookie|sessionid|token|authorization|api[_ -]?key)\b|密码|口令|凭据|验证码|密钥/i.test(line)) continue;
+      lines.push(raw);
+    }
+    return lines.join('\n').trim().slice(0, 700).replace(/[\uD800-\uDBFF]$/, '');
   }
 
   /** viewers/ 也折叠为稳定目录行(不含动态计数，避免新增档案破坏前缀缓存);recall_viewer 按 id 或名字取档。 */
@@ -1923,9 +1938,9 @@ export class CortiV extends Cormini {
       '   绝不能滞留在几周前的旧梗；只改首行和必要段落,别为改一行整份重写。',
       '   拿不准这个人有没有档案,recall_viewer 按名字查一下,别另立一份。',
       '   只记有真实互动、值得下次认出的人;闲散路人不立档。',
-      '   例外:凡特Phant(后台那个人)不走人物档案。他的主档在顶层 PHANT.md(整份常驻',
-      '   我的前缀,要保持蒸馏精简——新事实并入时把过时的合并掉,别只往后追加);',
-      '   场次流水这类细目写 phant/ 下的文件。viewers/ 里他的档案只是一行指路,',
+      '   例外:凡特Phant(后台那个人)不走人物档案。他的主档在顶层 PHANT.md(仅长期关系摘要常驻',
+      '   我的前缀，控制在 700 字以内。只记长期事实，删除过时条目，严禁写入凭据)。',
+      '   场次流水和复盘候选写 phant/ 下的文件。viewers/ 里他的档案只是一行指路,',
       '   别把新事实写回那里。',
       '3. 场次蒸馏与事实订正:这段时间发生了什么(玩了什么、进展、决定、没做完还在跟的事),',
       '   并入我已有的记录文件;先用 grep_files 按关键词找有没有已经写过的那份,没有合适的',
@@ -1934,7 +1949,7 @@ export class CortiV extends Cormini {
       '   世界名、人名关系）、或者真实工具回执与旧笔记矛盾（例如旧世界名当成当前世界、已完成的旧目标仍标未完成、',
       '   物品或据点结论被推翻），必须主动读取相关笔记并用 edit_file 订正过时或错误结论，不要让错记忆继续误导主会话。',
       '   若消息开头附带「[工作区体积]」，对列出的大文件优先蒸馏合并过时细节或把旧流水移入 archive/，避免只追加不收缩；',
-      '   若附带「[后台复盘候选]」，核对对应快照证据后可将其沉淀到工作区笔记或记忆工具中，保留“待验证”与“已验证”的边界。',
+      '   若附带「[后台复盘候选]」，核对证据后写对应场次笔记，禁止追加到 PHANT.md，保留“待验证”与“已验证”的边界。',
       '   写时间用现实日期时间(记录里的回执带着它),或者锚在现实发生过的事上;',
       '   游戏内的天数对不上账,别拿它给这一段起头。',
       '   叙述部分用完整的句子、第一人称写,像我自己说话那样;坐标、清单、背包这类数据',

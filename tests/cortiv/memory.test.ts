@@ -1218,7 +1218,7 @@ describe('CortiV 凡特主档常驻前缀', () => {
 
   const segs = () => p.systemSegments({ now: new Date(), timezone: 'Asia/Shanghai', worlds: [] });
 
-  it('PHANT.md 整份进 PARTNER 段;现读,改文件后重拼即生效', async () => {
+  it('PHANT.md 短档进 PARTNER 段;现读,改文件后重拼即生效', async () => {
     writeFileSync(join(dir, 'PHANT.md'), '=== 凡特 Phant ===\n\n后台的人,我的搭档。\n', 'utf8');
     const first = await segs();
     expect(first.find((s) => s.title === 'PARTNER')?.text).toContain('后台的人,我的搭档');
@@ -1226,6 +1226,18 @@ describe('CortiV 凡特主档常驻前缀', () => {
     const second = await segs();
     expect(second.find((s) => s.title === 'PARTNER')?.text).toContain('改过的主档');
     expect(second.find((s) => s.title === 'PARTNER')?.text).not.toContain('我的搭档');
+  });
+
+  it('projects only durable partner context without changing historical evidence', async () => {
+    const file = join(dir, 'PHANT.md');
+    const raw = ['对方是我的搭档', '后台 PIN: synthetic', '- 2026-01-04 场次一', '- 后台复盘候选（旧）',
+      '称呼：搭档', '## 合播历史', '这次尝试过', '## 关系', '回忆'.repeat(500)].join('\n');
+    writeFileSync(file, raw);
+    const text = (await segs()).find((s) => s.title === 'PARTNER')!.text;
+    expect(text).toContain('称呼：搭档');
+    expect(text).not.toMatch(/synthetic|场次一|候选|尝试过/);
+    expect(text.trim().length).toBeLessThanOrEqual(700);
+    expect(readFileSync(file, 'utf8')).toBe(raw);
   });
 
   it('文件不存在(如工作区被清空):段为空,不炸也不漏占位符字面', async () => {
