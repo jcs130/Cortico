@@ -66,12 +66,12 @@ function example(runs: string, id = 'r-20260101-000000-cafe', mode = 'done') {
     origin:'external', ts: new Date().toISOString(), type:'sample.task', cursor:5, source:'sample', text:'result',
     meta:{taskOutcome:{taskId:'test:1', terminalStatus:mode === 'blocked' ? 'blocked' : 'done', durationMs:4}},
   } as EventEnvelope);
-  step('act', 'ok', true);
+  step('act', 'ok', true, 0, mode === 'sensitive' ? {what:'open shared:exampleKey89'} : undefined);
   if (mode === 'interruption') input.push({ type:'message', role:'user', content:'new data' });
   if (mode === 'shrink-menu') tools.splice(0, 1);
   if (mode === 'stale-receipt') Object.assign(input.at(-1)!, {output:'overwritten'});
   step('end_turn', 'ok');
-  step('query', 'fail_busy');
+  step('query', 'fail_busy', false, 0, mode === 'sensitive' ? {what:'inviteCode=TEST_ONLY'} : undefined);
   step('query', 'ok_reused');
   if (mode === 'denials') {
     step('query', 'fail_busy', false, 299);
@@ -253,4 +253,20 @@ it('excludes carried history between differently partitioned runs in one pinned 
   await expect(exportTraces({...bad,runPins,slice:{run:runPins[0].run}})).rejects.toThrow(/conflict/);
   await expect(exportTraces({...bad,runPins:[{...runPins[0],run:'r-20260102-000001-cafe'}]})).rejects.toThrow(/missing/);
   await expect(exportTraces({...bad,runPins:[{...runPins[0],toolSchemaSha256:'wrong'}]})).rejects.toThrow(/filter/);
+});
+
+it('masks shared destinations in plain text, nested JSON and arguments without hiding the schema', async () => {
+  const mask=redactor();
+  const input={shareCode:'exampleKey89',invite_key:'testLink',route:'shared:exampleKey89',nested:[{recoveryCode:'emergencyCode'}]};
+  const raw='[server] '+JSON.stringify(input)+' 访问令牌为tokenExample 分享码 exampleKey89';
+  for(const value of [raw,JSON.stringify({content:raw}),JSON.stringify(input),'open shared:exampleKey89']) {
+    expect(mask.payload(value)).not.toMatch(/exampleKey89|testLink|emergencyCode|tokenExample/);
+  }
+  expect(mask.clean({shareCode:{type:'string'}},true)).toEqual({shareCode:{type:'string'}});
+  expect(mask.text('shared:ok')).toBe('shared:ok');
+  const args=setup();
+  example(args.runs,undefined,'sensitive');
+  const batch=await exportTraces(args);
+  expect(batch).toMatchObject({sft:0,dpoRejected:1,skipped:{masked_target:2}});
+  for(const f of Object.keys(batch.files)) expect(read(join(args.out,f))).not.toMatch(/exampleKey89|TEST_ONLY/);
 });
