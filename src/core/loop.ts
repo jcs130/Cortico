@@ -83,7 +83,7 @@ import {
   NOT_EXECUTED_STREAM_ABORTED,
   SHUTDOWN_INTERRUPTED,
   TOOL_FAILED_BAD_ARGS,
-  UNKNOWN_TOOL,
+  unknownToolReceipt,
   eventFrameHeader,
   streamedPastBarrier,
   toolFailed,
@@ -2040,7 +2040,8 @@ export class MainLoop {
 
         let out: ToolOutcome;
         if (!def) {
-          out = { text: UNKNOWN_TOOL, failed: true, trace: { outcomeKind: 'fail_schema' } };
+          const available = schemas.filter(s => s.name !== rotateRead).map(s => s.name);
+          out = { text: unknownToolReceipt(call.name, available), failed: true, trace: { outcomeKind: 'fail_schema' } };
           withAnchors({ call: call.call_id }, () => recordToolCall(this.d.toolLog, decl.id, call.name, null, Date.now(), out));
         } else {
           const args = parseToolArgs(call.arguments);

@@ -3784,6 +3784,20 @@ describe('MainLoop 工具调用流水', () => {
     s.tmp.cleanup();
   });
 
+  it('an invented prefix gets the visible spelling without dispatching the real tool', async () => {
+    const s = sink();
+    rig = makeRig({ toolLog: s.log });
+    rig.start();
+    await until(() => rig.llm.calls.length >= 1);
+    rig.llm.script(toolReply([{ name: 'app_send', id: 'wrong' }]), textReply('收到'));
+    rig.pushEvent('查一下');
+    await until(() => s.rows().length > 0);
+    expect(s.rows()).toHaveLength(1);
+    expect(s.rows()[0]).toMatchObject({ tool: 'app_send', args: null, failed: true,
+      receipt: expect.stringMatching(/^\[unknown tool\].* send/) });
+    s.tmp.cleanup();
+  });
+
   it('工具名不认识、参数不是合法 JSON:两条机械回执也各留一行,args 为 null', async () => {
     const s = sink();
     rig = makeRig({ toolLog: s.log });

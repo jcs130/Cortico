@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { readTextFile } from '../../src/core/util.ts';
 import { digest, type Redactor } from './redaction.ts';
 import {
-  asText, checkExample, messages, object, plain, toolDefinitions, type Evidence, type Example, type ObjectRow, type Tool,
+  asText, checkExample, messages, object, plain, toolDefinitions, verifiedProgress, type Evidence, type Example, type ObjectRow, type Tool,
 } from './messages.ts';
 
 export type TraceSlice = {
@@ -138,6 +138,10 @@ async function* frames(dir: string, ix: Index, snapshots: ReturnType<typeof veri
     const answer = ix.outputs.get(meta.responseId) ?? [];
     const issued = answer.filter(m => m.type === 'function_call');
     if (!issued.length) { skip('no_calls'); continue; }
+    if (issued.some(call => !tools.some(tool => tool.function.name === call.name))) {
+      skip('outside_request_menu');
+      continue;
+    }
     const log: ObjectRow[] = [], feedback: ObjectRow[] = [];
     try {
       for (const call of issued) {
@@ -207,7 +211,7 @@ function candidate(frame: Frame, next: Frame | undefined, ix: Index, redact: Red
     const work = hasEnd ? log.slice(0, -1) : log;
     if (!work.length || work.length > 3 || log.some(e => e.outcomeKind !== 'ok' || e.failed || e.redundantPoll) ||
         work.some(e => e.submitted !== true || !e.taskId)) { skip('not_single_decision'); return; }
-    if (work.some((_, i) => evidence[i].terminalStatus !== 'done' && evidence[i].milestone !== true)) {
+    if (work.some((_, i) => !verifiedProgress(evidence[i]))) {
       skip('not_verified'); return;
     }
     if (!hasEnd) {

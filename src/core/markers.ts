@@ -23,6 +23,19 @@ export const PENDING_IN_MAIN_THREAD = '[result pending in the main thread]';
 
 /** 工具名不在本 session 的工具表里 */
 export const UNKNOWN_TOOL = '[unknown tool]';
+
+/** Corrections may mention only names on the failed request's menu. */
+export function unknownToolReceipt(name: string, available: readonly string[]): string {
+  if (!/^[a-zA-Z0-9_-]{2,64}$/.test(name)) return UNKNOWN_TOOL;
+  const parts = (s: string) => s.toLowerCase().split(/[_-]+/).map(word => word.replace(/([^s])s$/, '$1'));
+  const [prefix, ...terms] = parts(name);
+  const related = available.filter(candidate => {
+    if (name.endsWith('_' + candidate)) return true;
+    const [group, ...fields] = parts(candidate);
+    return group === prefix && fields.length > 0 && fields.every(field => terms.includes(field));
+  }).slice(0, 3);
+  return related.length ? `${UNKNOWN_TOOL} 未执行。当前可见的相近名称有 ${related.join('、')}，请按对应参数核对。` : UNKNOWN_TOOL;
+}
 /** fork 调用了当前工具表中不存在的名称。 */
 export const forkUnknownTool = (name: string): string =>
   `[unknown tool ${name}] This thread wires a subset of the tools. Use the ones listed above.`;
