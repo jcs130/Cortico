@@ -8,7 +8,7 @@ import { parseArgs } from 'node:util';
 import { readTextFile } from '../src/core/util.ts';
 import { object } from './training/messages.ts';
 import { redactor } from './training/redaction.ts';
-import { replay } from './training/replay.ts';
+import { replay, type TraceSlice, validateSlice } from './training/replay.ts';
 
 const day = (s: string) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(s) || !Number.isFinite(Date.parse(s)) ||
@@ -22,8 +22,10 @@ function inside(parent: string, child: string) {
 function count(map: Record<string, number>, key: string) { map[key] = 1 + (map[key] ?? 0); }
 
 export async function exportTraces(args: {
-  runs: string; out: string; from: string; to: string; val?: number; deny?: string[];
+  runs: string; out: string; from: string; to: string; val?: number; deny?: string[]; slice?: TraceSlice;
 }) {
+  const slice = args.slice ?? {};
+  validateSlice(slice);
   const start = day(args.from), end = day(args.to);
   const val = args.val ?? 0.1;
   if (end < start || !Number.isFinite(val) || val < 0 || val >= 1) throw Error('bad date range or validation fraction');
@@ -35,10 +37,10 @@ export async function exportTraces(args: {
   if (existsSync(out) && readdirSync(out).length) throw Error('use a new or empty output directory');
   const runs = readdirSync(root, { withFileTypes: true })
     .filter(e => e.isDirectory() && /^r-\d{8}-\d{6}-[0-9a-f]{4}$/.test(e.name))
-    .map(e => e.name).filter(key => key.slice(2, 10) >= start && key.slice(2, 10) <= end).sort();
+    .map(e => e.name).filter(key => (!slice.run || slice.run === key) && key.slice(2, 10) >= start && key.slice(2, 10) <= end).sort();
   mkdirSync(out, { recursive: true, mode: 0o700 });
   const stats = {
-    schema: 1, from: args.from, to: args.to, validationFraction: val, runs: runs.length, audited: 0,
+    schema: 1, slice: redact.clean(slice), from: args.from, to: args.to, validationFraction: val, runs: runs.length, audited: 0,
     examples: 0, sft: 0, dpoRejected: 0, tokenSamples: 0, meanInputTokens: 0, meanContextChars: 0,
     byRun: Object.create(null) as Record<string, {split: string; examples: number}>,
     byTool: Object.create(null) as Record<string, number>, byReason: Object.create(null) as Record<string, number>,
@@ -63,7 +65,7 @@ export async function exportTraces(args: {
         skip('unversioned_or_provisional'); continue;
       }
       stats.audited++;
-      for await (const row of replay(dir, meta, redact, val, skip)) {
+      for await (const row of replay(dir, meta, redact, val, skip, slice)) {
         const record = JSON.stringify(row) + '\n';
         if (args.deny?.some(s => record.includes(s))) { skip('sensitive'); continue; }
         const stream = files.get(row.kind + '.' + row.split + '.jsonl')!;
@@ -76,7 +78,7 @@ export async function exportTraces(args: {
         const entry = stats.byRun[run] ??= {split: row.split, examples: 0};
         if (entry.split !== row.split) throw Error('split changed within run');
         entry.examples++;
-        count(stats.byTool, row.evidence[0].tool);
+        for (const item of row.evidence) if (item.tool !== 'end_turn') count(stats.byTool, item.tool);
         if (row.inputTokens !== null) { stats.tokenSamples++; tokens += row.inputTokens; }
         contextChars += JSON.stringify(row.messages.slice(0, row.targetStart)).length;
       }
@@ -91,13 +93,19 @@ export async function exportTraces(args: {
 
 async function main() {
   const {values: v} = parseArgs({ options: {
+    'system-sha256': {type:'string'}, 'tools-sha256': {type:'string'}, 'max-system-chars': {type:'string'},
+    'world-release': {type:'string'}, 'server-scope': {type:'string'}, model: {type:'string'}, effort: {type:'string'}, run: {type:'string'},
     from: {type:'string'}, to: {type:'string'}, runs: {type:'string', default:'data/runs'},
     out: {type:'string'}, val: {type:'string', default:'0.1'}, redact: {type:'string'},
   }});
   if (!v.from || !v.to || !v.out) throw Error('required: --from YYYY-MM-DD --to YYYY-MM-DD --out DIR [--runs DIR] [--redact FILE] [--val 0.1]');
   const deny = v.redact ? JSON.parse(readTextFile(v.redact)) : [];
   if (!Array.isArray(deny) || !deny.every(v => typeof v === 'string')) throw Error('expected a local JSON array of strings');
-  const stats = await exportTraces({runs:v.runs, from:v.from, to:v.to, out:v.out, val:Number(v.val), deny});
+  const stats = await exportTraces({runs:v.runs, from:v.from, to:v.to, out:v.out, val:Number(v.val), deny, slice:{
+    systemPromptSha256:v['system-sha256']?.toLowerCase(), toolSchemaSha256:v['tools-sha256']?.toLowerCase(),
+    maxSystemChars:v['max-system-chars'] === undefined ? undefined : Number(v['max-system-chars']),
+    worldReleaseVersion:v['world-release'], serverScope:v['server-scope'], providerModel:v.model, thinkingEffort:v.effort, run:v.run,
+  }});
   console.log(JSON.stringify(stats, null, 2));
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

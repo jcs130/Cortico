@@ -4,10 +4,10 @@ export function digest(data: string): string {
   return createHash('sha256').update(data, 'utf8').digest('hex');
 }
 
-const privateField = /^(?:authorization|proxy[-_]authorization|(?:set[-_])?cookie|pin|console[-_]?pin|password|passphrase|passwd|secret|secret[-_]?key|api[-_]?key|client[-_]?secret|(?:access|session|refresh|id|auth|bearer)[-_]?token|token|sessionid|sessdata|bili_jct|dedeuserid|private[-_]?key|密钥|密码|口令|验证码|访问令牌)$/i;
-const credential = /((?:\b(?:authorization|proxy[-_]authorization|pin|password|passwd|passphrase|secret|api[-_ ]?key|client[-_ ]?secret|(?:access|session|refresh|id|auth|bearer)[-_ ]?token|token|sessdata|sessionid|bili_jct|dedeuserid)\b|密钥|密码|口令|验证码|访问令牌)[\\'"]*\s*(?:[:：=]|是|为)\s*[\\'"]*(?:Bearer\s+|Basic\s+)?)(?!\[redacted\])[^'"\\\s,;；，。&）)\]}<>]+/ig;
+const privateField = /^(?:authorization|proxy[-_]authorization|(?:set[-_])?cookie|pin|console[-_]?pin|password|passphrase|passwd|secret|secret[-_]?key|api[-_]?key|client[-_]?secret|(?:access|session|refresh|id|auth|bearer)[-_]?token|token|session[-_]?id|(?:console|admin)[-_]?(?:token|password)|sessdata|bili_jct|dedeuserid|private[-_]?key|密钥|密码|口令|验证码|访问令牌)$/i;
+const credential = /((?:\b(?:authorization|proxy[-_]authorization|(?:console[-_ ]?)?pin|password|passwd|passphrase|secret|api[-_ ]?key|client[-_ ]?secret|(?:access|session|refresh|id|auth|bearer)[-_ ]?token|token|sessdata|session[-_ ]?id|bili_jct|dedeuserid)\b|密钥|密码|口令|验证码|访问令牌)[\\'"]*\s*(?:[:：=]|是|为)\s*[\\'"]*(?:Bearer\s+|Basic\s+)?)(?!\[redacted\])[^'"\\\s,;；，。&）)\]}<>]+/ig;
 const header = /(\b(?:set-cookie|cookie|authorization|proxy-authorization)\b[\\'"]*\s*[:=：]\s*[\\'"]*)(?!\[redacted\])[^\\'"\r\n]+/ig;
-const pin = /((?:\bPIN|控制台口令|验证码)\s*(?:[:：=是为]|码)?\s*)\d{4,12}(?!\d)/ig;
+const pin = /((?:(?:\b|控制台|管理端|登录|后台)(?:console[-_ ]?)?PIN(?:\s*码)?|控制台口令|验证码)[\\'"\s]*(?:[:：=是为]\s*)?[\\'"\s]*)\d{4,12}(?!\d)/ig;
 const secretToken = /\b(?:sk-[a-z0-9_-]{12,}|gh[pousr]_[\w]{20,}|github_pat_[\w]{12,}|AKIA[A-Z0-9]{16}|eyJ[\w-]{6,}\.[\w-]{4,}\.[\w-]{4,})/ig;
 const basicAuth = /\b(https?|wss?):\/\/[^/\s@]+:[^/\s@]+@/ig;
 const keyBlock = /-----BEGIN [\w ]*PRIVATE KEY-----[\s\S]*?(?:-----END [\w ]*PRIVATE KEY-----|$)/g;
@@ -24,6 +24,8 @@ export function redactor(values: readonly string[] = []) {
     return s.replace(keyBlock, MASK)
       .replace(basicAuth, '$1://' + MASK + '@')
       .replace(header, '$1' + MASK)
+      .replace(/((?:控制台|后台|登录|管理端)(?:的)?(?:密码|密钥|口令|PIN(?:码)?)\s*(?:是|为|[:=：])\s*)[^\s,;；，。&）)\]}<>'"]+/ig, '$1' + MASK)
+      .replace(/(\/(?:login|register|changepassword|l|reg)\s+)[^\r\n"'<>]+/ig, '$1' + MASK)
       .replace(credential, '$1' + MASK)
       .replace(pin, '$1' + MASK)
       .replace(/\b(Bearer|Basic)\s+[a-z0-9+/_.=-]{8,}/ig, '$1 ' + MASK)

@@ -120,21 +120,33 @@ export interface Example {
   evidence: Evidence[];
 }
 export function checkExample(row: Example): void {
+  if (row.version !== 1 || (row.kind !== 'sft' && row.kind !== 'dpo_rejected') ||
+      (row.split !== 'train' && row.split !== 'val') || !row.episode ||
+      !Number.isSafeInteger(row.seq) || row.seq <= 0 || !/^r-\d{8}-\d{6}-[0-9a-f]{4}$/.test(row.runId)) throw Error('bad identity');
+  for (const key of ['systemPromptSha256','toolSchemaSha256','inputSha256']) {
+    if (!/^[0-9a-f]{64}$/.test(asText(row.prompt[key]))) throw Error('invalid hash');
+  }
   if (!row.messages.length || row.messages[0].role !== 'system' || !row.tools.length) throw Error('missing prefix');
   if (!Number.isInteger(row.targetStart) || row.targetStart <= 0 || row.targetStart > row.messages.length) throw Error('bad target start');
   assertPaired(row.messages.slice(0, row.targetStart));
   const target = row.kind === 'sft' ? row.messages.slice(row.targetStart) : [...(row.rejected ?? []), ...(row.receipts ?? [])];
   assertPaired([...row.messages.slice(0, row.targetStart), ...target]);
   const available = new Set(row.tools.map(t => t.function.name));
+  if (available.size !== row.tools.length || row.tools.some(t => t.type !== 'function' ||
+    !t.function.name || !object(t.function.parameters))) throw Error('invalid tool definition');
   const calls = target.flatMap(m => m.tool_calls ?? []);
   if (!calls.length || calls.length !== row.evidence.length || calls.some((c, i) =>
     !available.has(c.function.name) || row.evidence[i].id !== c.id || row.evidence[i].tool !== c.function.name)) {
     throw Error('trace mismatch');
   }
   if (row.kind === 'sft') {
-    if (!row.evidence.some(e => e.taskId && (e.terminalStatus === 'done' || e.milestone === true)) ||
-        row.evidence.some(e => e.kind !== 'ok') || row.evidence.at(-1)?.tool !== 'end_turn' || row.rejected) throw Error('invalid positive');
+    const work = row.evidence.slice(0, -1);
+    if (!work.length || work.length > 3 || row.label !== 'verified_end_turn' || work.some(e =>
+      !e.taskId || e.tool === 'end_turn' || (e.terminalStatus !== 'done' && e.milestone !== true)) ||
+      row.evidence.some(e => e.kind !== 'ok') || row.evidence.at(-1)?.tool !== 'end_turn' ||
+      row.rejected || row.receipts) throw Error('invalid positive');
   } else if (row.messages.length !== row.targetStart || !row.rejected?.every(m => m.role === 'assistant') ||
     !row.receipts?.every(m => m.role === 'tool') || calls.length !== 1 ||
+    row.evidence[0].kind !== (row.label === 'redundant_poll' ? 'ok_reused' : row.label) ||
     !['fail_schema', 'fail_busy', 'fail_cooldown', 'fail_duplicate', 'redundant_poll'].includes(row.label)) throw Error('invalid negative');
 }
