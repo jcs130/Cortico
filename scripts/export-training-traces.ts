@@ -8,6 +8,7 @@ import { parseArgs } from 'node:util';
 import { readTextFile } from '../src/core/util.ts';
 import { object } from './training/messages.ts';
 import { redactor } from './training/redaction.ts';
+import { pinnedRuns, splitBoundary, type RunPin } from './training/split-boundary.ts';
 import { targetValidator } from './training/target-validator.ts';
 import { replay, type CurationOptions, type TraceSlice, validateCuration, validateSlice } from './training/replay.ts';
 
@@ -23,10 +24,12 @@ function inside(parent: string, child: string) {
 function count(map: Record<string, number>, key: string) { map[key] = 1 + (map[key] ?? 0); }
 
 export async function exportTraces(args: {
-  runs: string; out: string; from: string; to: string; val?: number; deny?: string[]; slice?: TraceSlice; curation?: CurationOptions;
+  runs: string; out: string; from: string; to: string; val?: number; deny?: string[]; slice?: TraceSlice; curation?: CurationOptions; runPins?: RunPin[];
 }) {
   const slice = args.slice ?? {};
   validateSlice(slice);
+  const pins = pinnedRuns(args.runPins, slice);
+  const acceptSplit = splitBoundary();
   const curation = {
     strictTurns: args.curation?.strictTurns ?? false, dedupRejectionsSeconds: args.curation?.dedupRejectionsSeconds ?? 0,
     maxInputTokens: args.curation?.maxInputTokens, excludeUnknownHistory: args.curation?.excludeUnknownHistory,
@@ -44,10 +47,11 @@ export async function exportTraces(args: {
   if (existsSync(out) && readdirSync(out).length) throw Error('use a new or empty output directory');
   const runs = readdirSync(root, { withFileTypes: true })
     .filter(e => e.isDirectory() && /^r-\d{8}-\d{6}-[0-9a-f]{4}$/.test(e.name))
-    .map(e => e.name).filter(key => (!slice.run || slice.run === key) && key.slice(2, 10) >= start && key.slice(2, 10) <= end).sort();
+    .map(e => e.name).filter(key => (!slice.run || slice.run === key) && (!pins || pins.has(key)) && key.slice(2, 10) >= start && key.slice(2, 10) <= end).sort();
+  if (pins && runs.length !== pins.size) throw Error('pinned run missing or outside date range');
   mkdirSync(out, { recursive: true, mode: 0o700 });
   const stats = {
-    schema: 1, slice: redact.clean(slice), curation, from: args.from, to: args.to, validationFraction: val, runs: runs.length, audited: 0,
+    schema: 1, slice: redact.clean(slice), ...(pins && {runPins:runs.map(r => pins.get(r))}), curation, from: args.from, to: args.to, validationFraction: val, runs: runs.length, audited: 0,
     examples: 0, sft: 0, dpoRejected: 0, tokenSamples: 0, meanInputTokens: 0, meanContextChars: 0,
     byRun: Object.create(null) as Record<string, {split: string; examples: number}>,
     sftBySkill: Object.create(null) as Record<string, number>,
@@ -73,11 +77,13 @@ export async function exportTraces(args: {
         skip('unversioned_or_provisional'); continue;
       }
       stats.audited++;
-      for await (const row of replay(dir, meta, redact, val, skip, slice, curation)) {
+      const selection = pins ? {...slice, ...pins.get(run)} : slice;
+      for await (const row of replay(dir, meta, redact, val, skip, selection, curation)) {
         const problem = check(row);
         if (problem) { skip(problem); continue; }
         const record = JSON.stringify(row) + '\n';
         if (args.deny?.some(s => record.includes(s))) { skip('sensitive'); continue; }
+        if (!acceptSplit(row)) { skip('cross_split_context'); continue; }
         const stream = files.get(row.kind + '.' + row.split + '.jsonl')!;
         writeFileSync(stream.fd, record);
         stream.hash.update(record);
@@ -107,7 +113,7 @@ export async function exportTraces(args: {
 
 async function main() {
   const {values: v} = parseArgs({ options: {
-    'max-input-tokens': {type:'string'}, 'exclude-unknown-history': {type:'boolean'},
+    'run-pins': {type:'string'}, 'max-input-tokens': {type:'string'}, 'exclude-unknown-history': {type:'boolean'},
     'strict-turns': {type:'boolean'}, 'dedup-rejections-seconds': {type:'string'},
     'system-sha256': {type:'string'}, 'tools-sha256': {type:'string'}, 'max-system-chars': {type:'string'},
     'world-release': {type:'string'}, 'server-scope': {type:'string'}, model: {type:'string'}, effort: {type:'string'}, run: {type:'string'},
@@ -117,7 +123,8 @@ async function main() {
   if (!v.from || !v.to || !v.out) throw Error('required: --from YYYY-MM-DD --to YYYY-MM-DD --out DIR [--runs DIR] [--redact FILE] [--val 0.1]');
   const deny = v.redact ? JSON.parse(readTextFile(v.redact)) : [];
   if (!Array.isArray(deny) || !deny.every(v => typeof v === 'string')) throw Error('expected a local JSON array of strings');
-  const stats = await exportTraces({runs:v.runs, from:v.from, to:v.to, out:v.out, val:Number(v.val), deny, curation: {
+  const runPins = v['run-pins'] ? JSON.parse(readTextFile(v['run-pins'])) : undefined;
+  const stats = await exportTraces({runPins,runs:v.runs, from:v.from, to:v.to, out:v.out, val:Number(v.val), deny, curation: {
     maxInputTokens:v['max-input-tokens'] === undefined ? undefined : Number(v['max-input-tokens']),
     excludeUnknownHistory:v['exclude-unknown-history'],
     strictTurns:v['strict-turns'], dedupRejectionsSeconds:Number(v['dedup-rejections-seconds'] ?? '0'),
