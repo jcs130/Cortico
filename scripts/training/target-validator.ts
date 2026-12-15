@@ -1,6 +1,6 @@
 import { Ajv2020, type ValidateFunction } from 'ajv/dist/2020.js';
 import type { Example } from './messages.ts';
-import { digest } from './redaction.ts';
+import { digest, MASK } from './redaction.ts';
 
 /** Validate the exported payload after redaction. Scanner instances live for one export only. */
 export function targetValidator() {
@@ -19,7 +19,15 @@ export function targetValidator() {
     return validate;
   }
 
-  return (row: Example): 'bad_tool_schema' | 'invalid_sft_arguments' | undefined => {
+  return (row: Example): 'bad_tool_schema' | 'invalid_sft_arguments' | 'masked_target' | undefined => {
+    // Never teach a credential placeholder or a pseudonym as a literal action,
+    // or label it as a model error. Masked context and receipts remain valid.
+    const targets = row.kind === 'sft' ? row.messages.slice(row.targetStart) : row.rejected ?? [];
+    const hidden = (s: string) => s.includes(MASK) || /\[anon-[a-f0-9]{12}\]/u.test(s);
+    for (const m of targets) {
+      if (m.role === 'assistant' && (hidden(m.content ?? '') ||
+          m.tool_calls?.some(c => hidden(c.function.arguments)))) return 'masked_target';
+    }
     const tools = new Map<string, ValidateFunction>();
     for (const { function: tool } of row.tools) {
       const check = validator(tool.parameters as object);
