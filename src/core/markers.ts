@@ -26,15 +26,32 @@ export const UNKNOWN_TOOL = '[unknown tool]';
 
 /** Corrections may mention only names on the failed request's menu. */
 export function unknownToolReceipt(name: string, available: readonly string[],
-  schemas: readonly { name:string; parameters:Record<string,unknown> }[] = []): string {
+  schemas: readonly { name:string; parameters:Record<string,unknown> }[] = [],
+  attempted?: Record<string, unknown> | null): string {
   if (!/^[a-zA-Z0-9_-]{2,64}$/.test(name)) return UNKNOWN_TOOL;
   const parts = (s: string) => s.toLowerCase().split(/[_-]+/).map(word => word.replace(/([^s])s$/, '$1'));
   const [prefix, ...terms] = parts(name);
-  const related = available.filter(candidate => {
+  const exposed = [...new Set(available.filter(s => /^[a-zA-Z0-9_-]{1,64}$/.test(s)))];
+  const nearby = exposed.filter(candidate => {
     if (name.endsWith('_' + candidate)) return true;
     const [group, ...fields] = parts(candidate);
     return group === prefix && (fields.length === 0 ? terms.length === 0 : fields.every(field => terms.includes(field)));
-  }).slice(0, 3);
+  });
+  // Only use top-level keys to disambiguate a spelling. Never validate a
+  // value, echo the request or turn a spelling suggestion into a dispatch.
+  const keys = attempted && typeof attempted === 'object' && !Array.isArray(attempted) ? Object.keys(attempted) : [];
+  const matches = keys.length && keys.length <= 6 && terms.length ? exposed.filter(candidate => {
+    const [group, ...words] = parts(candidate);
+    if (!nearby.includes(candidate) && !(group === prefix &&
+        (words.some(word => terms.includes(word)) || keys.some(k => terms.includes(k))))) return false;
+    const definition = schemas.find(s => s.name === candidate)?.parameters;
+    const props = definition?.properties;
+    return !!props && typeof props === 'object' && !Array.isArray(props)
+      && keys.every(k => Object.hasOwn(props,k))
+      && (!Array.isArray(definition?.required) || definition.required.every(k => keys.includes(k)));
+  }) : [];
+  const exactKeys = matches.length === 1;
+  const related = exactKeys ? matches : nearby.slice(0, 3);
   if (!related.length) return UNKNOWN_TOOL;
   let signature = '';
   if (related.length === 1) {
@@ -49,6 +66,7 @@ export function unknownToolReceipt(name: string, available: readonly string[],
       }
     }
   }
+  if (exactKeys) return `${UNKNOWN_TOOL} 未执行。按所填字段可核对 ${related[0]}，仍需确认用途。${signature}`;
   return `${UNKNOWN_TOOL} 未执行。当前可见的相近名称有 ${related.join('、')}，请按对应参数核对。${signature}`;
 }
 /** fork 调用了当前工具表中不存在的名称。 */

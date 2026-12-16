@@ -40,3 +40,31 @@ it('suggests only short visible parameter names, never instructions or values',(
   expect(unknownToolReceipt('list',[],schema)).toBe(UNKNOWN_TOOL);
   expect(unknownToolReceipt('list',names,[{name:'lists',parameters:{properties:{'not safe':{}}}}])).toBe(legacy);
 });
+
+it('narrows similar names by explicit top-level keys without echoing values or trying a tool', () => {
+  const names=['lab_help','lab_topics','lab_tool_help','other_help'];
+  const schemas=[
+    {name:'lab_help',parameters:{properties:{topic:{},terms:{}}}},
+    {name:'lab_topics',parameters:{properties:{id:{}}}},
+    {name:'lab_tool_help',parameters:{properties:{name:{}},required:['name']}},
+    {name:'other_help',parameters:{properties:{topic:{}}}},
+    {name:'lab_hidden',parameters:{properties:{topic:{}}}},
+  ];
+  const get=(args:Record<string,unknown>|null)=>unknownToolReceipt('lab_topic_help',names,schemas,args);
+  expect(get({topic:'do not print'})).toContain('lab_help');
+  expect(get({topic:'do not print'})).not.toMatch(/print|other_help|lab_topics|hidden/);
+  expect(get({name:'do not print'})).toContain('lab_tool_help');
+  expect(get({id:4})).not.toContain('lab_help');
+  expect(get(null)).toBe(get({}));
+  expect(get({unlisted:'x'})).toBe(get(null));
+  expect(get({constructor:'x'})).toBe(get(null));
+  expect(unknownToolReceipt('lab_topic_help',names,[
+    ...schemas,{name:'lab_second_help',parameters:{properties:{topic:{}}}},
+  ],{topic:'x'})).toBe(get({topic:'x'}));
+  expect(unknownToolReceipt('lab_topic_help',[...names,'lab_next_help'],[
+    ...schemas,{name:'lab_next_help',parameters:{properties:{topic:{}},required:['extra']}},
+  ],{topic:'x'})).toBe(get({topic:'x'}));
+  expect(unknownToolReceipt('lab_topic_help',[...names,'lab_next_help'],[
+    ...schemas,{name:'lab_next_help',parameters:{properties:{topic:{}}}},
+  ],{topic:'x'})).toBe(get(null));
+});
