@@ -31,10 +31,16 @@ export async function exportTraces(args: {
   const pins = pinnedRuns(args.runPins, slice);
   const acceptSplit = splitBoundary();
   const curation = {
+    rejectionRules: args.curation?.rejectionRules,
     strictTurns: args.curation?.strictTurns ?? false, dedupRejectionsSeconds: args.curation?.dedupRejectionsSeconds ?? 0,
     maxInputTokens: args.curation?.maxInputTokens, excludeUnknownHistory: args.curation?.excludeUnknownHistory,
   };
   validateCuration(curation);
+  // Snapshot the local rules before any asynchronous work. Keep private terms out of the report.
+  const { rejectionRules, ...rest } = curation;
+  const policy = rejectionRules ? rejectionRules.map(({tool,label,code}) => ({tool,label,code})) : undefined;
+  const stamp = policy && createHash('sha256').update(JSON.stringify(policy)).digest('hex');
+  const reportOptions = { ...rest, ...(policy && { rejectionRuleCount: policy.length, rejectionRulesSha256: stamp }) };
   const check = targetValidator();
   const start = day(args.from), end = day(args.to);
   const val = args.val ?? 0.1;
@@ -51,7 +57,7 @@ export async function exportTraces(args: {
   if (pins && runs.length !== pins.size) throw Error('pinned run missing or outside date range');
   mkdirSync(out, { recursive: true, mode: 0o700 });
   const stats = {
-    schema: 1, slice: redact.clean(slice), ...(pins && {runPins:runs.map(r => pins.get(r))}), curation, from: args.from, to: args.to, validationFraction: val, runs: runs.length, audited: 0,
+    schema: 1, slice: redact.clean(slice), ...(pins && {runPins:runs.map(r => pins.get(r))}), curation:reportOptions, from: args.from, to: args.to, validationFraction: val, runs: runs.length, audited: 0,
     examples: 0, sft: 0, dpoRejected: 0, tokenSamples: 0, meanInputTokens: 0, meanContextChars: 0,
     byRun: Object.create(null) as Record<string, {split: string; examples: number}>,
     sftBySkill: Object.create(null) as Record<string, number>,
@@ -78,7 +84,7 @@ export async function exportTraces(args: {
       }
       stats.audited++;
       const selection = pins ? {...slice, ...pins.get(run)} : slice;
-      for await (const row of replay(dir, meta, redact, val, skip, selection, curation)) {
+      for await (const row of replay(dir, meta, redact, val, skip, selection, { ...rest, rejectionRules: policy })) {
         const problem = check(row);
         if (problem) { skip(problem); continue; }
         const record = JSON.stringify(row) + '\n';
@@ -113,6 +119,7 @@ export async function exportTraces(args: {
 
 async function main() {
   const {values: v} = parseArgs({ options: {
+    'rejection-rules': {type:'string'},
     'run-pins': {type:'string'}, 'max-input-tokens': {type:'string'}, 'exclude-unknown-history': {type:'boolean'},
     'strict-turns': {type:'boolean'}, 'dedup-rejections-seconds': {type:'string'},
     'system-sha256': {type:'string'}, 'tools-sha256': {type:'string'}, 'max-system-chars': {type:'string'},
@@ -127,6 +134,7 @@ async function main() {
   const stats = await exportTraces({runPins,runs:v.runs, from:v.from, to:v.to, out:v.out, val:Number(v.val), deny, curation: {
     maxInputTokens:v['max-input-tokens'] === undefined ? undefined : Number(v['max-input-tokens']),
     excludeUnknownHistory:v['exclude-unknown-history'],
+    rejectionRules:v['rejection-rules'] === undefined ? undefined : JSON.parse(readTextFile(v['rejection-rules'])),
     strictTurns:v['strict-turns'], dedupRejectionsSeconds:Number(v['dedup-rejections-seconds'] ?? '0'),
   }, slice:{
     systemPromptSha256:v['system-sha256']?.toLowerCase(), toolSchemaSha256:v['tools-sha256']?.toLowerCase(),
