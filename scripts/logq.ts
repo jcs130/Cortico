@@ -16,7 +16,8 @@ import { pathToFileURL } from 'node:url';
 import { LOG_LEVEL_RANK, type EventEnvelope, type LogLevel, type LogRecord, type UsageRecord } from '../src/core/types.ts';
 import { deploymentRoot } from '../src/paths.ts';
 import { redactSecrets, readTextFile } from '../src/core/util.ts';
-export { redactSecrets };
+import { logFiles } from './log-files.ts';
+export { logFiles, redactSecrets };
 import type { ToolCallEntry } from '../src/core/tool-log.ts';
 import type { TranscriptItemRecord, TranscriptRecord } from '../src/core/transcript.ts';
 
@@ -257,19 +258,6 @@ export async function* readJsonl<T>(file: string): AsyncGenerator<T> {
     // 正在写的末行可能只有半截
     try { yield JSON.parse(line) as T; } catch { continue; }
   }
-}
-
-/** log.N.jsonl 的 N 越大越旧;旧→新排,log.jsonl 最后 */
-export function logFiles(runDir: string): string[] {
-  if (!existsSync(runDir)) return [];
-  const gens = readdirSync(runDir)
-    .map((n) => /^log\.(\d+)\.jsonl$/.exec(n))
-    .filter((m): m is RegExpExecArray => m !== null)
-    .map((m) => Number(m[1]))
-    .sort((a, b) => b - a)
-    .map((n) => join(runDir, `log.${n}.jsonl`));
-  const head = join(runDir, 'log.jsonl');
-  return existsSync(head) ? [...gens, head] : gens;
 }
 
 export async function* readLog(runDir: string): AsyncGenerator<LogRecord> {
