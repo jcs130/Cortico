@@ -291,3 +291,46 @@ it('requires the tool, category and structured reason in an optional rejection p
       .rejects.toThrow(/rejection rule/);
   }
 });
+
+it('masks the complete encoded reference consistently across captions and arguments without case folding',()=>{
+  const mask=redactor();
+  const token=Buffer.from(JSON.stringify({scope:'public-test-fixture',offset:12})).toString('base64url')+'.'+'b'.repeat(43);
+  const caption='page '+JSON.stringify({next:token});
+  const safe=JSON.parse(mask.args(JSON.stringify({cursor:token}))).cursor;
+  expect(safe).toMatch(/^\[anon-[a-f0-9]{12}\]$/u);
+  expect(mask.payload(caption)).toBe('page '+JSON.stringify({next:safe}));
+  expect(mask.text(token.slice(0,-1)+'B')).not.toBe(safe);
+  expect(mask.text(token.split('.')[0]!)).not.toContain('eyJ');
+  expect(mask.text(JSON.stringify(caption))).toContain(safe);
+  expect(mask.text(mask.text(token))).toBe(safe);
+  const id=[8,4,4,4,12].map(n=>'d'.repeat(n)).join('-');
+  expect(mask.text('r_'+id)).toBe('r_'+mask.text(id));
+  expect(mask.text('r_'+id)).not.toContain(id);
+});
+
+it('omits raw binary attachments even in escaped embedded receipts and retains schema shapes',()=>{
+  const mask=redactor();
+  const blob={serializedRecordBase64:'QS8vQj0=',audio_base64:'AA9+'};
+  for(const raw of [JSON.stringify(blob),'receipt '+JSON.stringify(blob),JSON.stringify(JSON.stringify(blob))]){
+    expect(mask.payload(raw)).not.toMatch(/QS8vQj0|AA9/);
+  }
+  expect(mask.text('data:audio/wav;base64,QS8vQj0=')).toBe('[redacted]');
+  expect(JSON.parse(mask.args(JSON.stringify(blob)))).toEqual({serializedRecordBase64:'[redacted]',audio_base64:'[redacted]'});
+  const schema={properties:{serializedRecordBase64:{type:'string'}}};
+  expect(mask.clean(schema,true)).toEqual(schema);
+});
+
+it('removes host media paths, including quoted receipts with spaces and escaped delimiters', () => {
+  const r=redactor();
+  const original={rawWav:'V:/Application/media/a b.wav', state:'ok', path:'C:\\Users\\alice\\Private\\record.json'};
+  const masked={rawWav:'[redacted]',state:'ok',path:'[redacted]'};
+  expect(JSON.parse(r.args(JSON.stringify(original)))).toEqual(masked);
+  const nested=JSON.stringify({caption:JSON.stringify(original)});
+  expect(JSON.parse(JSON.parse(r.text(nested)).caption)).toEqual(masked);
+  expect(r.text('已写 file:///C:/secret.json，仍可查看。')).toBe('已写 [redacted]，仍可查看。');
+  expect(r.text('日志 /home/observer/rec/trace.json 结束')).toBe('日志 [redacted] 结束');
+  expect(r.text(String.raw`"\\server\private\media file.wav"`)).toBe('"[redacted]"');
+  const keep='https://example.org/users/view /home 自定义 example.json minecraft:overworld';
+  expect(r.text(keep)).toBe(keep);
+  expect(r.text(JSON.stringify(masked))).toBe(JSON.stringify(masked));
+});
