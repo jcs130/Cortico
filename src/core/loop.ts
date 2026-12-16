@@ -56,6 +56,7 @@ import {
   normalizeDisclosureConfig,
   partitionToolsForScene,
   renderDisclosureIndex,
+  restrictChoices,
   resolveDeferredWorldIds,
   resolveDisclosureScene,
   splitWorldPrompts,
@@ -1460,7 +1461,7 @@ export class MainLoop {
   private async roundsInScope(generation: number): Promise<void> {
     const { llm, session, log, bus, decl, persona } = this.d;
     const batchSchemas = this.getToolSchemas();
-    const conditionalTools = this.toolDefs.filter(def => def.availableToModel);
+    const conditionalTools = this.toolDefs.filter(def => def.availableToModel || def.unavailableChoices);
     const endingTools = new Set(this.toolDefs.filter(def => def.endsTurn).map(def => def.name));
     const silentExit = this.guidance?.silentExitTool;
     const caps = decl.rounds();
@@ -1544,7 +1545,12 @@ export class MainLoop {
       let schemas = batchSchemas;
       for (const def of conditionalTools) {
         try {
-          if (def.availableToModel?.() === false) schemas = schemas.filter(s => s.name !== def.name);
+          if (def.availableToModel?.() === false) {
+            schemas = schemas.filter(s => s.name !== def.name);
+            continue;
+          }
+          const restriction = def.unavailableChoices?.();
+          if (restriction) schemas = schemas.map(s => s.name === def.name ? restrictChoices(s, restriction) : s);
         } catch { /* Keep the tool visible if the availability check fails. */ }
       }
       // After a fourth consecutive identical opted-in read despite feedback,

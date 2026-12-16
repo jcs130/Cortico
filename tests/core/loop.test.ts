@@ -3539,6 +3539,47 @@ describe("MainLoop endsTurn", () => {
     assertPairing(rig.session.messages);
   });
 
+  it('narrows one declared choice only while its World reports it unavailable, including on the wire', async () => {
+    const all = ['read','write','list'];
+    const action = { type:'string', enum:all };
+    let writes = 0, closed = false;
+    const record: ToolDef = {
+      ...makeTool('record', ''),
+      handler: async args => {
+        if (args.action === 'write') { if (closed) return { failed:true, text:'still blocked' }; writes++; closed=true; }
+        if (args.action === 'read') closed=false;
+        return 'ok';
+      },
+      parameters: { type:'object', properties:{ action }, required:['action'], additionalProperties:false },
+      unavailableChoices: () => closed ? { property:'action', values:['write','not-in-menu'] } : undefined,
+    };
+    rig = makeRig({worlds:[makeFakeIO('notebook',[record,endTurn])]});
+    const native: string[][] = [];
+    const respond = rig.llm.respond.bind(rig.llm);
+    rig.llm.respond = async (req, options) => {
+      const body=buildResponsesBody(req, options ?? {}, {});
+      const named=(body.tools as {name:string;parameters:{properties:{action:{enum:string[]}}}}[]).find(t=>t.name==='record');
+      if(named)native.push(named.parameters.properties.action.enum);
+      return respond(req,options);
+    };
+    rig.start();
+    await until(() => rig.llm.calls.length > 0);
+    const base=native.length;
+    rig.llm.script(
+      toolReply([{name:'record',id:'first',args:{action:'write'}}]),
+      toolReply([{name:'record',id:'stale',args:{action:'write'}}]),
+      toolReply([{name:'record',id:'read',args:{action:'read'}}]),
+      toolReply([{name:'end_turn',id:'done'}]),
+    );
+    rig.pushEvent('start');
+    await until(() => rig.session.messages.some(m=>m.tool_call_id==='done'));
+    expect(native.slice(base)).toEqual([all,['read','list'],['read','list'],all]);
+    expect(writes).toBe(1);
+    expect(rig.loop.getToolSchemas().find(t=>t.name==='record')?.parameters).toEqual(record.parameters);
+    expect(all).toEqual(['read','write','list']);
+    assertPairing(rig.session.messages);
+  });
+
   it('temporarily omits an unavailable tool from native requests without changing dispatch or the mounted list', async () => {
     let ready = true;
     let sends = 0;
