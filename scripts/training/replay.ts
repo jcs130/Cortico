@@ -131,21 +131,28 @@ function historyMenus(ix: Index, snapshots: ReturnType<typeof verifiedSnapshots>
   const scopes = new Map<string, string>();
   return (items: ObjectRow[], meta: ObjectRow) => {
     const scope = asText(meta.serverScope);
+    let missingTerminal = false;
     const valid = items.every(item => {
       if (item.type !== 'function_call') return true;
       const id = item.call_id;
       if (typeof id !== 'string' || !id) return false;
       // Synthetic event frames have no tool invocation in the main session.
       if (item.name === 'external_event_frame' && !ix.calls.has(id)) return true;
-      return scopes.get(id) === scope && ix.calls.get(id)?.tool === item.name;
+      const entry = ix.calls.get(id);
+      if (!entry || scopes.get(id) !== scope || entry.tool !== item.name) return false;
+      // An admission can still be live here. Only require a unique eventual
+      // outcome in this run. Never add it to the model's historical input.
+      if (entry.submitted === true && !verifiedOutcome(entry, ix)) missingTerminal = true;
+      return true;
     });
+    const reason = !valid ? 'unverified_history_menu' : missingTerminal ? 'unverified_history_outcome' : undefined;
     const response = asText(meta.responseId);
     const calls = ix.outputs.get(response)?.filter(c => c.type === 'function_call');
     if (calls?.length) {
       // A pinned slice may omit the origin, so check its own menu before the
       // version filter. A missing or damaged snapshot can't certify a call.
       let tools: Tool[];
-      try { tools = snapshots(meta).tools; } catch { return valid; }
+      try { tools = snapshots(meta).tools; } catch { return reason; }
       for (const call of calls) {
         const id = call.call_id;
         if (typeof id !== 'string') continue;
@@ -155,7 +162,7 @@ function historyMenus(ix: Index, snapshots: ReturnType<typeof verifiedSnapshots>
         }
       }
     }
-    return valid;
+    return reason;
   };
 }
 
@@ -190,10 +197,10 @@ async function* frames(dir: string, ix: Index, snapshots: ReturnType<typeof veri
       const origin = ix.calls.get(id)?.resp;
       return typeof origin !== 'string' || !completed.has(origin);
     });
-    const verified = checkHistory?.(items, meta);
+    const historyIssue = checkHistory?.(items, meta);
     completed.add(meta.responseId);
     if (brokenHistory) { skip('unverified_history'); continue; }
-    if (verified === false) { skip('unverified_history_menu'); continue; }
+    if (historyIssue) { skip(historyIssue); continue; }
     if (meta.multimodal !== false) { skip('unsupported_request'); continue; }
     // Preserve the delta chain even when the active prompt changes mid-run.
     if (fingerprint.some(k => slice[k] !== undefined && meta[k] !== slice[k])) { skip('other_version'); continue; }
@@ -232,18 +239,25 @@ async function* frames(dir: string, ix: Index, snapshots: ReturnType<typeof veri
   }
 }
 
+const terminalKinds = new Set(['done', 'blocked', 'failed', 'cancelled', 'partial']);
+function verifiedOutcome(row: ObjectRow, ix: Index) {
+  const done = ix.outcomes.get(asText(row.call));
+  if (row.submitted !== true || typeof row.taskId !== 'string' || !row.taskId ||
+      typeof row.mod !== 'string' || !row.mod || !done || done.source !== row.mod || done.taskId !== row.taskId ||
+      done.operationId !== row.operationId || done.decisionId !== row.decisionId ||
+      typeof done.terminalStatus !== 'string' || !terminalKinds.has(done.terminalStatus)) return undefined;
+  return done;
+}
+
 function proof(row: ObjectRow, ix: Index, redact: Redactor): Evidence {
   const call = asText(row.call);
-  const done = ix.outcomes.get(call);
-  const verified = row.submitted === true && typeof row.taskId === 'string' && !!row.taskId &&
-    typeof row.mod === 'string' && done && done.source === row.mod && done.taskId === row.taskId &&
-    done.operationId === row.operationId && done.decisionId === row.decisionId;
+  const done = verifiedOutcome(row, ix);
   return {
     id: redact.text(call), tool: asText(row.tool), kind: asText(row.outcomeKind),
     ...(typeof row.taskId === 'string' && { taskId: redact.text(row.taskId) }),
     ...(typeof row.operationId === 'string' && { operationId: redact.text(row.operationId) }),
     ...(typeof row.decisionId === 'string' && { decisionId: redact.text(row.decisionId) }),
-    ...(verified && done && { terminalStatus: asText(done.terminalStatus),
+    ...(done && { terminalStatus: asText(done.terminalStatus),
       ...(typeof done.skill === 'string' && /^[\w,.-]{1,160}$/u.test(done.skill) && { skill: redact.text(done.skill) }),
       milestone: typeof done.goalMilestoneAdvanced === 'boolean' ? done.goalMilestoneAdvanced : null }),
   };
