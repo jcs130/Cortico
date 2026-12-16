@@ -2054,7 +2054,7 @@ export class MainLoop {
           const count = (unknownNames.get(call.name) ?? 0) + 1;
           unknownNames.set(call.name,count);
           if (count >= 2) terminalCount++;
-          out = { text: unknownToolReceipt(call.name, available, schemas), failed: true, trace: { outcomeKind: 'fail_schema' } };
+          out = { text: unknownToolReceipt(call.name, available, schemas, parseToolArgs(call.arguments)), failed: true, trace: { outcomeKind: 'fail_schema' } };
           withAnchors({ call: call.call_id }, () => recordToolCall(this.d.toolLog, decl.id, call.name, null, Date.now(), out));
         } else {
           const args = parseToolArgs(call.arguments);
