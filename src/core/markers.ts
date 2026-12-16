@@ -24,9 +24,41 @@ export const PENDING_IN_MAIN_THREAD = '[result pending in the main thread]';
 /** 工具名不在本 session 的工具表里 */
 export const UNKNOWN_TOOL = '[unknown tool]';
 
+type MenuEntry = { name: string; parameters: Record<string, unknown> };
+
+function fields(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>;
+}
+
+/** A flat call can match the item of a declared array. Describe only a
+ * unique, visible key path. Argument values are neither copied nor executed. */
+function arrayFieldPath(
+  prefix: string, terms: string[], keys: string[], exposed: string[], schemas: readonly MenuEntry[],
+): string | undefined {
+  if (!keys.length || keys.length > 6 || keys.some(k => !/^[a-zA-Z0-9_-]{1,32}$/.test(k))) return;
+  let match: string | undefined;
+  for (const { name, parameters } of schemas) {
+    if (!exposed.includes(name) || name.toLowerCase().split(/[_-]/, 1)[0] !== prefix) continue;
+    for (const [parent, definition] of Object.entries(fields(parameters.properties) ?? {})) {
+      if (!/^[a-zA-Z0-9_-]{1,32}$/.test(parent)) continue;
+      const array = fields(definition);
+      if (array?.type !== 'array' || (typeof array.maxItems === 'number' && array.maxItems < 1)) continue;
+      const item = fields(array.items);
+      const props = fields(item?.properties);
+      const required = item?.required;
+      if (item?.type !== 'object' || !props || !Array.isArray(required) ||
+          !required.some(k => typeof k === 'string' && terms.includes(k)) ||
+          !required.every(k => keys.includes(k)) || !keys.every(k => Object.hasOwn(props, k))) continue;
+      if (match) return;
+      match = name + '.' + parent + '[]{' + keys.join(', ') + '}';
+    }
+  }
+  return match && match.length <= 128 ? match : undefined;
+}
+
 /** Corrections may mention only names on the failed request's menu. */
 export function unknownToolReceipt(name: string, available: readonly string[],
-  schemas: readonly { name:string; parameters:Record<string,unknown> }[] = [],
+  schemas: readonly MenuEntry[] = [],
   attempted?: Record<string, unknown> | null): string {
   if (!/^[a-zA-Z0-9_-]{2,64}$/.test(name)) return UNKNOWN_TOOL;
   const parts = (s: string) => s.toLowerCase().split(/[_-]+/).map(word => word.replace(/([^s])s$/, '$1'));
@@ -50,6 +82,10 @@ export function unknownToolReceipt(name: string, available: readonly string[],
       && keys.every(k => Object.hasOwn(props,k))
       && (!Array.isArray(definition?.required) || definition.required.every(k => keys.includes(k)));
   }) : [];
+  if (!matches.length && prefix && terms.length) {
+    const path = arrayFieldPath(prefix, terms, keys, exposed, schemas);
+    if (path) return UNKNOWN_TOOL + ' [schema] ' + path;
+  }
   const exactKeys = matches.length === 1;
   const related = exactKeys ? matches : nearby.slice(0, 3);
   if (!related.length) return UNKNOWN_TOOL;
