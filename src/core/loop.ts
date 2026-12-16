@@ -1594,7 +1594,7 @@ export class MainLoop {
         if (!world.requestState) continue;
         try {
           const hint = world.requestState();
-          if (hint) outbound.push(message('developer', hint, { ephemeral: true }));
+          if (hint) outbound.push(message('developer', hint, { ephemeral: true, requestStateSource: world.id }));
         } catch (err) { log.warn('World 状态读取失败', { id: world.id, err }); }
       }
       const ctx: ToolCallContext = {

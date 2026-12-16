@@ -12,6 +12,8 @@ export interface ItemOrigin {
 export interface ContextMeta {
   ts?: string;
   ephemeral?: true;
+  /** Internal provenance of a per-request World state, never a field on the wire. */
+  requestStateSource?: string;
   /** A Persona's one-request response to a rejected tool generation. */
   toolGenerationRepair?: true;
   /** Recorded only at non-dispatch, never inferred from a tool’s own status. */

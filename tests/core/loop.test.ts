@@ -5326,6 +5326,23 @@ describe('MainLoop · 空闲纯文本独白结构化纠正（防原地静止与 
     expect(spy).toHaveBeenCalledTimes(1);
   });
 
+  it('prefers the fresh idle state to old travel receipts with one correction and no extra action', async () => {
+    const move = vi.fn(() => 'moved');
+    const end = { ...makeArgTool('end_turn', () => 'waiting'), endsTurn: true };
+    const world = makeFakeIO('mc-task-agent', [makeArgTool('mc_do', move), end]);
+    world.requestState = () => '[STATE] busy_task=none';
+    rig = guidedRig({ worlds: [world] });
+    const spy = vi.spyOn(rig.llm, 'respond');
+    rig.llm.script(textReply('prose without delivery'), toolReply([{ name: 'end_turn', id: 'silent' }]));
+    rig.start();
+    rig.pushEvent('[Minecraft] 正在做任务 #8');
+    await until(() => spy.mock.calls.length >= 2);
+    expect(spy.mock.calls[1][0].tool_choice).toBe('required');
+    expect(JSON.stringify(spy.mock.calls[1][0])).not.toMatch(/requestStateSource|prose without delivery/u);
+    expect(JSON.stringify(rig.session.messages)).not.toContain('[STATE]');
+    expect(move).not.toHaveBeenCalled();
+  });
+
   it('asks for one tool choice with a silent exit and drops repeated undelivered prose', async () => {
     const end = {...makeArgTool('end_turn',()=> 'waiting'), endsTurn:true};
     rig = guidedRig({ worlds:[makeFakeIO('test',[makeArgTool('mc_do',()=> 'ok'),end])] });
