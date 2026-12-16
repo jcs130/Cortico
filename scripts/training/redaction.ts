@@ -12,7 +12,14 @@ const secretToken = /\b(?:sk-[a-z0-9_-]{12,}|gh[pousr]_[\w]{20,}|github_pat_[\w]
 const basicAuth = /\b(https?|wss?):\/\/[^/\s@]+:[^/\s@]+@/ig;
 const keyBlock = /-----BEGIN [\w ]*PRIVATE KEY-----[\s\S]*?(?:-----END [\w ]*PRIVATE KEY-----|$)/g;
 const address = /\b(?:10\.\d{1,3}|127\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01])|169\.254)\.\d{1,3}\.\d{1,3}\b(?::\d+)?|\[(?:::1|f[cd][0-9a-f:]+|fe80:[0-9a-f:]+)\](?::\d+)?/ig;
-const personal = /\b(?:[\w.+-]+@[\w.-]+\.[a-z]{2,}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})\b/ig;
+const personal = /\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b|(?<![a-f\d])[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?![a-f\d])/ig;
+// Long base64url-encoded JSON may include scope IDs or secrets. Cover a
+// signature as part of the same reference, including in prose and escaped
+// receipts. Never execute or expand an opaque token to find what it contains.
+const opaque = /eyJ[A-Za-z0-9_-]{24,}={0,2}(?:\.[A-Za-z0-9_-]{8,})*/g;
+const binaryField = /^(?:serialized\w{0,32}base64|(?:image|audio|payload|binary|file)[_-]?base64)$/i;
+const binaryText = /((?:serialized\w{0,32}base64|(?:image|audio|payload|binary|file)[_-]?base64)[\\'"]*\s*[:=]\s*[\\'"]*)[A-Za-z0-9+/_=-]+/ig;
+const mediaUrl = /data:[a-z0-9.+-]+\/[a-z0-9.+-]+;base64,[a-z0-9+/_=-]+/ig;
 export const MASK = '[redacted]';
 
 /** Redact JSON arguments as JSON, never by editing their serialized delimiters. */
@@ -34,6 +41,9 @@ export function redactor(values: readonly string[] = []) {
       .replace(pin, '$1' + MASK)
       .replace(/\b(Bearer|Basic)\s+[a-z0-9+/_.=-]{8,}/ig, '$1 ' + MASK)
       .replace(secretToken, MASK)
+      .replace(binaryText, '$1' + MASK)
+      .replace(mediaUrl, MASK)
+      .replace(opaque, s => '[anon-' + digest(s).slice(0, 12) + ']')
       .replace(address, MASK)
       .replace(personal, s => '[anon-' + digest(s.toLowerCase()).slice(0, 12) + ']');
   }
@@ -42,7 +52,7 @@ export function redactor(values: readonly string[] = []) {
     if (Array.isArray(value)) return value.map(x => clean(x, schema));
     if (!value || typeof value !== 'object') return value;
     return Object.fromEntries(Object.entries(value).map(([key, v]) => [
-      text(key), !schema && privateField.test(key) ? MASK : clean(v, schema),
+      text(key), !schema && (privateField.test(key) || (binaryField.test(key) && typeof v==='string')) ? MASK : clean(v, schema),
     ]));
   }
   function payload(value: string): string {
