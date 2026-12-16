@@ -43,6 +43,8 @@ export interface ResponsesInputOptions {
   syntheticReasoningText?: string;
   /** Plaintext replay only; default true. False sends no synthetic reasoning item. */
   sendSyntheticReasoning?: boolean;
+  /** Keep trailing local one-request developer text in input on endpoints that accept it. */
+  inlineEphemeralDeveloper?: boolean;
 }
 
 /**
@@ -50,7 +52,7 @@ export interface ResponsesInputOptions {
  * instance, module, compatibility domain and model match this request. Plaintext replay: a reasoning
  * item re-enters as `reasoning_text` without its signed block, one with no text only by the encrypted rule; the turn after the last user message is always replayed, earlier
  * turns follow `keepThinking`; unless `sendSyntheticReasoning` is false, a function call without an
- * origin gets a synthetic reasoning item when none already precedes it. System and developer text is joined into instructions.
+ * origin gets a synthetic reasoning item when none already precedes it. System and developer text is joined into instructions by default.
  * An item recorded from another instance, module or compatibility domain goes out without its
  * optional `id`, since another server rejects ids it did not issue; `call_id` stays, and items
  * without a recorded origin keep theirs.
@@ -68,6 +70,18 @@ export function responsesInput(
   const plaintext = opts.reasoningReplay === 'plaintext';
   const entries = requestContext(request, options);
   const roundStart = plaintext ? lastUserMessage(entries) : -1;
+  // Hoisting a changing one-request suffix into instructions invalidates the
+  // entire dialogue prefix. Keep only a contiguous local text suffix in place.
+  let inlineFrom = entries.length;
+  if (opts.inlineEphemeralDeveloper) {
+    while (inlineFrom > 0) {
+      const { item, context } = entries[inlineFrom - 1]!;
+      if (item.type !== 'message' || item.role !== 'developer' || !context.ephemeral
+        || context.head || context.origin || context.blobs?.length
+        || (typeof item.content !== 'string' && !item.content.every(part => part.type === 'input_text'))) break;
+      inlineFrom--;
+    }
+  }
   entries.forEach((entry, index) => {
     const item = entry.item;
     const owner = entry.context.origin;
@@ -91,7 +105,9 @@ export function responsesInput(
       if (!sameService || owner?.model !== request.model) return;
     }
     if (item.type === 'message' && (item.role === 'system' || item.role === 'developer')) {
-      systems.push(typeof item.content === 'string' ? item.content : item.content.map(part => 'text' in part ? part.text : '').join(''));
+      const text = typeof item.content === 'string' ? item.content : item.content.map(part => 'text' in part ? part.text : '').join('');
+      if (index >= inlineFrom && input.length) input.push({ type: 'message', role: 'developer', content: text });
+      else systems.push(text);
       return;
     }
     if (plaintext && opts.sendSyntheticReasoning !== false && item.type === 'function_call' && !entry.context.origin && input.at(-1)?.type !== 'reasoning')
