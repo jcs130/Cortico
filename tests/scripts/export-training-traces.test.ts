@@ -270,3 +270,24 @@ it('masks shared destinations in plain text, nested JSON and arguments without h
   expect(batch).toMatchObject({sft:0,dpoRejected:1,skipped:{masked_target:2}});
   for(const f of Object.keys(batch.files)) expect(read(join(args.out,f))).not.toMatch(/exampleKey89|TEST_ONLY/);
 });
+
+it('requires the tool, category and structured reason in an optional rejection policy', async () => {
+  const args = setup();
+  example(args.runs, undefined, 'denials');
+  const allow = {tool:'query',label:'fail_cooldown',code:'write_throttled'};
+  const options = {rejectionRules:[allow]};
+  const verified = await exportTraces({...args,curation:options});
+  expect(verified).toMatchObject({sft:1,dpoRejected:3,skipped:{unverified_rejection:4},
+    byReason:{fail_cooldown:3},curation:{rejectionRuleCount:1}});
+  expect(read(join(args.out,'report.json'))).not.toContain('write_throttled');
+  for (const other of [{tool:'act'}, {label:'fail_busy'}, {code:'another'}]) {
+    const curation = {rejectionRules:[{...allow,...other}]};
+    const alt = await exportTraces({...args,out:args.out+Object.keys(other)[0],curation});
+    expect(alt).toMatchObject({sft:1,dpoRejected:0,skipped:{unverified_rejection:7}});
+  }
+  for (const bad of [[], [{...allow,tool:'*'}], [{...allow,label:'ok'}], [{...allow,code:['write_throttled']}],
+    [{...allow,source:'secret'}], null]) {
+    await expect(exportTraces({...args,out:args.out+'-invalid',curation:{rejectionRules:bad as never}}))
+      .rejects.toThrow(/rejection rule/);
+  }
+});

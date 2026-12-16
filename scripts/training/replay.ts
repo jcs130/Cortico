@@ -205,11 +205,25 @@ export function partition(key: string, val: number): 'train' | 'val' {
   return parseInt(digest('v1:' + key).slice(0, 8), 16) / 0x100000000 < val ? 'val' : 'train';
 }
 
+export type RejectionRule = { tool: string; label: string; code: string };
+
 export type CurationOptions = {
+  /** Positive rows are not affected. Do not infer cause from the receipt's natural language. */
+  rejectionRules?: readonly RejectionRule[];
   strictTurns?: boolean; dedupRejectionsSeconds?: number;
   maxInputTokens?: number; excludeUnknownHistory?: boolean;
 };
 export function validateCuration(options: CurationOptions) {
+  const rules = options.rejectionRules;
+  if (rules !== undefined) {
+    const token = (v: unknown) => typeof v === 'string' && /^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,99}$/.test(v);
+    if (!Array.isArray(rules) || rules.length < 1 || rules.length > 1024) throw Error('expected 1..1024 rejection rules');
+    for (const r of rules) {
+      if (!object(r) || Object.keys(r).sort().join() !== 'code,label,tool' ||
+          !token(r.tool) || !token(r.code) || typeof r.label !== 'string' ||
+          !(rejected.has(r.label) || r.label === 'redundant_poll')) throw Error('invalid rejection rule');
+    }
+  }
   if (options.strictTurns !== undefined && typeof options.strictTurns !== 'boolean') throw Error('expected boolean strictTurns');
   if (options.excludeUnknownHistory !== undefined && typeof options.excludeUnknownHistory !== 'boolean') {
     throw Error('expected boolean excludeUnknownHistory');
@@ -326,6 +340,15 @@ export async function* replay(dir: string, header: ObjectRow, redact: Redactor, 
       }
       if (row && options.excludeUnknownHistory && row.messages.slice(0, row.targetStart).some(
         m => m.role === 'tool' && m.content?.startsWith(UNKNOWN_TOOL))) { skip('unknown_history'); return; }
+      if (row?.kind === 'dpo_rejected' && options.rejectionRules) {
+        const call = f.log[0];
+        // A transport may have historically assigned a broad rejection category to
+        // repeated failures with unrelated causes. Be strict even for a known tool.
+        if (!options.rejectionRules.some(rule => rule.tool === call.tool &&
+          rule.label === row.label && rule.code === call.code)) {
+          skip('unverified_rejection'); return;
+        }
+      }
       if (repeated(f, row)) { skip('repeated_rejection'); return; }
       return row;
     }
