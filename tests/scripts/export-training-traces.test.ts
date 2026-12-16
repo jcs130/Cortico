@@ -412,3 +412,30 @@ it('checks original menus across disclosure changes and exempts synthetic events
     .toMatchObject({examples:0, skipped:{unverified_history_menu:4}});
   await expect(exportTraces({...other, out:other.out+'-invalid', curation:{singleRunHistory:1 as any}})).rejects.toThrow('singleRunHistory');
 });
+
+it.each(['missing', 'duplicate', 'taskId', 'operationId', 'decisionId', 'source', 'terminalStatus'])(
+  'excludes unverified %s outcomes only while their admissions are retained', async field => {
+    const args = setup(), dir = example(args.runs, undefined, 'new-input');
+    const file = join(dir, 'task_outcomes.jsonl');
+    const original = read(file);
+    const row = JSON.parse(original);
+    row[field] = 'unknown';
+    writeFileSync(file, field === 'missing' ? '' : field === 'duplicate' ? original + original : JSON.stringify(row) + '\n');
+    expect(await exportTraces({...args, curation:{singleRunHistory:true}})).toMatchObject({
+      sft:0, dpoRejected:1, byReason:{redundant_poll:1}, skipped:{unverified_history_outcome:2},
+    });
+    expect(await exportTraces({...args, out:args.out+'-relaxed'})).toMatchObject({sft:0, dpoRejected:2});
+  },
+);
+
+it.each(['blocked', 'partial', 'failed', 'cancelled'])('allows known %s history without promoting the action', async status => {
+  const args = setup(), dir = example(args.runs);
+  const file = join(dir, 'task_outcomes.jsonl');
+  const row = JSON.parse(read(file));
+  row.terminalStatus = status;
+  row.reason = 'never copy later evidence into the input';
+  writeFileSync(file, JSON.stringify(row) + '\n');
+  const result = await exportTraces({...args, curation:{singleRunHistory:true}});
+  expect(result).toMatchObject({sft:0, dpoRejected:2});
+  for (const name of Object.keys(result.files)) expect(read(join(args.out, name))).not.toContain(row.reason);
+});
