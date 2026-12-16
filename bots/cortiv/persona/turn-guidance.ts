@@ -58,6 +58,23 @@ function voiceAddressesDanmaku(voiceText: string, item: { user: string; text: st
   return false;
 }
 
+// Only the fresh World suffix may supersede an old task receipt. An unknown
+// queue, a held body or a delegated step is not a confirmed idle observation.
+function activeBodyThisRequest(records: readonly ContextRecord[]): boolean | undefined {
+  let idle = false;
+  for (let i = records.length - 1; i >= 0; i--) {
+    const entry = records[i];
+    const source = entry.context.requestStateSource;
+    if (!source || !entry.context.ephemeral || !hasRole(entry, 'developer')) break;
+    if (!GAME_CHANNELS.has(source)) continue;
+    const head = textOf(entry).split('\n', 1)[0];
+    if (!head.startsWith('[STATE] busy_task=')) continue;
+    if (head !== '[STATE] busy_task=none') return true;
+    idle = true;
+  }
+  return idle ? false : undefined;
+}
+
 const IDLE_WAKE_RE = /当前无执行中或排队的身体任务|身体已原地空闲|\[system\] 已安静/u;
 /** Fallback: 连续空闲唤醒下只用 end_turn 结束而不采取任何行动时，达到此阈值后于下一轮附带一次语义提醒（不拦截 end_turn）。 */
 const IDLE_END_TURN_STREAK_NOTICE = 3;
@@ -208,7 +225,7 @@ export class LiveTurnGuidance implements TurnGuidance {
       recentWindow.lastIndexOf('手上没有在做的事'),
       recentWindow.lastIndexOf('goto 已达成'),
     );
-    const hasActiveTaskInContext = lastAcceptedIdx > lastTerminalIdx;
+    const hasActiveTaskInContext = activeBodyThisRequest(outbound) ?? (lastAcceptedIdx > lastTerminalIdx);
     const lastViewStartedIdx = Math.max(
       recentWindow.lastIndexOf('已受理。结果将随事件送达'),
       recentWindow.lastIndexOf('同类观察正在进行'),
