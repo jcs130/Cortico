@@ -13,7 +13,7 @@
 |---|---|
 | `run.json` | 运行清单和首个有效请求的配置、模型、作用域与版本指纹。登录期间 `provisional` 可能为真 |
 | `snapshots/<sha256>.txt`、`snapshots/<sha256>.json` | 系统文本与实际请求的工具定义，按内容去重 |
-| `request-context.jsonl` | 主循环在调用前冻结文本输入，返回后按响应 ID 关联并增量存储 |
+| `request-context.jsonl` | 主循环在调用前冻结文本输入，按响应 ID 增量存储。流中断时已有 ID 的请求以 `failed` 或 `cancelled` 留作回执归因，不作为训练目标，也不决定首个有效请求的版本 |
 | `task_outcomes.jsonl` | 同一个 World 与任务 ID 下，能和首次提交关联的异步终态 |
 | `events.jsonl` | 事件库分片;cursor 跨 run 全局单调 |
 | `log.jsonl` | 运行日志,64 MiB 轮转成 `log.1.jsonl`… |

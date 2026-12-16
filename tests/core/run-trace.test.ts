@@ -109,3 +109,14 @@ it('applies only the producer view without changing raw events, other sources, a
   expect(events[1].text).toBe('value-2');
   expect(eventView(events, [{ ...world, projectEventBatch() { throw new Error('offline'); } }], vi.fn())).toEqual(events);
 });
+
+it('keeps failed and cancelled streams available for joins without pinning the run opening to them', () => {
+  const { trace, read, rows } = setup();
+  const request = { model: 'm', input: [], tools: [] } as Request;
+  trace.bootstrap(request, []);
+  for (const status of ['failed', 'cancelled', 'completed']) {
+    trace.prepare(request, [])!({ responseId: status, status, model: status + '-model' });
+  }
+  expect(rows('request-context.jsonl').map(row => row.status)).toEqual(['failed', 'cancelled', 'completed']);
+  expect(JSON.parse(read('run.json'))).toMatchObject({ provisional: false, providerModel: 'completed-model' });
+});

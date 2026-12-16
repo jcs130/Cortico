@@ -1670,9 +1670,13 @@ export class MainLoop {
         } });
       };
       // 生成请求一律流式:onEvent 总是传给 provider。外化判定、提前派发和 tap 只在有 tap 时运行。
+      let streamId: string | undefined;
       const onEvent = (event: StreamEvent): void => {
         if (!this.active(generation) || flight.controller.signal.aborted) return;
-        if (event.type === 'response.created') setAnchors({ resp: event.response.id });
+        if (event.type === 'response.created') {
+          streamId = event.response.id;
+          setAnchors({ resp: streamId });
+        }
         if (ttftMs === null && ('delta' in event || event.type === 'response.output_item.added')) ttftMs = Date.now() - roundStart;
         if (!tap) return;
         const tappedEffect = tap.externalizes ? tap.externalizes(event) : defaultExternalizes(event);
@@ -1696,13 +1700,23 @@ export class MainLoop {
           if (repairingTextOnly && silentExit && endingTools.has(silentExit)
             && request.tools?.some(tool => tool.name === silentExit)) request.tool_choice = 'required';
           const record = this.d.trace?.prepare(request, this.d.worlds.visible());
-          res = await llm.respond(request, {
-            context: outbound, nativeSpec: spec, onEvent,
-            ...(persona.onToolGenerationRejected ? { toolGenerationRecovery: true } : {}),
-            role: decl.id,
-            sessionId: this.mainTrack?.id,
-            signal: flight.controller.signal,
-          });
+          try {
+            res = await llm.respond(request, {
+              context: outbound, nativeSpec: spec, onEvent,
+              ...(persona.onToolGenerationRejected ? { toolGenerationRecovery: true } : {}),
+              role: decl.id,
+              sessionId: this.mainTrack?.id,
+              signal: flight.controller.signal,
+            });
+          } catch (error) {
+            // An eager tool can finish before its stream fails. Keep the request
+            // joinable without admitting a partial response as a training target.
+            const failure = error instanceof GenerationError ? error : undefined;
+            const responseId = failure?.partial?.id || streamId;
+            if (responseId) record?.({ responseId, status: flight.controller.signal.aborted ? 'cancelled' : 'failed',
+              model: failure?.origin.model || spec.model, inputTokens: failure?.attempts.at(-1)?.meters.input });
+            throw error;
+          }
           ctx.decisionModel = res.origin.model || spec.model;
           record?.({ responseId: res.response.id, status: res.response.status ?? 'unknown',
             model: res.origin.model, inputTokens: res.attempts.at(-1)?.meters.input });

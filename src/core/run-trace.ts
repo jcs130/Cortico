@@ -130,8 +130,10 @@ export class RunTrace {
           // Login can finish after the first response. Never label the whole run
           // unscoped when a single tracked World subsequently acquires its identity.
           const waiting = Object.keys(current.worldIdentities).length === 1 && !current.serverScope;
-          if (!waiting || !this.awaitingScope) this.setOpening(current, waiting);
-          this.awaitingScope = waiting;
+          if (status !== 'failed' && status !== 'cancelled') {
+            if (!waiting || !this.awaitingScope) this.setOpening(current, waiting);
+            this.awaitingScope = waiting;
+          }
           let keep = 0;
           // Periodic checkpoints allow independent recovery after a torn line.
           if (this.seq % 128 !== 0) {
