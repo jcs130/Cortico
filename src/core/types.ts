@@ -286,6 +286,8 @@ export interface ToolOutcome {
 export interface ToolDef extends ToolSchema {
   /** 主循环每轮发请求前同步查询。仅 false 暂时隐藏工具，执行权限仍由 handler 校验。 */
   availableToModel?(): boolean;
+  /** 可选。暂时从本次请求的顶层字符串枚举中移除不可用选项。由 World 同步返回，执行时仍须重新检查。 */
+  unavailableChoices?(): { property: string; values: readonly string[] } | undefined;
   /** 装配层按标签筛选。空数组表示不分类，组装主工具表时会告警。 */
   tags: readonly ToolTag[];
   /**

@@ -14,8 +14,32 @@ import type {
   ToolDisclosureConfig,
   ToolDisclosureScene,
   ToolOutcome,
+  ToolSchema,
   WorldPrefixContext,
 } from './types.ts';
+
+/** Request-local restriction on one declared string enum. Never widen a contract,
+ * mutate the batch catalogue or take a schema from a tool response. If a World
+ * loses its state, the original handler still guards every dispatched call. */
+export function restrictChoices<T extends ToolSchema>(tool: T, restriction: ReturnType<NonNullable<ToolDef['unavailableChoices']>>): T {
+  if (!restriction || typeof restriction.property !== 'string' || !Array.isArray(restriction.values)
+      || !restriction.values.length || !restriction.values.every(v => typeof v === 'string')) return tool;
+  const { property, values } = restriction;
+  const properties = tool.parameters.properties;
+  if (!properties || typeof properties !== 'object' || Array.isArray(properties)
+    || !Object.hasOwn(properties, property)) return tool;
+  const field = (properties as Record<string, unknown>)[property];
+  if (!field || typeof field !== 'object' || Array.isArray(field)) return tool;
+  const schema = field as Record<string, unknown>;
+  if (schema.type !== 'string' || !Array.isArray(schema.enum) || !schema.enum.every(v => typeof v === 'string')) return tool;
+  if (Object.keys(schema).some(k => !['type','enum','title','description','default','const'].includes(k))) return tool;
+  const remaining = schema.enum.filter(v => !values.includes(v));
+  // Never manufacture an unsatisfiable schema or contradict a constant/default.
+  if (!remaining.length || remaining.length === schema.enum.length ||
+      ['default', 'const'].some(k => Object.hasOwn(schema,k) && !remaining.some(v => v === schema[k]))) return tool;
+  return { ...tool, parameters: { ...tool.parameters,
+    properties: { ...properties, [property]: { ...schema, enum: remaining } } } };
+}
 
 export const TOOL_CATALOG_NAME = 'tool_catalog';
 export const CALL_DEFERRED_TOOL_NAME = 'call_deferred_tool';

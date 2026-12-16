@@ -9,6 +9,7 @@
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import { Core } from './fixture-core.ts';
+import { restrictChoices } from '../../src/core/tool-disclosure.ts';
 import type { LoadedConfig } from '../../src/core/config.ts';
 import type { BotConfig } from '../../bots/corti-soulmate/assemble.ts';
 import type { ToolCallContext, ToolDef } from '../../src/core/types.ts';
@@ -444,4 +445,17 @@ describe('Tool Disclosure · 渐进式工具披露与场景路由', () => {
       await core.stop();
     }
   });
+});
+
+it('leaves unrelated, empty and conflicting request projections at their original contract', () => {
+  const offer = (extra:Record<string,unknown> = {}) => ({name:'form',description:'form',
+    parameters:{properties:{action:{type:'string',enum:['add','list'],...extra}}}});
+  for (const [property,values,extra] of [
+    ['action',['add','list'],{}], ['action',[],{}], ['__proto__',['add'],{}],
+    ['action',['edit'],{}], ['action',['add'],{default:'add'}], ['action',['add'],{const:'add'}],
+    ['action',['add'],{type:'array'}], ['action',['add'],{enum:['add',0]}], ['action',['add'],{pattern:'^add$'}],
+  ] as const) {
+    const schema = offer(extra);
+    expect(restrictChoices(schema,{property,values})).toBe(schema);
+  }
 });
