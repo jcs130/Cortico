@@ -291,10 +291,13 @@ export type RejectionRule = { tool: string; label: string; code: string };
 export type CurationOptions = {
   /** Positive rows are not affected. Do not infer cause from the receipt's natural language. */
   rejectionRules?: readonly RejectionRule[];
-  strictTurns?: boolean; dedupRejectionsSeconds?: number;
+  declaredTargetFields?: boolean; strictTurns?: boolean; dedupRejectionsSeconds?: number;
   maxInputTokens?: number; excludeUnknownHistory?: boolean; singleRunHistory?: boolean;
 };
 export function validateCuration(options: CurationOptions) {
+  if (options.declaredTargetFields !== undefined && typeof options.declaredTargetFields !== 'boolean') {
+    throw Error('expected boolean declaredTargetFields');
+  }
   if (options.singleRunHistory !== undefined && typeof options.singleRunHistory !== 'boolean') {
     throw Error('expected boolean singleRunHistory');
   }

@@ -31,6 +31,7 @@ export async function exportTraces(args: {
   const pins = pinnedRuns(args.runPins, slice);
   const acceptSplit = splitBoundary();
   const curation = {
+    declaredTargetFields: args.curation?.declaredTargetFields,
     singleRunHistory: args.curation?.singleRunHistory,
     rejectionRules: args.curation?.rejectionRules,
     strictTurns: args.curation?.strictTurns ?? false, dedupRejectionsSeconds: args.curation?.dedupRejectionsSeconds ?? 0,
@@ -42,7 +43,7 @@ export async function exportTraces(args: {
   const policy = rejectionRules ? rejectionRules.map(({tool,label,code}) => ({tool,label,code})) : undefined;
   const stamp = policy && createHash('sha256').update(JSON.stringify(policy)).digest('hex');
   const reportOptions = { ...rest, ...(policy && { rejectionRuleCount: policy.length, rejectionRulesSha256: stamp }) };
-  const check = targetValidator();
+  const check = targetValidator(curation);
   const start = day(args.from), end = day(args.to);
   const val = args.val ?? 0.1;
   if (end < start || !Number.isFinite(val) || val < 0 || val >= 1) throw Error('bad date range or validation fraction');
@@ -121,7 +122,7 @@ export async function exportTraces(args: {
 
 async function main() {
   const {values: v} = parseArgs({ options: {
-    'rejection-rules': {type:'string'}, 'single-run-history': {type:'boolean'},
+    'rejection-rules': {type:'string'}, 'single-run-history': {type:'boolean'}, 'declared-target-fields': {type:'boolean'},
     'run-pins': {type:'string'}, 'max-input-tokens': {type:'string'}, 'exclude-unknown-history': {type:'boolean'},
     'strict-turns': {type:'boolean'}, 'dedup-rejections-seconds': {type:'string'},
     'system-sha256': {type:'string'}, 'tools-sha256': {type:'string'}, 'max-system-chars': {type:'string'},
@@ -137,6 +138,7 @@ async function main() {
     maxInputTokens:v['max-input-tokens'] === undefined ? undefined : Number(v['max-input-tokens']),
     excludeUnknownHistory:v['exclude-unknown-history'], singleRunHistory:v['single-run-history'],
     rejectionRules:v['rejection-rules'] === undefined ? undefined : JSON.parse(readTextFile(v['rejection-rules'])),
+    declaredTargetFields:v['declared-target-fields'],
     strictTurns:v['strict-turns'], dedupRejectionsSeconds:Number(v['dedup-rejections-seconds'] ?? '0'),
   }, slice:{
     systemPromptSha256:v['system-sha256']?.toLowerCase(), toolSchemaSha256:v['tools-sha256']?.toLowerCase(),

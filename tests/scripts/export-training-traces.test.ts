@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { exportTraces } from '../../scripts/export-training-traces.ts';
 import { checkExample, type Example } from '../../scripts/training/messages.ts';
+import { hasUndeclaredFields } from '../../scripts/training/target-validator.ts';
 import { redactor } from '../../scripts/training/redaction.ts';
 import { RunTrace } from '../../src/core/run-trace.ts';
 import { writeRunJson } from '../../src/core/run.ts';
@@ -75,7 +76,7 @@ function example(runs: string, id = 'r-20260101-000000-cafe', mode = 'done') {
   if (mode === 'interruption') input.push({ type:'message', role:'user', content:'new data' });
   if (mode === 'shrink-menu') tools.splice(0, 1);
   if (mode === 'stale-receipt') Object.assign(input.at(-1)!, {output:'overwritten'});
-  step('end_turn', 'ok');
+  step('end_turn', 'ok', false, 0, mode === 'extra-end' ? {reason:'unexpected'} : undefined);
   step('query', 'fail_busy', false, 0, mode === 'sensitive' ? {what:'inviteCode=TEST_ONLY'} : undefined);
   if (mode === 'new-input') input.splice(3);
   step('query', 'ok_reused');
@@ -262,6 +263,36 @@ it('checks positive targets against their recorded schema including a later end,
   }
   const result = await exportTraces(args);
   expect(result).toMatchObject({sft:1, dpoRejected:8, skipped:{invalid_sft_arguments:3, bad_tool_schema:3}});
+});
+
+it('optionally requires disclosed keys for successful targets, preserving the rejected labels', async () => {
+  const args = setup();
+  example(args.runs, 'r-20260101-000001-cafe', 'extra-end');
+  example(args.runs, 'r-20260101-000002-cafe');
+  expect(await exportTraces(args)).toMatchObject({sft:2, dpoRejected:4});
+  const curation = {declaredTargetFields:true};
+  expect(await exportTraces({...args, out:args.out+'-declared', curation})).toMatchObject({
+    sft:1, dpoRejected:4, curation, skipped:{undeclared_sft_arguments:1},
+  });
+  await expect(exportTraces({...args, curation:{declaredTargetFields:1 as any}})).rejects.toThrow('declaredTargetFields');
+});
+
+it('distinguishes plain nested arguments from maps, explicit open schemas and complex objects', () => {
+  const item = {type:'object', properties:{which:{type:'string'}}};
+  const schema = {properties:{steps:{type:'array', items:item}}};
+  const value = JSON.parse('{"steps":[{"which":"text"},{"constructor":"unexpected"}]}');
+  expect(hasUndeclaredFields(schema, value)).toBe(true);
+  expect(hasUndeclaredFields(schema, {steps:[{which:'text'}]})).toBe(false);
+  expect(hasUndeclaredFields({properties:{}}, {reason:'extra'})).toBe(true);
+  expect(hasUndeclaredFields({properties:{}}, {})).toBe(false);
+  for (const extra of [{additionalProperties:true}, {additionalProperties:{type:'string'}},
+    {patternProperties:{'^extra':{type:'string'}}}, {anyOf:[{required:['extra']}]},
+    {$ref:'#/$defs/named'}, {if:{required:['extra']}}, {allOf:[item]}]) {
+    expect(hasUndeclaredFields({properties:{},...extra}, {extra:'ok'})).toBe(false);
+  }
+  expect(hasUndeclaredFields({type:'object'}, {extra:'ok'})).toBe(false);
+  expect(hasUndeclaredFields({properties:{choices:item},additionalProperties:true},
+    {extras:1, choices:{unknown:1}})).toBe(true);
 });
 
 it('omits invalid history and over-budget turns without changing their neighbours', async () => {

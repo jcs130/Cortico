@@ -1,9 +1,34 @@
 import { Ajv2020, type ValidateFunction } from 'ajv/dist/2020.js';
-import type { Example } from './messages.ts';
+import { object, type Example } from './messages.ts';
 import { digest, MASK } from './redaction.ts';
 
+// The schema can legally permit keys the model was never shown. This is an optional
+// positive-label filter, separate from validation. Never rewrite the tool definition.
+// Leave maps, references, unions and conditional declarations to the original validator.
+const dynamicKeys = [
+  '$ref', '$dynamicRef', '$recursiveRef', 'oneOf', 'anyOf', 'allOf', 'if', 'then', 'else',
+  'dependentSchemas', 'dependencies', 'patternProperties', 'unevaluatedProperties',
+  'prefixItems', 'contains', 'unevaluatedItems',
+];
+export function hasUndeclaredFields(schema: unknown, value: unknown): boolean {
+  if (!object(schema) || !value || typeof value !== 'object' ||
+      dynamicKeys.some(k => Object.hasOwn(schema, k))) return false;
+  if (Array.isArray(value)) {
+    return value.some(item => hasUndeclaredFields(schema.items, item));
+  }
+  const props = schema.properties;
+  if (!object(props)) return false;
+  for (const [k, v] of Object.entries(value)) {
+    if (!Object.hasOwn(props, k)) {
+      // Explicit additionalProperties (including schema-valued) has its own semantics.
+      if (!Object.hasOwn(schema, 'additionalProperties')) return true;
+    } else if (hasUndeclaredFields(props[k], v)) return true;
+  }
+  return false;
+}
+
 /** Validate the exported payload after redaction. Scanner instances live for one export only. */
-export function targetValidator() {
+export function targetValidator({declaredTargetFields = false}: {declaredTargetFields?: boolean} = {}) {
   const cache = new Map<string, ValidateFunction | null>();
   function validator(schema: object): ValidateFunction | null {
     const key = digest(JSON.stringify(schema));
@@ -19,7 +44,7 @@ export function targetValidator() {
     return validate;
   }
 
-  return (row: Example): 'bad_tool_schema' | 'invalid_sft_arguments' | 'masked_target' | undefined => {
+  return (row: Example): 'bad_tool_schema' | 'invalid_sft_arguments' | 'undeclared_sft_arguments' | 'masked_target' | undefined => {
     // Never teach a credential placeholder or a pseudonym as a literal action,
     // or label it as a model error. Masked context and receipts remain valid.
     const targets = row.kind === 'sft' ? row.messages.slice(row.targetStart) : row.rejected ?? [];
@@ -40,7 +65,9 @@ export function targetValidator() {
         for (const call of message.tool_calls ?? []) {
           const check = tools.get(call.function.name);
           try {
-            if (!check || check(JSON.parse(call.function.arguments)) !== true) return 'invalid_sft_arguments';
+            const args = JSON.parse(call.function.arguments);
+            if (!check || check(args) !== true) return 'invalid_sft_arguments';
+            if (declaredTargetFields && hasUndeclaredFields(check.schema, args)) return 'undeclared_sft_arguments';
           } catch { return 'invalid_sft_arguments'; }
         }
       }
