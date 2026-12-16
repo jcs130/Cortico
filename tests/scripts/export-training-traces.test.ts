@@ -319,3 +319,18 @@ it('omits raw binary attachments even in escaped embedded receipts and retains s
   const schema={properties:{serializedRecordBase64:{type:'string'}}};
   expect(mask.clean(schema,true)).toEqual(schema);
 });
+
+it('removes host media paths, including quoted receipts with spaces and escaped delimiters', () => {
+  const r=redactor();
+  const original={rawWav:'V:/Application/media/a b.wav', state:'ok', path:'C:\\Users\\alice\\Private\\record.json'};
+  const masked={rawWav:'[redacted]',state:'ok',path:'[redacted]'};
+  expect(JSON.parse(r.args(JSON.stringify(original)))).toEqual(masked);
+  const nested=JSON.stringify({caption:JSON.stringify(original)});
+  expect(JSON.parse(JSON.parse(r.text(nested)).caption)).toEqual(masked);
+  expect(r.text('已写 file:///C:/secret.json，仍可查看。')).toBe('已写 [redacted]，仍可查看。');
+  expect(r.text('日志 /home/observer/rec/trace.json 结束')).toBe('日志 [redacted] 结束');
+  expect(r.text(String.raw`"\\server\private\media file.wav"`)).toBe('"[redacted]"');
+  const keep='https://example.org/users/view /home 自定义 example.json minecraft:overworld';
+  expect(r.text(keep)).toBe(keep);
+  expect(r.text(JSON.stringify(masked))).toBe(JSON.stringify(masked));
+});

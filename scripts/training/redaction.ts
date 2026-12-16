@@ -20,6 +20,14 @@ const opaque = /eyJ[A-Za-z0-9_-]{24,}={0,2}(?:\.[A-Za-z0-9_-]{8,})*/g;
 const binaryField = /^(?:serialized\w{0,32}base64|(?:image|audio|payload|binary|file)[_-]?base64)$/i;
 const binaryText = /((?:serialized\w{0,32}base64|(?:image|audio|payload|binary|file)[_-]?base64)[\\'"]*\s*[:=]\s*[\\'"]*)[A-Za-z0-9+/_=-]+/ig;
 const mediaUrl = /data:[a-z0-9.+-]+\/[a-z0-9.+-]+;base64,[a-z0-9+/_=-]+/ig;
+// A generated attachment, export or tool exception can include a local
+// filename. Match the whole quoted path (spaces included), keeping escaped
+// quote delimiters intact in embedded JSON. Don't consume web links or the
+// surrounding instruction in ordinary unquoted prose.
+const hostPathRoot = String.raw`(?:file:\/{2,4}(?:localhost\/)?)?(?:[a-z]:[\\/]+|\\{2,}[^\s\\/"']+\\+|\/(?:home|users|private|tmp|mnt|opt|root|srv|var\/(?:tmp|lib|log))\/)`;
+const wholeHostPath = new RegExp(`^\\s*${hostPathRoot}[^"'<>\\r\\n]*$`, 'i');
+const quotedHostPath = new RegExp(`(["'])${hostPathRoot}[^"'\\r\\n]*?(?=\\1)`, 'ig');
+const bareHostPath = new RegExp(`(?<![\\w+./\\\\:-])${hostPathRoot}[^\\s"'<>，。；、,;)}\\]]*`, 'ig');
 export const MASK = '[redacted]';
 
 /** Redact JSON arguments as JSON, never by editing their serialized delimiters. */
@@ -27,9 +35,12 @@ export function redactor(values: readonly string[] = []) {
   const extra = Array.from(new Set(values)).sort((a, b) => b.length - a.length);
   if (extra.some(s => typeof s !== 'string' || s.length < 3 || MASK.includes(s))) throw Error('unsafe deny list');
   function text(s: string): string {
+    if (wholeHostPath.test(s)) return MASK;
     for (const value of extra) if (s.includes(value)) s = s.replaceAll(value, MASK);
     return s.replace(keyBlock, MASK)
       .replace(basicAuth, '$1://' + MASK + '@')
+      .replace(quotedHostPath, (m, quote: string) => quote + MASK + (m.match(/\\+$/)?.[0] ?? ''))
+      .replace(bareHostPath, MASK)
       .replace(header, '$1' + MASK)
       .replace(/((?:控制台|后台|登录|管理端)(?:的)?(?:密码|密钥|口令|PIN(?:码)?)\s*(?:是|为|[:=：])\s*)[^\s,;；，。&）)\]}<>'"]+/ig, '$1' + MASK)
       .replace(/(\/(?:login|register|changepassword|l|reg)\s+)[^\r\n"'<>]+/ig, '$1' + MASK)
