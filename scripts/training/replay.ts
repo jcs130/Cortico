@@ -373,6 +373,11 @@ function candidate(frame: Frame, next: Frame | undefined, ix: Index, redact: Red
     const work = hasEnd ? log.slice(0, -1) : log;
     if (!work.length || work.length > 3 || log.some(e => e.outcomeKind !== 'ok' || e.failed || e.redundantPoll) ||
         work.some(e => e.submitted !== true || !e.taskId)) { skip('not_single_decision'); return; }
+    // A tool may drop or rewrite arguments and still finish successfully.
+    // That proves an effect, but leaves the original model output unverified.
+    if (work.some(call => call.code === 'arguments.adjusted')) {
+      skip('adjusted_arguments'); return;
+    }
     if (work.some((_, i) => !verifiedProgress(evidence[i]))) {
       skip('not_verified'); return;
     }
