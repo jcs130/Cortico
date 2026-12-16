@@ -30,6 +30,8 @@ export interface CompatOptions {
   syntheticReasoningText?: string;
   /** Plaintext replay only; default true. */
   sendSyntheticReasoning?: boolean;
+  /** Keep trailing local one-request developer text in input on endpoints that accept it. */
+  inlineEphemeralDeveloper?: boolean;
   /** Optional per-provider override of global `context.keepPastThinking`. */
   keepPastThinking?: boolean;
   /** Enable strict decoding on compatible function schemas when the endpoint supports it. */
@@ -91,6 +93,8 @@ export default {
       throw new Error(S.syntheticReasoningTextValue);
     if (options.keepPastThinking !== undefined && typeof options.keepPastThinking !== 'boolean')
       throw new Error('options.keepPastThinking must be a boolean');
+    if (options.inlineEphemeralDeveloper !== undefined && typeof options.inlineEphemeralDeveloper !== 'boolean')
+      throw new Error(S.inlineEphemeralDeveloperBoolean);
     if (options.strictTools !== undefined && typeof options.strictTools !== 'boolean')
       throw new Error(S.strictToolsBoolean);
   },
@@ -117,6 +121,7 @@ export default {
       syntheticReasoningText: options.syntheticReasoningText,
       sendSyntheticReasoning: options.sendSyntheticReasoning,
       strictTools: options.strictTools,
+      inlineEphemeralDeveloper: options.inlineEphemeralDeveloper,
     });
     return {
       listModels: () => catalog.list(),

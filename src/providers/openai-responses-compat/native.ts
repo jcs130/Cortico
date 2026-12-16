@@ -27,6 +27,8 @@ export interface ResponsesProviderOptions {
   syntheticReasoningText?: string;
   /** Plaintext replay only; default true. */
   sendSyntheticReasoning?: boolean;
+  /** Keep trailing local one-request developer text in input on endpoints that accept it. */
+  inlineEphemeralDeveloper?: boolean;
   /** Enable strict decoding on compatible function schemas when the endpoint supports it. */
   strictTools?: boolean;
   log?: Logger;
@@ -90,6 +92,7 @@ export class ResponsesProvider extends OpenAIHttpClient {
   protected override buildResponseBody(request: Request, options: GenerateOptions): Record<string, unknown> {
     return buildResponsesBody(request, options, {
       media: this.opts.media, keepThinking: this.opts.keepThinking, reasoningReplay: this.opts.reasoningReplay,
+      inlineEphemeralDeveloper: this.opts.inlineEphemeralDeveloper,
       syntheticReasoningText: this.opts.syntheticReasoningText, sendSyntheticReasoning: this.opts.sendSyntheticReasoning,
     }, this.opts.extraBody, this.opts.strictTools === true);
   }
