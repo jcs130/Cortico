@@ -36,6 +36,10 @@ function example(runs: string, id = 'r-20260101-000000-cafe', mode = 'done') {
     { type: 'function_call', name: 'external_event_frame', arguments: '{}', call_id: 'e1' },
     { type: 'function_call_output', output: 'hiddenName\nBearer tokentest123\n192.168.1.6:80', call_id: 'e1' },
   ];
+  if (mode === 'carried') input.push(
+    { type:'function_call', name:'query', arguments:'{}', call_id:'carried' },
+    { type:'function_call_output', output:'prior result', call_id:'carried' },
+  );
   if (mode === 'unknown') Object.assign(input.at(-1)!, {output:'[unknown tool] previous'});
   // A resumed session can keep only the external event while all inputs and target IDs differ.
   const resumed = mode === 'only-history-shared';
@@ -72,6 +76,7 @@ function example(runs: string, id = 'r-20260101-000000-cafe', mode = 'done') {
   if (mode === 'stale-receipt') Object.assign(input.at(-1)!, {output:'overwritten'});
   step('end_turn', 'ok');
   step('query', 'fail_busy', false, 0, mode === 'sensitive' ? {what:'inviteCode=TEST_ONLY'} : undefined);
+  if (mode === 'new-input') input.splice(3);
   step('query', 'ok_reused');
   if (mode === 'denials') {
     step('query', 'fail_busy', false, 299);
@@ -199,6 +204,40 @@ it('strict turn verification needs a unique matching end acknowledgement on the 
   expect(await at(3)).toMatchObject(omitted);
   log(ack);
   expect(await at(4)).toMatchObject({sft:1,dpoRejected:2, sftBySkill:{act:1}});
+});
+
+it('strict turn verification checks older segments and rejects another match in the head', async () => {
+  const args = setup(), dir = example(args.runs), calls = join(dir, 'toolcalls.jsonl');
+  const at = (n: number) => exportTraces({...args, out: args.out + n, curation: { strictTurns: true }});
+  const ack = { event:'round', run:'r-20260101-000000-cafe', round:2, sess:'main', resp:'response2', data:{outcome:'ended'} };
+  writeFileSync(calls, read(calls).trim().split('\n').map((s, i) => JSON.stringify({...JSON.parse(s), round:i+1})).join('\n'));
+  writeFileSync(join(dir, 'log.10.jsonl'), JSON.stringify(ack));
+  writeFileSync(join(dir, 'log.1.jsonl'), JSON.stringify({...ack, sess:'other'}));
+  writeFileSync(join(dir, 'log.jsonl'), JSON.stringify({...ack, resp:'other'}) + '\n');
+  expect(await at(0)).toMatchObject({sft:1, dpoRejected:2});
+  appendFileSync(join(dir, 'log.jsonl'), JSON.stringify(ack));
+  expect(await at(1)).toMatchObject({sft:0, dpoRejected:2, skipped:{unconfirmed_end:1}});
+});
+
+it.each(['failed', 'cancelled', 'incomplete', 'absent', 'duplicate'])('holds history with an eager call from a %s stream until it leaves the input', async status => {
+  const args = setup(), dir = example(args.runs, undefined, 'new-input');
+  const file = join(dir, 'request-context.jsonl');
+  const rows = read(file).trim().split('\n').map(x => JSON.parse(x));
+  if (status === 'absent') rows[0].responseId = 'another';
+  else if (status === 'duplicate') rows.push({...rows[0], seq: 5, status:'failed'});
+  else rows[0].status = status;
+  writeFileSync(file, rows.map(r => JSON.stringify(r)).join('\n'));
+  const result = await exportTraces(args);
+  expect(result).toMatchObject({sft:0, dpoRejected:1, byReason:{redundant_poll:1}, skipped:{unverified_history:2}});
+  if (status === 'duplicate') expect(result.skipped.ambiguous_response).toBe(1);
+});
+
+it('carries missing call provenance across selected runs without attributing synthetic events', async () => {
+  const args = setup(), dir = example(args.runs);
+  appendFileSync(join(dir, 'toolcalls.jsonl'), JSON.stringify({ run:'r-20260101-000000-cafe',
+    role:'main', tool:'query', call:'carried', resp:'unrecorded' }) + '\n');
+  example(args.runs, 'r-20260101-000100-cafe', 'carried');
+  expect(await exportTraces(args)).toMatchObject({sft:1, dpoRejected:2, skipped:{unverified_history:4}});
 });
 
 it('caps repeated negative decisions only within the selected time, run and menu, without shifting the anchor', async () => {

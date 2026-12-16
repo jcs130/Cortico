@@ -72,6 +72,7 @@ export async function exportTraces(args: {
       const name = type + '.' + split + '.jsonl';
       files.set(name, {fd: openSync(join(out, name), 'wx', 0o600), hash: createHash('sha256'), rows: 0});
     }
+    const unavailable = new Set<string>();
     for (const run of runs) {
       const dir = join(root, run), file = join(dir, 'run.json');
       let meta: unknown;
@@ -84,7 +85,7 @@ export async function exportTraces(args: {
       }
       stats.audited++;
       const selection = pins ? {...slice, ...pins.get(run)} : slice;
-      for await (const row of replay(dir, meta, redact, val, skip, selection, { ...rest, rejectionRules: policy })) {
+      for await (const row of replay(dir, meta, redact, val, skip, selection, { ...rest, rejectionRules: policy }, unavailable)) {
         const problem = check(row);
         if (problem) { skip(problem); continue; }
         const record = JSON.stringify(row) + '\n';

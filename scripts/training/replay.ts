@@ -4,6 +4,7 @@ import { createInterface } from 'node:readline';
 import { isDeepStrictEqual } from 'node:util';
 import { UNKNOWN_TOOL } from '../../src/core/markers.ts';
 import { readTextFile } from '../../src/core/util.ts';
+import { logFiles } from '../log-files.ts';
 import { digest, type Redactor } from './redaction.ts';
 import {
   asText, checkExample, messages, object, plain, toolDefinitions, verifiedProgress, type Evidence, type Example, type ObjectRow, type Tool,
@@ -105,16 +106,27 @@ async function index(dir: string, skip: Log, strictTurns: boolean) {
     }
   }
   const ends = new Map<string, ObjectRow | null>();
-  if (strictTurns) for await (const row of lines(join(dir, 'log.jsonl'), skip)) {
-    if (row?.run !== runId || row.sess !== 'main' || row.event !== 'round' || typeof row.resp !== 'string') continue;
-    unique(ends, row.resp, { round: row.round, ended: object(row.data) && row.data.outcome === 'ended' });
+  if (strictTurns) for (const file of logFiles(dir)) {
+    for await (const row of lines(file, skip)) {
+      if (row?.run !== runId || row.sess !== 'main' || row.event !== 'round' || typeof row.resp !== 'string') continue;
+      unique(ends, row.resp, { round: row.round, ended: object(row.data) && row.data.outcome === 'ended' });
+    }
   }
-  return { calls, receipts, outcomes, outputs, ends };
+  // A duplicate response ID invalidates the first occurrence as well. Count
+  // broken lines only in the replay pass, and keep no request bodies here.
+  const seen = new Set<string>(), ambiguous = new Set<string>();
+  for await (const m of lines(join(dir, 'request-context.jsonl'), () => {})) {
+    if (m?.run !== runId || typeof m.responseId !== 'string') continue;
+    if (seen.has(m.responseId)) ambiguous.add(m.responseId);
+    seen.add(m.responseId);
+  }
+  return { calls, receipts, outcomes, outputs, ends, ambiguous };
 }
 
 type Index = Awaited<ReturnType<typeof index>>;
 type Frame = { meta: ObjectRow; items: ObjectRow[]; tools: Tool[]; answer: ObjectRow[]; feedback: ObjectRow[]; log: ObjectRow[] };
-async function* frames(dir: string, ix: Index, snapshots: ReturnType<typeof verifiedSnapshots>, skip: Log, slice: TraceSlice): AsyncGenerator<Frame> {
+async function* frames(dir: string, ix: Index, snapshots: ReturnType<typeof verifiedSnapshots>, skip: Log, slice: TraceSlice, unavailable: Set<string>): AsyncGenerator<Frame> {
+  const completed = new Set<string>();
   let last: ObjectRow[] | null = null, expected = 1;
   for await (const meta of lines(join(dir, 'request-context.jsonl'), skip)) {
     if (!meta || meta.run !== basename(dir) || meta.traceVersion !== 1 || typeof meta.seq !== 'number' || !Number.isSafeInteger(meta.seq) || meta.seq < expected ||
@@ -127,10 +139,24 @@ async function* frames(dir: string, ix: Index, snapshots: ReturnType<typeof veri
     expected = meta.seq + 1;
     if (digest(JSON.stringify(items)) !== meta.inputSha256) { last = null; skip('input_hash'); continue; }
     last = items;
-    if (meta.status !== 'completed' || meta.multimodal !== false || typeof meta.responseId !== 'string' ||
+    if (meta.status !== 'completed' || typeof meta.responseId !== 'string' || !meta.responseId ||
         ![meta.providerModel, meta.thinkingEffort, meta.worldReleaseVersion, meta.serverScope].every(s => typeof s === 'string' && !!s)) {
       skip('unsupported_request'); continue;
     }
+    if (ix.ambiguous.has(meta.responseId)) { skip('ambiguous_response'); continue; }
+    // Eager calls can outlive the stream that issued them. Check actual
+    // retained history before applying a menu filter. Synthetic events and
+    // carried IDs outside the indexed runs have no local call record.
+    const brokenHistory = items.some(item => {
+      const id = item.call_id;
+      if (typeof id !== 'string') return false;
+      if (!ix.calls.has(id)) return unavailable.has(id);
+      const origin = ix.calls.get(id)?.resp;
+      return typeof origin !== 'string' || !completed.has(origin);
+    });
+    completed.add(meta.responseId);
+    if (brokenHistory) { skip('unverified_history'); continue; }
+    if (meta.multimodal !== false) { skip('unsupported_request'); continue; }
     // Preserve the delta chain even when the active prompt changes mid-run.
     if (fingerprint.some(k => slice[k] !== undefined && meta[k] !== slice[k])) { skip('other_version'); continue; }
     let tools: Tool[];
@@ -162,6 +188,9 @@ async function* frames(dir: string, ix: Index, snapshots: ReturnType<typeof veri
       }
     } catch { skip('call_mismatch'); continue; }
     yield { meta, items, tools, answer, feedback, log };
+  }
+  for (const [id, call] of ix.calls) {
+    if (typeof call?.resp !== 'string' || !completed.has(call.resp)) unavailable.add(id);
   }
 }
 
@@ -316,7 +345,7 @@ function candidate(frame: Frame, next: Frame | undefined, ix: Index, redact: Red
   return row;
 }
 
-export async function* replay(dir: string, header: ObjectRow, redact: Redactor, val: number, skip: Log, slice: TraceSlice = {}, options: CurationOptions = {}) {
+export async function* replay(dir: string, header: ObjectRow, redact: Redactor, val: number, skip: Log, slice: TraceSlice = {}, options: CurationOptions = {}, unavailable = new Set<string>()) {
   validateCuration(options);
   const repeated = rejectionWindow(options.dedupRejectionsSeconds ?? 0);
   const snapshots = verifiedSnapshots(dir, redact);
@@ -354,7 +383,7 @@ export async function* replay(dir: string, header: ObjectRow, redact: Redactor, 
     }
     catch { skip('invalid_sample'); return; }
   }
-  for await (const frame of frames(dir, ix, snapshots, skip, slice)) {
+  for await (const frame of frames(dir, ix, snapshots, skip, slice, unavailable)) {
     if (previous) {
       const row = make(previous, frame);
       if (row) yield row;
