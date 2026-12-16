@@ -69,7 +69,7 @@ pnpm export-training-traces --runs ./data/runs --from 2026-01-01 --to 2026-01-31
 
 `toolcalls.jsonl` 保留调用 ID、摘要与 `outcomeKind`。只有提交方能标记 `submitted`。任务终态依照相同来源的 `taskId` 连接到 `submittedCallId`，乱序同样可以关联。没有可靠目标证据时 `goalMilestoneAdvanced` 保持空值。回执全文从 `transcript.jsonl` 按调用 ID 读取。
 
-- `sft.{train,val}.jsonl` 保留完整上下文、工具和输出。在 `targetStart` 之前屏蔽损失，其后仅训练助手消息。只采纳无警告、执行完成或有进度证据并紧接 `end_turn` 的短决策。
+- `sft.{train,val}.jsonl` 保留完整上下文、工具和输出。在 `targetStart` 之前屏蔽损失，其后仅训练助手消息。只采纳无警告、执行完成或有进度证据并紧接 `end_turn` 的短决策。工具若在执行前舍弃或改写参数，可在成功日志标记 `code: "arguments.adjusted"`。导出会将整组决策计入 `adjusted_arguments`，保留原任务结果，排除该组正例。旧日志缺此标记时仍要用对应版本的解析器复核。
 - `dpo_rejected.{train,val}.jsonl` 的 `messages` 到错误决策之前为止。`rejected` 保存单条失败决策或无效轮询，`receipts` 与 `evidence` 单列供核验。需要离线生成并审核纠偏答案，不能直接当成偏好对训练。
 - `report.json` 记录标签和工具分布、实际输入 token 均值、跳过原因、每个文件行数和 SHA-256。以运行或声明的 episode 为单位哈希分组，小样本可能只有一个分区。
 

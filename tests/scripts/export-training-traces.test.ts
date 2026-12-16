@@ -57,7 +57,9 @@ function example(runs: string, id = 'r-20260101-000000-cafe', mode = 'done') {
     trace.prepare({ model: 'sample', input: [...input, state], tools, reasoning: { effort: 'none' } } as Request, [world])!(
       { responseId: resp, model: 'sample', status: 'completed', inputTokens: mode === 'long-end' && name === 'end_turn' ? 1001 : 1000 });
     const entry = { seq: number, ts: new Date(Date.UTC(2026,0,1,0,0,seconds)).toISOString(), run: id,
-      ...(kind === 'fail_cooldown' && {code:'write_throttled'}), call: cid, tool: name, role: 'main', resp,
+      ...(kind === 'fail_cooldown' && {code:'write_throttled'}),
+      ...(mode === 'adjusted' && name === 'act' && {code:'arguments.adjusted'}),
+      call: cid, tool: name, role: 'main', resp,
       mod: world.id, args, outcomeKind: kind, failed: kind.startsWith('fail') || undefined, durMs: 5,
       redundantPoll: kind === 'ok_reused' ? true : undefined,
       ...(submitted && {submitted:true, taskId:'test:1', decisionId:'decision'}),
@@ -469,4 +471,12 @@ it.each(['blocked', 'partial', 'failed', 'cancelled'])('allows known %s history 
   const result = await exportTraces({...args, curation:{singleRunHistory:true}});
   expect(result).toMatchObject({sft:0, dpoRejected:2});
   for (const name of Object.keys(result.files)) expect(read(join(args.out, name))).not.toContain(row.reason);
+});
+
+it('holds the original decision when execution succeeded with adjusted tool arguments',async()=>{
+  const args=setup();
+  example(args.runs,undefined,'adjusted');
+  const result=await exportTraces(args);
+  expect(result).toMatchObject({sft:0,dpoRejected:2,skipped:{adjusted_arguments:1},
+    byReason:{fail_busy:1,redundant_poll:1}});
 });
