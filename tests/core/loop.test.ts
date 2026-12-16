@@ -18,6 +18,8 @@ import { JsonlEventStore } from '../../src/core/event-store.ts';
 import { CoreState } from '../../src/core/state.ts';
 import { estimateMessagesTokens, estimateTokens, nullLogger } from "./fixture-util.ts";
 import { ToolCallLog } from '../../src/core/tool-log.ts';
+import { writeRunJson } from '../../src/core/run.ts';
+import { RunTrace } from '../../src/core/run-trace.ts';
 import { Transcript } from '../../src/core/transcript.ts';
 import { LLMError, LLMStreamAborted } from './fixture-errors.ts';
 import { SessionTracker } from '../../src/core/sessions.ts';
@@ -82,6 +84,7 @@ interface RigOptions {
   outputTap?: OutputTap;
   /** 模型工具调用流水(缺省=不接) */
   toolLog?: ToolCallLog;
+  trace?: RunTrace;
   transcript?: Transcript;
   /** session 用量观察注册表(缺省=不接,mainTrack 为 null) */
   tracker?: SessionTracker;
@@ -157,6 +160,7 @@ function makeRig(opts: RigOptions = {}) {
     state,
     log: opts.log ?? nullLogger(),
     toolLog: opts.toolLog,
+    trace: opts.trace,
     resubmit: opts.resubmit ?? { maxConsecutive: 2, maxPerBatch: 4, backoffMs: [0, 0] },
     ...(opts.transcript ? { transcript: opts.transcript } : {}),
     ...(opts.tracker ? { tracker: opts.tracker } : {}),
@@ -401,13 +405,47 @@ describe('MainLoop standard Response execution', () => {
     } finally { await rig.cleanup(); }
   });
 
+  it.each([true, false])('indexes a rejected stream once from its response id (partial %s) before a successful retry', async partial => {
+    const tmp = makeTmpDir();
+    const run = { id: 'test', dir: tmp.dir, runsDir: tmp.dir, previousRun: null, startedAt: new Date().toISOString() };
+    writeRunJson(run, { bot: 'test' });
+    const trace = new RunTrace(run, vi.fn());
+    const ended = vi.fn();
+    const rig = makeRig({ silent: true, hooks: { onTurnEnded: ended }, trace });
+    const respond = vi.spyOn(rig.llm, 'respond').mockImplementationOnce(async (request, options) => {
+      const response = createResponse('resp_aborted', request);
+      if (!partial) options?.onEvent?.({ type: 'response.created', sequence_number: 0, response });
+      response.status = 'failed';
+      throw new GenerationError('broken-stream', [{ ...attempt(response.id), outcome: 'failed' }],
+        partial ? response : null, origin, 0, 'sensitive failure body');
+    });
+    try {
+      rig.start(); rig.pushEvent('Listen');
+      await until(() => ended.mock.calls.length === 1);
+      const log = readFileSync(join(tmp.dir, 'request-context.jsonl'), 'utf8');
+      const rows = log.trim().split('\n').map(row => JSON.parse(row));
+      expect(respond).toHaveBeenCalledTimes(2);
+      expect(rows).toHaveLength(2);
+      expect(rows[0]).toMatchObject({ seq: 1, responseId: 'resp_aborted', status: 'failed' });
+      expect(rows[1]).toMatchObject({ seq: 2, status: 'completed' });
+      expect(rows[1].responseId).not.toBe(rows[0].responseId);
+      expect(log).not.toContain('sensitive failure body');
+    } finally { await rig.cleanup(); tmp.cleanup(); }
+  });
+
   it('keeps a real eager receipt and does not issue a corrective retry after an existing action', async () => {
     const ended = vi.fn();
     const act = vi.fn(() => 'actual eager receipt');
-    const rig = makeRig({ silent: true, hooks: { onTurnEnded: ended },
+    const tmp = makeTmpDir();
+    const run = { id: 'test', dir: tmp.dir, runsDir: tmp.dir, previousRun: null, startedAt: new Date().toISOString() };
+    writeRunJson(run, { bot: 'test' });
+    const trace = new RunTrace(run, vi.fn());
+    const toolLog = new ToolCallLog(join(tmp.dir, 'toolcalls.jsonl'), { run: run.id });
+    const rig = makeRig({ silent: true, hooks: { onTurnEnded: ended }, trace, toolLog,
       outputTap: { onDelta: () => {} }, worlds: [makeFakeIO('test', [makeTool('change_state', act)])] });
     const respond = vi.spyOn(rig.llm, 'respond').mockImplementation(async (request, options) => {
       const response = createResponse('resp_eager_then_reject', request);
+      options?.onEvent?.({ type: 'response.created', sequence_number: 0, response });
       const executed = functionCall('already_admitted', 'change_state', '{"radius":1}').item as FunctionCall;
       const rejected = functionCall('uncommitted', 'change_state', '{"radius":100}').item as FunctionCall;
       options?.onEvent?.({ type: 'response.output_item.done', sequence_number: 1, output_index: 0, item: executed });
@@ -425,8 +463,12 @@ describe('MainLoop standard Response execution', () => {
       expect(rig.session.records.some(({ item }) => item.type === 'function_call_output'
         && item.call_id === 'already_admitted' && item.output === 'actual eager receipt')).toBe(true);
       expect(rig.session.records.some(({ item }) => item.type === 'function_call' && item.call_id === 'uncommitted')).toBe(false);
+      const request = JSON.parse(readFileSync(join(tmp.dir, 'request-context.jsonl'), 'utf8'));
+      const call = JSON.parse(readFileSync(join(tmp.dir, 'toolcalls.jsonl'), 'utf8'));
+      expect(request).toMatchObject({ status: 'failed', responseId: 'resp_eager_then_reject' });
+      expect(call).toMatchObject({ resp: request.responseId, call: 'already_admitted' });
       expect(rig.state.data.llmStall).toEqual({ since: 0, at: [] });
-    } finally { await rig.cleanup(); }
+    } finally { await rig.cleanup(); tmp.cleanup(); }
   });
 
   it.each(['tool', 'user'] as const)('looks up only delivered evidence from the current %s request', async eventDelivery => {
