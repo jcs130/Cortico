@@ -1,4 +1,5 @@
 import { afterEach, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -372,4 +373,42 @@ it('removes host media paths, including quoted receipts with spaces and escaped 
   const keep='https://example.org/users/view /home 自定义 example.json minecraft:overworld';
   expect(r.text(keep)).toBe(keep);
   expect(r.text(JSON.stringify(masked))).toBe(JSON.stringify(masked));
+});
+
+// The current reply can be valid even if a retained action was never offered.
+it.each(['out-of-menu', 'wrong-scope', 'broken-origin'])('holds %s calls only while they are in the training input', async mode => {
+  const args = setup(), dir = example(args.runs, undefined, 'new-input');
+  const file = join(dir, 'request-context.jsonl');
+  const rows = read(file).trim().split('\n').map(x => JSON.parse(x));
+  if (mode === 'wrong-scope') rows[0].serverScope = 'other';
+  else if (mode === 'broken-origin') rows[0].toolSchemaSha256 = 'f'.repeat(64);
+  else {
+    const json = JSON.stringify(JSON.parse(read(join(dir, rows[0].toolSchemaPath))).slice(1));
+    const hash = createHash('sha256').update(json).digest('hex');
+    rows[0].toolSchemaSha256 = hash;
+    rows[0].toolSchemaPath = 'snapshots/' + hash + '.json';
+    writeFileSync(join(dir, rows[0].toolSchemaPath), json);
+  }
+  writeFileSync(file, rows.map(row => JSON.stringify(row)).join('\n')+'\n');
+  const curation = {singleRunHistory:true};
+  expect(await exportTraces({...args, curation})).toMatchObject({
+    sft:0, dpoRejected:1, byReason:{redundant_poll:1}, skipped:{unverified_history_menu:2},
+  });
+  const slice = {toolSchemaSha256:rows[1].toolSchemaSha256};
+  expect(await exportTraces({...args, out:args.out+'-pinned', curation, slice}))
+    .toMatchObject({examples:1, skipped:{unverified_history_menu:2}});
+});
+
+it('checks original menus across disclosure changes and exempts synthetic events only', async () => {
+  const args = setup(), dir = example(args.runs, undefined, 'shrink-menu');
+  const curation = {singleRunHistory:true};
+  const current = JSON.parse(read(join(dir, 'request-context.jsonl')).trim().split('\n')[1]!);
+  expect(await exportTraces({...args, curation})).toMatchObject({sft:1, dpoRejected:2});
+  expect(await exportTraces({...args, out:args.out+'-pinned', curation, slice:{toolSchemaSha256:current.toolSchemaSha256}}))
+    .toMatchObject({dpoRejected:2});
+  const other = setup();
+  example(other.runs, undefined, 'carried');
+  expect(await exportTraces({...other, curation}))
+    .toMatchObject({examples:0, skipped:{unverified_history_menu:4}});
+  await expect(exportTraces({...other, out:other.out+'-invalid', curation:{singleRunHistory:1 as any}})).rejects.toThrow('singleRunHistory');
 });
