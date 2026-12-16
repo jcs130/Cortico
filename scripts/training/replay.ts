@@ -125,7 +125,43 @@ async function index(dir: string, skip: Log, strictTurns: boolean) {
 
 type Index = Awaited<ReturnType<typeof index>>;
 type Frame = { meta: ObjectRow; items: ObjectRow[]; tools: Tool[]; answer: ObjectRow[]; feedback: ObjectRow[]; log: ObjectRow[] };
-async function* frames(dir: string, ix: Index, snapshots: ReturnType<typeof verifiedSnapshots>, skip: Log, slice: TraceSlice, unavailable: Set<string>): AsyncGenerator<Frame> {
+// Only a retained action needs a witness. If its old input contained a bad call
+// which has since left the window, that alone does not taint every later frame.
+function historyMenus(ix: Index, snapshots: ReturnType<typeof verifiedSnapshots>) {
+  const scopes = new Map<string, string>();
+  return (items: ObjectRow[], meta: ObjectRow) => {
+    const scope = asText(meta.serverScope);
+    const valid = items.every(item => {
+      if (item.type !== 'function_call') return true;
+      const id = item.call_id;
+      if (typeof id !== 'string' || !id) return false;
+      // Synthetic event frames have no tool invocation in the main session.
+      if (item.name === 'external_event_frame' && !ix.calls.has(id)) return true;
+      return scopes.get(id) === scope && ix.calls.get(id)?.tool === item.name;
+    });
+    const response = asText(meta.responseId);
+    const calls = ix.outputs.get(response)?.filter(c => c.type === 'function_call');
+    if (calls?.length) {
+      // A pinned slice may omit the origin, so check its own menu before the
+      // version filter. A missing or damaged snapshot can't certify a call.
+      let tools: Tool[];
+      try { tools = snapshots(meta).tools; } catch { return valid; }
+      for (const call of calls) {
+        const id = call.call_id;
+        if (typeof id !== 'string') continue;
+        const entry = ix.calls.get(id);
+        if (entry?.resp === response && entry.tool === call.name && tools.some(t => t.function.name === call.name)) {
+          scopes.set(id, scope);
+        }
+      }
+    }
+    return valid;
+  };
+}
+
+async function* frames(dir: string, ix: Index, snapshots: ReturnType<typeof verifiedSnapshots>, skip: Log, slice: TraceSlice,
+    unavailable: Set<string>, singleRunHistory: boolean): AsyncGenerator<Frame> {
+  const checkHistory = singleRunHistory ? historyMenus(ix, snapshots) : undefined;
   const completed = new Set<string>();
   let last: ObjectRow[] | null = null, expected = 1;
   for await (const meta of lines(join(dir, 'request-context.jsonl'), skip)) {
@@ -154,8 +190,10 @@ async function* frames(dir: string, ix: Index, snapshots: ReturnType<typeof veri
       const origin = ix.calls.get(id)?.resp;
       return typeof origin !== 'string' || !completed.has(origin);
     });
+    const verified = checkHistory?.(items, meta);
     completed.add(meta.responseId);
     if (brokenHistory) { skip('unverified_history'); continue; }
+    if (verified === false) { skip('unverified_history_menu'); continue; }
     if (meta.multimodal !== false) { skip('unsupported_request'); continue; }
     // Preserve the delta chain even when the active prompt changes mid-run.
     if (fingerprint.some(k => slice[k] !== undefined && meta[k] !== slice[k])) { skip('other_version'); continue; }
@@ -240,9 +278,12 @@ export type CurationOptions = {
   /** Positive rows are not affected. Do not infer cause from the receipt's natural language. */
   rejectionRules?: readonly RejectionRule[];
   strictTurns?: boolean; dedupRejectionsSeconds?: number;
-  maxInputTokens?: number; excludeUnknownHistory?: boolean;
+  maxInputTokens?: number; excludeUnknownHistory?: boolean; singleRunHistory?: boolean;
 };
 export function validateCuration(options: CurationOptions) {
+  if (options.singleRunHistory !== undefined && typeof options.singleRunHistory !== 'boolean') {
+    throw Error('expected boolean singleRunHistory');
+  }
   const rules = options.rejectionRules;
   if (rules !== undefined) {
     const token = (v: unknown) => typeof v === 'string' && /^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,99}$/.test(v);
@@ -383,7 +424,7 @@ export async function* replay(dir: string, header: ObjectRow, redact: Redactor, 
     }
     catch { skip('invalid_sample'); return; }
   }
-  for await (const frame of frames(dir, ix, snapshots, skip, slice, unavailable)) {
+  for await (const frame of frames(dir, ix, snapshots, skip, slice, unavailable, !!options.singleRunHistory)) {
     if (previous) {
       const row = make(previous, frame);
       if (row) yield row;

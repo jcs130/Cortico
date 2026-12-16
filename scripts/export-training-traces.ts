@@ -31,6 +31,7 @@ export async function exportTraces(args: {
   const pins = pinnedRuns(args.runPins, slice);
   const acceptSplit = splitBoundary();
   const curation = {
+    singleRunHistory: args.curation?.singleRunHistory,
     rejectionRules: args.curation?.rejectionRules,
     strictTurns: args.curation?.strictTurns ?? false, dedupRejectionsSeconds: args.curation?.dedupRejectionsSeconds ?? 0,
     maxInputTokens: args.curation?.maxInputTokens, excludeUnknownHistory: args.curation?.excludeUnknownHistory,
@@ -120,7 +121,7 @@ export async function exportTraces(args: {
 
 async function main() {
   const {values: v} = parseArgs({ options: {
-    'rejection-rules': {type:'string'},
+    'rejection-rules': {type:'string'}, 'single-run-history': {type:'boolean'},
     'run-pins': {type:'string'}, 'max-input-tokens': {type:'string'}, 'exclude-unknown-history': {type:'boolean'},
     'strict-turns': {type:'boolean'}, 'dedup-rejections-seconds': {type:'string'},
     'system-sha256': {type:'string'}, 'tools-sha256': {type:'string'}, 'max-system-chars': {type:'string'},
@@ -134,7 +135,7 @@ async function main() {
   const runPins = v['run-pins'] ? JSON.parse(readTextFile(v['run-pins'])) : undefined;
   const stats = await exportTraces({runPins,runs:v.runs, from:v.from, to:v.to, out:v.out, val:Number(v.val), deny, curation: {
     maxInputTokens:v['max-input-tokens'] === undefined ? undefined : Number(v['max-input-tokens']),
-    excludeUnknownHistory:v['exclude-unknown-history'],
+    excludeUnknownHistory:v['exclude-unknown-history'], singleRunHistory:v['single-run-history'],
     rejectionRules:v['rejection-rules'] === undefined ? undefined : JSON.parse(readTextFile(v['rejection-rules'])),
     strictTurns:v['strict-turns'], dedupRejectionsSeconds:Number(v['dedup-rejections-seconds'] ?? '0'),
   }, slice:{
