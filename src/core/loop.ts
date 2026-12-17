@@ -1930,11 +1930,27 @@ export class MainLoop {
       assistant = this.dropReservedCalls(assistant);
       const calls = assistant.flatMap(entry => entry.item.type === 'function_call' ? [entry.item] : []);
 
-      if (calls.length === 0 && !incomplete && !usedTextOnlyNudge && round < caps.hard) {
-        const repair = this.guidance?.repair(outbound, assistant, schemas, batchActionToolCalls);
-        if (repair) {
-          usedTextOnlyNudge = true;
-          textRepairEpoch = this.deliveryEpoch;
+      // A pending reply takes precedence over a generic prose repair. Keep
+      // the same one-request fallback for natural and explicit turn endings.
+      const retryPendingReply = (afterEndTurn: boolean): boolean => {
+        if (usedReplyNudge || round >= caps.hard) return false;
+        const nudge = this.guidance?.pendingReply(outbound, schemas, usedReplyNudge, round, caps.hard);
+        if (!nudge) return false;
+        usedReplyNudge = true;
+        usedTextOnlyNudge = true;
+        textRepairEpoch = this.deliveryEpoch;
+        const details = afterEndTurn ? { round, afterEndTurn } : { round };
+        log.warn(nudge.warning, details);
+        noteRound(nudge.event, details);
+        repairContext = message('developer', nudge.prompt, { ephemeral: true });
+        this.takeReadyBeforeRequest = true;
+        return true;
+      };
+
+      if (calls.length === 0 && !incomplete && round < caps.hard) {
+        const replying = retryPendingReply(false);
+        const repair = !usedTextOnlyNudge && this.guidance?.repair(outbound, assistant, schemas, batchActionToolCalls);
+        if (replying || repair) {
           this.newInput.length = 0;
           this.noteOpening(outbound, meters?.input ?? null);
           if (tap) {
@@ -1944,10 +1960,14 @@ export class MainLoop {
               log.warn('outputTap.onRoundEnd异常', { err: e });
             }
           }
-          log.warn('模型纯文本回复未调用工具，丢弃空转独白并注入一次纠正轮', { round, ...repair.details });
-          noteRound('text-only-nudge', repair.details);
-          repairContext = message('developer', repair.prompt, { ephemeral: true });
-          this.takeReadyBeforeRequest = true;
+          if (repair) {
+            usedTextOnlyNudge = true;
+            textRepairEpoch = this.deliveryEpoch;
+            log.warn('模型纯文本回复未调用工具，丢弃空转独白并注入一次纠正轮', { round, ...repair.details });
+            noteRound('text-only-nudge', repair.details);
+            repairContext = message('developer', repair.prompt, { ephemeral: true });
+            this.takeReadyBeforeRequest = true;
+          }
           continue;
         }
       }
@@ -1972,17 +1992,6 @@ export class MainLoop {
       }
 
       if (calls.length === 0) {
-        if (!incomplete && round < caps.hard) {
-          const replyNudge = this.guidance?.pendingReply(outbound, schemas, usedReplyNudge, round, caps.hard);
-          if (replyNudge) {
-            usedReplyNudge = true;
-            log.warn(replyNudge.warning, { round });
-            noteRound(replyNudge.event, { round });
-            repairContext = message('developer', replyNudge.prompt, { ephemeral: true });
-            this.takeReadyBeforeRequest = true;
-            continue;
-          }
-        }
         if (incomplete) noteRound('incomplete', { responseId: incomplete.responseId, incompleteReason: incomplete.incompleteReason });
         else noteRound('completed');
         this.finishTurn(incomplete);
@@ -2224,15 +2233,7 @@ export class MainLoop {
 
       // 工具主动结束与自然结束共用同一次提醒预算。
       if (turnEnded) {
-        const replyNudge = this.guidance?.pendingReply(outbound, schemas, usedReplyNudge, round, caps.hard);
-        if (replyNudge) {
-          usedReplyNudge = true;
-          log.warn(replyNudge.warning, { round, afterEndTurn: true });
-          noteRound(replyNudge.event, { round, afterEndTurn: true });
-          repairContext = message('developer', replyNudge.prompt, { ephemeral: true });
-          this.takeReadyBeforeRequest = true;
-          continue;
-        }
+        if (retryPendingReply(true)) continue;
         if (foldableExit && silentExit && !flight.interrupted) {
           this.silentExitHistory.observe(session.records, silentExit);
         }
