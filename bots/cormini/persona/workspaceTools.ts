@@ -362,6 +362,7 @@ const GLOB_FILES: Omit<ToolDef, 'handler'> = {
 
 const GREP_FILES: Omit<ToolDef, 'handler'> = {
   name: 'grep_files',
+  interruptible: true,
   description: 'Search the text of your workspace files with a regular expression. '
     + 'Returns matching lines as path:line: text (default), or just the files, or per-file counts. '
     + 'This is how you find where you wrote something down; narrow with path or glob when you know roughly where.',
@@ -762,7 +763,7 @@ function globTool(host: WorkspaceHost): ToolDef {
 function grepTool(host: WorkspaceHost): ToolDef {
   return {
     ...GREP_FILES,
-    handler: async (args) => {
+    handler: async (args, ctx) => {
       const pattern = String(args.pattern ?? '');
       if (!pattern) return '[grep failed] pattern 不能为空';
       let re: RegExp;
@@ -790,25 +791,29 @@ function grepTool(host: WorkspaceHost): ToolDef {
       let matchedFiles = 0;
       const out: string[] = [];
       let shown = 0;
-      for (const hit of host.memory.grep({ match: (l) => re.test(l), path: where, filter: globFilter })) {
-        const { path: f, lines, hits } = hit;
-        matchedFiles++;
-        total += hits.length;
-        if (mode === 'count') {
-          if (shown < limit) { out.push(`${f}: ${hits.length}`); shown++; }
-          continue;
+      try {
+        for await (const hit of host.memory.grepAsync({ match: (l) => re.test(l), path: where, filter: globFilter }, ctx.signal)) {
+          const { path: f, lines, hits } = hit;
+          matchedFiles++;
+          total += hits.length;
+          if (mode === 'count') {
+            if (shown < limit) { out.push(`${f}: ${hits.length}`); shown++; }
+            continue;
+          }
+          if (mode === 'files_with_matches') {
+            if (shown < limit) { out.push(`${f}(${hits.length} 处)`); shown++; }
+            continue;
+          }
+          for (const i of hits) {
+            if (shown >= limit) break;
+            for (let j = Math.max(0, i - context); j < i; j++) out.push(`${f}-${j + 1}- ${clipLine(lines[j])}`);
+            out.push(`${f}:${i + 1}: ${clipLine(lines[i])}`);
+            for (let j = i + 1; j <= Math.min(lines.length - 1, i + context); j++) out.push(`${f}-${j + 1}- ${clipLine(lines[j])}`);
+            shown++;
+          }
         }
-        if (mode === 'files_with_matches') {
-          if (shown < limit) { out.push(`${f}(${hits.length} 处)`); shown++; }
-          continue;
-        }
-        for (const i of hits) {
-          if (shown >= limit) break;
-          for (let j = Math.max(0, i - context); j < i; j++) out.push(`${f}-${j + 1}- ${clipLine(lines[j])}`);
-          out.push(`${f}:${i + 1}: ${clipLine(lines[i])}`);
-          for (let j = i + 1; j <= Math.min(lines.length - 1, i + context); j++) out.push(`${f}-${j + 1}- ${clipLine(lines[j])}`);
-          shown++;
-        }
+      } catch (e) {
+        return ctx.signal?.aborted ? '[grep interrupted] 搜索已中断，没有完整统计。' : `[grep failed] ${errText(e)}`;
       }
       if (total === 0) return `没有匹配 /${pattern}/ 的内容${where ? `(在 ${where} 下)` : ''}`;
       const truncated = mode === 'content' ? total > shown : matchedFiles > shown;

@@ -420,6 +420,25 @@ describe('grep_files:按内容搜', () => {
     put('notes/d.md', 'Hello\n');
   });
 
+  it('检索大目录时事件循环能继续工作，仍按路径顺序选取前几条', async () => {
+    for (let i = 0; i < 50; i++) put(`archive/${i}.md`, '匹配');
+    let ticked = false;
+    setImmediate(() => { ticked = true; });
+    const out = await run('grep_files', { pattern: '匹配', head_limit: 2 });
+    expect(ticked).toBe(true);
+    expect(out.split('\n').slice(1)).toEqual(['archive/0.md:1: 匹配', 'archive/1.md:1: 匹配']);
+    expect(out.split('\n')[0]).toContain('50 处命中');
+  });
+
+  it('中断的搜索有明确回执，不承诺已扫完', async () => {
+    const t = p.declareSessions()[0].tools().find(x => x.name === 'grep_files')!;
+    expect(t.interruptible).toBe(true);
+    const ctl = new AbortController();
+    const search = t.handler({ pattern: '铃兰' }, { role: 'main', log: nullLogger(), signal: ctl.signal });
+    ctl.abort();
+    expect(await search).toContain('[grep interrupted]');
+  });
+
   it('缺省交回 路径:行号: 那一行,抬头数命中与文件', async () => {
     const out = await run('grep_files', { pattern: '铃兰' });
     expect(out.split('\n')[0]).toBe('3 处命中,2 个文件:');

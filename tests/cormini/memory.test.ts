@@ -1,6 +1,6 @@
 /** GitWorkspaceMemory 的路径、读写、遍历与检索；Persona 权限和虚拟文件测试在 tests/corti-soulmate。 */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GitWorkspaceMemory, WorkspaceError } from '../../bots/cormini/persona/memory.ts';
@@ -164,6 +164,45 @@ describe('工作区记忆的磁盘底层', () => {
     expect(m.globFiles('*.md').sort()).toEqual(['note/a.md', 'note/deep/c.md']);
     expect(m.globFiles('*.md', 'note/deep')).toEqual(['note/deep/c.md']);
     expect(m.globFiles('*.json')).toEqual([]);
+  });
+
+  it('异步检索保留目录次序、指定文件、过滤和文本解码，逐批交出命中', async () => {
+    for (let i = 0; i < 11; i++) m.writeFileAtomic('note/' + i + '.md', '第一行\r\n测');
+    writeFileSync(join(dir, 'note', 'utf16.md'), '\ufeff测\r\n中', 'utf16le');
+    writeFileSync(join(dir, 'note', 'skip.tmp-x'), '测');
+    writeFileSync(join(dir, 'note', 'skip.png'), '测\0');
+    m.writeFileAtomic('note/playbook/a.md', '测\n测');
+    for (const spec of [{}, { path: 'note' }, { path: 'note/utf16.md' }, { filter: /playbook\// }]) {
+      const opts = { match: (line: string) => line.includes('测'), ...spec };
+      const results = [];
+      for await (const hit of m.grepAsync(opts)) results.push(hit);
+      expect(results).toEqual(m.grep(opts));
+    }
+  });
+
+  it('检索已开始时可取消，取消后不继续匹配或把部分命中当作全量', async () => {
+    for (let i = 0; i < 12; i++) m.writeFileAtomic('note/' + i + '.md', '测试');
+    const ctl = new AbortController();
+    const search = m.grepAsync({ path: 'note', match: () => true }, ctl.signal);
+    expect((await search.next()).done).toBe(false);
+    ctl.abort();
+    await expect(search.next()).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('异步检索跳过指向上级的循环链接和工作区外的文件', async () => {
+    const other = mkdtempSync(join(tmpdir(), 'memory-link-test-'));
+    try {
+      writeFileSync(join(other, 'outside.md'), 'marker');
+      m.writeFileAtomic('note/own.md', 'marker');
+      symlinkSync(other, join(dir, 'note', 'external'), 'junction');
+      symlinkSync(join(dir, 'note'), join(dir, 'note', 'again'), 'junction');
+      const hits = [];
+      for await (const hit of m.grepAsync({ match: () => true })) hits.push(hit.path);
+      expect(hits).toEqual(['note/own.md']);
+      await expect(m.grepAsync({ path: 'note/external', match: () => true }).next()).rejects.toThrow(/escapes workspace/);
+    } finally {
+      rmSync(other, { recursive: true, force: true });
+    }
   });
 
   it('grep 逐行判定,交回整份行表与命中行号;可只搜某个文件', () => {
