@@ -1,4 +1,5 @@
 import { LiveTurnGuidance } from './turn-guidance.ts';
+import { QuietHandoffFallback } from './quiet-handoff.ts';
 import { GenerationError } from 'cortico/core/generation.ts';
 import { message, type ContextRecord } from 'cortico/protocol/open-responses/context.ts';
 import { hasRole, textOf } from 'cortico/protocol/open-responses/context-helpers.ts';
@@ -37,6 +38,7 @@ import type {
   PersonaWebUiDecl,
   SessionDecl,
   SessionOpeningReason,
+  WorldLifecycleEvent,
   ToolDef,
 } from 'cortico/core/types.ts';
 import type { Language } from 'cortico/core/language.ts';
@@ -483,6 +485,7 @@ export interface CortiVOptions extends CorminiOptions {
 }
 
 export class CortiV extends Cormini {
+  private readonly quietHandoff = new QuietHandoffFallback();
   private readonly identityContacts: IdentityContacts;
   /** `<来源>/<键>` 对应上次唤起摘要的指纹；热重启续用，交接与新 session 清空。 */
   private readonly recalledSummary = new Map<string, string>();
@@ -560,6 +563,7 @@ export class CortiV extends Cormini {
    * 摘要指纹按 session 生存。onOpening 的 restarted 分支恢复指纹；new/cleared 分支清空内存与持久化指纹。
    */
   override onOpening(ctx: { reason: SessionOpeningReason }): void {
+    this.quietHandoff.reset();
     if (this.boundedContext) this.openDreamBatch(ctx.reason);
     this.openCooldownDream(ctx.reason);
     if (ctx.reason === 'restarted') {
@@ -590,7 +594,12 @@ export class CortiV extends Cormini {
     }
   }
 
-  createTurnGuidance() { return new LiveTurnGuidance(); }
+  createTurnGuidance() { return new LiveTurnGuidance(this.quietHandoff); }
+
+  override onWorldLifecycle(event: WorldLifecycleEvent): void {
+    this.quietHandoff.reset();
+    super.onWorldLifecycle(event);
+  }
 
   /** Only read the short override or constitution. Building the full prefix also walks the workspace. */
   fastChatPersonaSummary(): { version: string; summary: string } | null {
@@ -1217,6 +1226,7 @@ export class CortiV extends Cormini {
   }
 
   onDelivery(ctx: { events: EventEnvelope[] }): void {
+    this.quietHandoff.delivered(ctx.events);
     super.onDelivery(ctx);
     let recallChanged = false;
     let contactsLeft = CONTACT_RECALL_LIMIT;
@@ -1382,6 +1392,7 @@ export class CortiV extends Cormini {
    * 交接时清空唤起指纹与 enrollNudged，使新上下文窗口可重新收到档案和立档提示；将不可变快照排入后台梦。交接笔记、空尾和醒来告知由 Cormini 处理。
    */
   override async onHandoff(snapshot: ContextRecord[], ctx: { hardTokens: number | null }): Promise<ContextHandoffResult> {
+    this.quietHandoff.reset();
     this.recalledSummary.clear();
     this.persistRecalled();
     this.enrollNudged.clear();
@@ -1469,6 +1480,10 @@ export class CortiV extends Cormini {
 
   onIdle(): void {
     const core = this.core;
+    if (core && !this.pressureWarned) {
+      const { maxTokens, softRatio } = this.context();
+      if (this.quietHandoff.onIdle(core, maxTokens * softRatio)) return;
+    }
     if (!core || this.dreamPaused || this.dreamBacklog > 0) return;
     const { minIntervalMinutes, idleIntervalMinutes } = this.dreamPolicy();
     if (minIntervalMinutes === null || !idleIntervalMinutes || idleIntervalMinutes <= 0) return;

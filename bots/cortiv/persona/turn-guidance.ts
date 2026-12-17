@@ -1,4 +1,5 @@
 import type { EventEnvelope, ToolDef, ToolSchema, TurnGuidance } from 'cortico/core/types.ts';
+import type { QuietHandoffFallback } from './quiet-handoff.ts';
 import type { ContextRecord } from 'cortico/protocol/open-responses/context.ts';
 import { hasRole, textOf } from 'cortico/protocol/open-responses/context-helpers.ts';
 
@@ -60,7 +61,7 @@ function voiceAddressesDanmaku(voiceText: string, item: { user: string; text: st
 
 // Only the fresh World suffix may supersede an old task receipt. An unknown
 // queue, a held body or a delegated step is not a confirmed idle observation.
-function activeBodyThisRequest(records: readonly ContextRecord[]): boolean | undefined {
+function activeBodyThisRequest(records: readonly ContextRecord[], requiredSource?: string): boolean | undefined {
   let idle = false;
   for (let i = records.length - 1; i >= 0; i--) {
     const entry = records[i];
@@ -70,7 +71,7 @@ function activeBodyThisRequest(records: readonly ContextRecord[]): boolean | und
     const head = textOf(entry).split('\n', 1)[0];
     if (!head.startsWith('[STATE] busy_task=')) continue;
     if (head !== '[STATE] busy_task=none') return true;
-    idle = true;
+    if (!requiredSource || source === requiredSource) idle = true;
   }
   return idle ? false : undefined;
 }
@@ -80,6 +81,12 @@ const IDLE_WAKE_RE = /当前无执行中或排队的身体任务|身体已原地
 const IDLE_END_TURN_STREAK_NOTICE = 3;
 
 export class LiveTurnGuidance implements TurnGuidance {
+  private readonly quietHandoff?: QuietHandoffFallback;
+
+  constructor(quietHandoff?: QuietHandoffFallback) {
+    this.quietHandoff = quietHandoff;
+  }
+
   readonly silentExitTool = 'end_turn';
   private recentSpokenVoices: Array<{ text: string; at: number }> = [];
   private pendingDanmaku: Array<{ user: string; text: string; at: number; reminded: boolean }> = [];
@@ -92,7 +99,10 @@ export class LiveTurnGuidance implements TurnGuidance {
   private lastGameSpeechAt = -Infinity;
 
   canFoldSilentExit(outbound: readonly ContextRecord[]): boolean {
-    return this.quietHeartbeat && activeBodyThisRequest(outbound) === false;
+    // Core calls this after a sole successful first-round exit.
+    if (!this.quietHeartbeat || activeBodyThisRequest(outbound) !== false) return false;
+    if (this.quietHandoff && activeBodyThisRequest(outbound, 'mc-task-agent') === false) this.quietHandoff.silentExit();
+    return true;
   }
 
   delivered(delivered: readonly EventEnvelope[], now = Date.now()): void {
@@ -191,7 +201,8 @@ export class LiveTurnGuidance implements TurnGuidance {
 
   wakeHint(outbound: readonly ContextRecord[], schemas: readonly ToolSchema[]) {
     if (this.idleNoticeShown || this.consecutiveIdleEndTurns < IDLE_END_TURN_STREAK_NOTICE
-      || !this.canFoldSilentExit(outbound) || !schemas.some(s => s.name === 'mc_do' || s.name === 'mymc_do')) return;
+      || !this.quietHeartbeat || activeBodyThisRequest(outbound) !== false
+      || !schemas.some(s => s.name === 'mc_do' || s.name === 'mymc_do')) return;
 
     // Do not stack fallbacks on a folded echo or on an intentional silent exit.
     // Look back only through the last few visible turns and the current wake.
@@ -308,6 +319,7 @@ export class LiveTurnGuidance implements TurnGuidance {
   accepted(def: ToolDef, voiceArgs: Record<string, unknown> | null, text: string) {
     this.quietHeartbeat = false;
     if (def.name !== 'end_turn') {
+      this.quietHandoff?.reset();
       this.consecutiveIdleEndTurns = 0;
       this.lastDeliveryHadIdleWake = false;
     }
