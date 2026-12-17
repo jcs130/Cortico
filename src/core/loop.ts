@@ -91,6 +91,7 @@ import {
   toolFailedBadReturn,
 } from './markers.ts';
 import { compactUnknownCalls } from './rejected-tool-history.ts';
+import { SilentExitHistory } from './silent-exit-history.ts';
 import { fixPairing, rebuildTail } from './truncate.ts';
 
 import { estimateTokens, nowIso, prefixFingerprint, renderEventLines } from './util.ts';
@@ -342,6 +343,7 @@ export class MainLoop {
   private roundSeq = 0;
   private lastUsage: LLMUsage | null = null;
   private readonly guidance: TurnGuidance | undefined;
+  private readonly silentExitHistory = new SilentExitHistory();
   private handoffCarryPending = false;
   /** 主session的观察句柄(tracker未接线时null) */
   private mainTrack: SessionHandle | null = null;
@@ -798,6 +800,7 @@ export class MainLoop {
   outboundMessages(): ContextRecord[] {
     let stored = compactUnknownCalls(this.d.session.records,
       [...this.toolDefs,...this.deferredToolDefs].map(t=>t.name));
+    if (this.guidance?.canFoldSilentExit) stored = this.silentExitHistory.view(stored);
     if (this.guidance?.isReservedAssistantProse) {
       const seen = new Set<string>(), repeated = new Set<string>();
       const notices = new Map<ContextRecord, string>();
@@ -1529,7 +1532,8 @@ export class MainLoop {
       this.currentRound = flight;
       this.enterPhase('model', { round });
       const outbound = this.outboundMessages();
-      if (round === 1 && this.handoffCarryPending) {
+      const enteringHandoff = round === 1 && this.handoffCarryPending;
+      if (enteringHandoff) {
         this.handoffCarryPending = false;
         const carry = this.guidance?.carry();
         if (carry) outbound.push(message('developer', carry, { ephemeral: true }));
@@ -1590,12 +1594,18 @@ export class MainLoop {
         outbound.push(repairContext);
         repairContext = undefined;
       }
+      const stateStart = outbound.length;
       for (const world of this.d.worlds.visible()) {
         if (!world.requestState) continue;
         try {
           const hint = world.requestState();
           if (hint) outbound.push(message('developer', hint, { ephemeral: true, requestStateSource: world.id }));
         } catch (err) { log.warn('World 状态读取失败', { id: world.id, err }); }
+      }
+      if (round === 1 && !enteringHandoff && this.guidance?.wakeHint) {
+        // Keep requestState as the verifiable suffix for all downstream checks.
+        const hint = this.guidance.wakeHint(outbound, schemas);
+        if (hint) outbound.splice(stateStart, 0, message('developer', hint, { ephemeral: true }));
       }
       const ctx: ToolCallContext = {
         role: decl.id, decisionModel: spec.model,
@@ -1987,6 +1997,7 @@ export class MainLoop {
       const streamedNames: string[] = [];
       // endsTurn 工具真正执行过(没被屏障跳过、参数合法)才算数
       let turnEnded = false;
+      let foldableExit = false;
       let yieldedPoll = false;
       let terminalCount = 0;
       const priorRead: { signature: string; count: number } | undefined = streak;
@@ -2100,6 +2111,10 @@ export class MainLoop {
           // Never yield on first reads, mixed calls, errors or attachments. Normal end-of-turn handling persists the receipt,
           // preserves pending replies and requeues events arriving during tools.
           const singleRead = calls.length === 1 && !out.failed && !out.blobs?.length && !flight.interrupted;
+          if (singleRead && round === 1 && def.endsTurn && def.name === silentExit && !incomplete
+            && assistant.length === 2 && this.guidance?.canFoldSilentExit?.(outbound)) {
+            foldableExit = true;
+          }
           const keyFor = (id?: string) => typeof id === 'string' && id.length > 0 && id.length <= 256
             ? JSON.stringify([def.name, id]) : undefined;
           const pending = keyFor(out.pendingEventKey);
@@ -2217,6 +2232,9 @@ export class MainLoop {
           repairContext = message('developer', replyNudge.prompt, { ephemeral: true });
           this.takeReadyBeforeRequest = true;
           continue;
+        }
+        if (foldableExit && silentExit && !flight.interrupted) {
+          this.silentExitHistory.observe(session.records, silentExit);
         }
         noteRound('ended', { toolCalls: calls.length, arrived: arrived.length, ...(yieldedPoll ? { backgroundPollYield: true } : {}), ...(yieldedPending ? { pendingEventYield: true } : {}), ...(yieldedUnchanged ? { unchangedReadYield: true } : {}) });
         this.finishTurn();

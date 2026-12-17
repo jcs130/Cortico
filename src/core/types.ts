@@ -1121,6 +1121,10 @@ export type WorldLifecycleEvent =
 export interface TurnGuidance {
   /** Ending tool with no external effect, if the Persona offers one. */
   readonly silentExitTool?: string;
+  /** Opt in for a quiet wake. Only duplicate commentary can be omitted from replay. */
+  canFoldSilentExit?(outbound: readonly ContextRecord[]): boolean;
+  /** One request-only fallback at the first round of a normal wake, after sampling current state. */
+  wakeHint?(outbound: readonly ContextRecord[], schemas: readonly ToolSchema[]): string | undefined;
   delivered(events: readonly EventEnvelope[]): void;
   carry(): string;
   pendingReply(outbound: readonly ContextRecord[], schemas: readonly ToolSchema[], reminded: boolean, round: number, hardCap: number): { prompt: string; event: string; warning: string } | null;

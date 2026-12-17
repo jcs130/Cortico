@@ -56,6 +56,7 @@ async function until(cond: () => boolean, timeoutMs = 5000): Promise<void> {
 }
 
 interface RigOptions {
+  personaTools?: ToolDef[];
   cfgPatch?: (cfg: BotConfig) => void;
   worlds?: World[];
   /** 对模型隐藏但仍挂载运行的 World id。 */
@@ -117,7 +118,7 @@ function makeRig(opts: RigOptions = {}) {
     makeFakeIO('qq', [makeTool('send', '已发送'), makeTool('noop', 'ok')]),
   ];
   const worldFailures: Array<{ id: string; detail: string }> = [];
-  const persona = makeFakePersona([], {
+  const persona = makeFakePersona(opts.personaTools, {
     cfg,
     worlds: worlds,
     onFork: opts.onFork,
@@ -5324,6 +5325,71 @@ describe('MainLoop · 空闲纯文本独白结构化纠正（防原地静止与 
     rig.pushEvent('[Minecraft] 当前无执行中或排队的身体任务');
     await until(() => JSON.stringify(rig!.session.messages).includes('Taking a short pause.'));
     expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('offers the Persona a single request-only wake hint before the fresh state suffix without a handoff', async () => {
+    const finish = { ...makeArgTool('end_turn', () => 'waiting'), endsTurn: true };
+    const enter = makeArgTool('probe', () => 'ok');
+    const world = makeFakeIO('work', [enter]);
+    const marker = 'current state';
+    const hint = 'quiet wake evidence';
+    world.requestState = () => marker;
+    const once = vi.fn((entries: readonly ContextRecord[]) => {
+      expect(entries.at(-1)?.context.requestStateSource).toBe('work');
+      return hint;
+    });
+    const guide = Object.assign(new LiveTurnGuidance(), { wakeHint: once });
+    const handoff = vi.spyOn(guide, 'carry');
+    rig = makeRig({ worlds: [world], personaTools: [finish], hooks: { createTurnGuidance: () => guide } });
+    const model = vi.spyOn(rig.llm, 'respond');
+    rig.llm.script(toolReply([{ name: 'probe', id: 'one' }]), toolReply([{ name: 'end_turn', id: 'two' }]));
+    rig.start();
+    rig.loop.injectInternal('heartbeat', 'tick');
+    await until(() => rig!.session.messages.some(m => m.tool_call_id === 'two'));
+    expect(once).toHaveBeenCalledTimes(1);
+    expect(handoff).not.toHaveBeenCalled();
+    const first = model.mock.calls[0][0].input;
+    expect(Array.isArray(first)).toBe(true);
+    expect(JSON.stringify(Array.isArray(first) && first.at(-2))).toContain(hint);
+    expect(JSON.stringify(Array.isArray(first) && first.at(-1))).toContain(marker);
+    expect(JSON.stringify(model.mock.calls[1][0].input)).not.toContain(hint);
+    expect(JSON.stringify(rig.session.records)).not.toContain(hint);
+  });
+
+  it('replays one commentary for repeated silent exits only on the opt-in wakes', async () => {
+    const finish = { ...makeArgTool('end_turn', () => 'waiting'), endsTurn: true };
+    let allow = true;
+    const guidance = Object.assign(new LiveTurnGuidance(), { canFoldSilentExit: () => allow });
+    rig = makeRig({ personaTools: [finish], hooks: { createTurnGuidance: () => guidance } });
+    const respond = rig.llm.respond.bind(rig.llm);
+    const spy = vi.spyOn(rig.llm, 'respond').mockImplementation(async (request, options) => {
+      const result = await respond(request, options);
+      for (const entry of result.response.output) {
+        if (entry.type === 'message') Object.assign(entry, { phase: 'commentary' });
+      }
+      return result;
+    });
+    const repeated = 'Private idle commentary.';
+    const count = (s: unknown) => JSON.stringify(s).split(repeated).length - 1;
+    const next = async (id: string) => {
+      rig!.llm.script(toolReply([{ name: 'end_turn', id }], repeated));
+      rig!.loop.injectInternal('wake', 'tick');
+      await until(() => rig!.session.messages.some(m => m.tool_call_id === id));
+    };
+    rig.start();
+    for (const id of ['quiet1','quiet2','quiet3']) await next(id);
+    expect(count(rig.session.records)).toBe(3);
+    expect(count(spy.mock.calls[2][0].input)).toBe(1);
+    const snapshot = rig.loop.outboundMessages();
+    expect(count(snapshot)).toBe(1);
+    expect(snapshot.filter(s => s.item.type === 'function_call_output')).toHaveLength(3);
+    expect(snapshot.filter(s => s.item.type === 'function_call')).toHaveLength(3);
+    allow = false;
+    await next('quiet4');
+    allow = true;
+    await next('quiet5');
+    expect(count(rig.loop.outboundMessages())).toBe(3);
+    expect(count(rig.session.records)).toBe(5);
   });
 
   it('prefers the fresh idle state to old travel receipts with one correction and no extra action', async () => {

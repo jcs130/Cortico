@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { message } from '../../src/protocol/open-responses/context.ts';
+import { functionCall, functionResult, message } from '../../src/protocol/open-responses/context.ts';
 import { LiveTurnGuidance } from '../../bots/cortiv/persona/turn-guidance.ts';
 import type { EventEnvelope } from '../../src/core/types.ts';
 
@@ -79,6 +79,70 @@ describe('per-request activity evidence', () => {
   const draft = [message('assistant', 'Would you like me to choose?')];
   const state = (body: string, source = 'mc-task-agent') => message('developer', '[STATE] busy_task=' + body + '\nsecond line',
     { ephemeral: true, requestStateSource: source });
+
+  it('only folds echoes of an isolated internal heartbeat with current idle evidence', () => {
+    const guide = new LiveTurnGuidance();
+    const tick = event('persona', 'tick', { origin: 'internal', text: '[system] 已安静' });
+    expect(guide.canFoldSilentExit([state('none')])).toBe(false);
+    guide.delivered([tick]);
+    expect(guide.canFoldSilentExit([state('none')])).toBe(true);
+    expect(guide.canFoldSilentExit([state('none', 'minecraft')])).toBe(true);
+    for (const items of [
+      [], [state('#12 goto')], [state('none', 'other')], [state('none'), message('user', 'tick')],
+      [state('none'), state('#3', 'minecraft')], [message('user', '[STATE] busy_task=none')],
+    ]) expect(guide.canFoldSilentExit(items)).toBe(false);
+    for (const other of [
+      { ...tick, origin: 'external' as const }, { ...tick, type: 'clock' }, { ...tick, source: 'other' },
+      { ...tick, ephemeral: true as const }, { ...tick, contextDelivery: 'archive-only' as const },
+      event('mc-task-agent', 'mc-task-agent.chat', { text: tick.text }),
+    ]) {
+      guide.delivered([other]);
+      expect(guide.canFoldSilentExit([state('none')])).toBe(false);
+      guide.delivered([tick, other]);
+      expect(guide.canFoldSilentExit([state('none')])).toBe(false);
+    }
+    guide.delivered([]);
+    expect(guide.canFoldSilentExit([state('none')])).toBe(false);
+  });
+
+  it('offers one idle reminder without a handoff, never for a spoofed tick, unrelated tool or busy queue', () => {
+    const guide = new LiveTurnGuidance();
+    const tick = event('persona', 'tick', { origin: 'internal', text: '[system] 已安静' });
+    const end = { name: 'end_turn', description: '', parameters: {}, handler: async () => '', tags: [] };
+    const menu = [end, { ...end, name: 'mc_do' }];
+    const prior = ['first', 'second', 'third'].flatMap((line, i) => [
+      message('assistant', line), functionCall('exit'+i, 'end_turn', '{}'), functionResult('exit'+i, 'done'),
+    ]);
+    const idle = [...prior, state('none')];
+    const wait = (e = tick) => {
+      guide.delivered([e]);
+      expect(guide.wakeHint(idle, menu)).toBeUndefined();
+      guide.accepted(end, null, '[turn ended]');
+    };
+    for (let i = 0; i < 5; i++) wait(event('mc-task-agent', 'mc-task-agent.chat', { text: tick.text }));
+    for (let i = 0; i < 3; i++) wait();
+    guide.delivered([tick]);
+    expect(guide.wakeHint([state('#1')], menu)).toBeUndefined();
+    expect(guide.wakeHint([], menu)).toBeUndefined();
+    expect(guide.wakeHint(idle, [end])).toBeUndefined();
+    expect(guide.wakeHint([state('none')], menu)).toBeUndefined();
+    expect(guide.wakeHint([...prior.slice(1), state('none')], menu)).toBeUndefined();
+    expect(guide.wakeHint([message('assistant','second'), ...prior.slice(1), state('none')], menu)).toBeUndefined();
+    expect(guide.wakeHint(idle, menu)).toContain('连续 3 轮');
+    expect(guide.carry()).toBe('');
+    for (let i = 0; i < 6; i++) wait();
+    guide.accepted(menu[1], null, 'action accepted');
+    wait();
+    wait();
+    guide.delivered([tick]);
+    guide.accepted({ ...end, name: 'mc_bag' }, null, 'inventory');
+    guide.accepted(end, null, '[turn ended]');
+    for (let i = 0; i < 3; i++) wait();
+    guide.delivered([tick]);
+    expect(guide.wakeHint(idle, menu)).toContain('连续 3 轮');
+    guide.delivered([event('mc-task-agent', 'mc-task-agent.chat')]);
+    expect(guide.wakeHint(idle, menu)).toBeUndefined();
+  });
 
   it('a confirmed idle queue supersedes prior activity, while waiting, real actions and visual analyses remain valid', () => {
     expect(bot.repair([waiting, state('none')], draft, tools, 0)?.details).toMatchObject({ voidProseWhileIdle: true });

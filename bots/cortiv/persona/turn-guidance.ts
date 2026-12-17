@@ -84,16 +84,26 @@ export class LiveTurnGuidance implements TurnGuidance {
   private recentSpokenVoices: Array<{ text: string; at: number }> = [];
   private pendingDanmaku: Array<{ user: string; text: string; at: number; reminded: boolean }> = [];
   private readonly reflexCursors = new Set<number>();
+  private quietHeartbeat = false;
   private lastDeliveryHadIdleWake = false;
-  private batchHadSubstantiveAction = false;
+  private idleNoticeShown = false;
   private consecutiveIdleEndTurns = 0;
   private lastViewerInteractionAt = -Infinity;
   private lastGameSpeechAt = -Infinity;
 
+  canFoldSilentExit(outbound: readonly ContextRecord[]): boolean {
+    return this.quietHeartbeat && activeBodyThisRequest(outbound) === false;
+  }
+
   delivered(delivered: readonly EventEnvelope[], now = Date.now()): void {
+    const wake = delivered.length === 1 ? delivered[0] : undefined;
+    this.quietHeartbeat = wake?.source === 'persona' && wake.origin === 'internal' && wake.type === 'tick'
+      && wake.contextDelivery !== 'archive-only' && !wake.ephemeral && !wake.blobs?.length;
     this.pendingDanmaku = this.pendingDanmaku.filter((d) => now - d.at <= 180_000);
-    this.batchHadSubstantiveAction = false;
-    this.lastDeliveryHadIdleWake = delivered.some((e) => IDLE_WAKE_RE.test(e.text));
+    this.lastDeliveryHadIdleWake = this.quietHeartbeat || (!!wake && GAME_CHANNELS.has(wake.source)
+      && wake.type === `${wake.source}.observation` && wake.origin === 'external'
+      && wake.contextDelivery !== 'archive-only' && !wake.blobs?.length && IDLE_WAKE_RE.test(wake.text));
+    if (!this.lastDeliveryHadIdleWake) this.consecutiveIdleEndTurns = 0;
     for (const e of delivered) {
       if (e.origin === 'external' && e.contextDelivery !== 'archive-only') {
         if (e.source === 'bilibili' && VIEWER_INTERACTIONS.has(e.type)) this.lastViewerInteractionAt = now;
@@ -173,6 +183,33 @@ export class LiveTurnGuidance implements TurnGuidance {
       prompt: `直播间观众刚发了弹幕尚未收到你的口播回应：${itemsStr}。观众听不到你的文字思考，请立刻调用 avatar_voice 直接喊对方名字简短回应，并结合上下文调整你的行动（勿重复复述刚才已播报过的脱险细节）。` };
   }
 
+  private idleNotice() {
+    if (this.idleNoticeShown || this.consecutiveIdleEndTurns < IDLE_END_TURN_STREAK_NOTICE) return;
+    this.idleNoticeShown = true;
+    return `连续 ${this.consecutiveIdleEndTurns} 轮在空闲唤醒时直接 end_turn。若在等人、要求停手或委托已结束且没有其他授权，就继续 end_turn，无需查询或记笔记。仅暂停某个目标时，仍可按已有授权做一件不冲突的小事。`;
+  }
+
+  wakeHint(outbound: readonly ContextRecord[], schemas: readonly ToolSchema[]) {
+    if (this.idleNoticeShown || this.consecutiveIdleEndTurns < IDLE_END_TURN_STREAK_NOTICE
+      || !this.canFoldSilentExit(outbound) || !schemas.some(s => s.name === 'mc_do' || s.name === 'mymc_do')) return;
+
+    // Do not stack fallbacks on a folded echo or on an intentional silent exit.
+    // Look back only through the last few visible turns and the current wake.
+    const thoughts = new Set<string>();
+    const start = Math.max(1, outbound.length - 4 * (IDLE_END_TURN_STREAK_NOTICE + 1));
+    for (let i = outbound.length - 1; i >= start; i--) {
+      const call = outbound[i].item;
+      if (call.type !== 'function_call') continue;
+      const line = outbound[i - 1];
+      if (call.name !== this.silentExitTool || !hasRole(line, 'assistant')) return;
+      const text = textOf(line).trim();
+      if (!text || thoughts.has(text)) return;
+      thoughts.add(text);
+      if (thoughts.size === IDLE_END_TURN_STREAK_NOTICE) return this.idleNotice();
+    }
+    return;
+  }
+
   carry() {
     const now = Date.now();
     this.pendingDanmaku = this.pendingDanmaku.filter((d) => now - d.at <= 180_000);
@@ -192,11 +229,8 @@ export class LiveTurnGuidance implements TurnGuidance {
     if (pendingCarry.length > 0) {
       carryParts.push(`尚未口播回应的近期弹幕：${pendingCarry.map((d) => `[弹幕|${d.user}] ${d.text}`).join('；')}。请尽快用 avatar_voice 直接喊对方名字回应并同步行动。`);
     }
-    if (this.consecutiveIdleEndTurns >= IDLE_END_TURN_STREAK_NOTICE) {
-      const streak = this.consecutiveIdleEndTurns;
-      this.consecutiveIdleEndTurns = 0;
-      carryParts.push(`你已连续 ${streak} 轮在空闲唤醒时直接 end_turn 未行动；若受旧失败记忆影响或原路线受阻，可先实查现场、整理/合修背包或改换其他方向，再决定是否继续休息。`);
-    }
+    const idle = this.idleNotice();
+    if (idle) carryParts.push(idle);
     return carryParts.join('\n');
   }
 
@@ -272,6 +306,11 @@ export class LiveTurnGuidance implements TurnGuidance {
   }
 
   accepted(def: ToolDef, voiceArgs: Record<string, unknown> | null, text: string) {
+    this.quietHeartbeat = false;
+    if (def.name !== 'end_turn') {
+      this.consecutiveIdleEndTurns = 0;
+      this.lastDeliveryHadIdleWake = false;
+    }
     if (skippedChat(def.name, text)) return false;
     if (def.name === 'avatar_voice') {
       const spoken = typeof voiceArgs?.text === 'string' ? voiceArgs.text.trim() : '';
@@ -289,12 +328,11 @@ export class LiveTurnGuidance implements TurnGuidance {
     }
     const substantive = ['mc_do', 'mc_worker', 'mc_analyze', 'mc_escape', 'mc_stop', 'mc_command', 'mc_chat', 'mc_review_view', 'avatar_voice', 'avatar_music', 'aigc_create', 'call_deferred_tool'].includes(def.name);
     if (substantive) {
-      this.batchHadSubstantiveAction = true;
-      this.consecutiveIdleEndTurns = 0;
+      this.idleNoticeShown = false;
       return true;
     }
     if (def.name === 'end_turn') {
-      if (this.lastDeliveryHadIdleWake && !this.batchHadSubstantiveAction) {
+      if (this.lastDeliveryHadIdleWake) {
         this.consecutiveIdleEndTurns += 1;
       } else if (!this.lastDeliveryHadIdleWake) {
         this.consecutiveIdleEndTurns = 0;
