@@ -9,6 +9,39 @@ function event(source: string, type: string, extras: Partial<EventEnvelope> = {}
 
 describe('LiveTurnGuidance channel routing', () => {
   const hasStage = (name: string) => name === 'avatar_voice';
+  const stage = {
+    name: 'avatar_voice', description: '', parameters: { properties: { priority: {} } }, handler: async () => '', tags: [],
+  };
+  const viewer = event('bilibili', 'bilibili.danmaku', { text: '[弹幕|云杉] 在路上吗？' });
+  const text = '云杉，我在桥边。';
+  const queued = '{"accepted":true,"status":"queued"}';
+
+  it.each([
+    [{ action: 'status' }, '{"available":true}'],
+    [{ action: 'status', text }, queued],
+    [{ action: 'stop', text }, queued],
+    [{ action: 'speak', text: '  ' }, queued],
+    [{ action: 'speak', text }, '{"accepted":true,"status":"failed"}'],
+    [{ text }, '{"accepted":false,"status":"skipped"}'],
+    [{ text }, '{"nested":{"accepted":true}}'],
+    [{ text }, 'unknown'],
+  ] as const)('keeps the viewer pending after %j with receipt %s', (args, receipt) => {
+    const guidance = new LiveTurnGuidance();
+    guidance.delivered([viewer]);
+    expect(guidance.accepted(stage, args, receipt)).toBe(false);
+    expect(guidance.carry()).not.toContain(text);
+    expect(guidance.pendingReply([], [stage], false, 1, 4)?.prompt).toContain(viewer.text);
+    if ('action' in args && args.action !== 'speak') expect(guidance.prepareArgs(stage, args, [])).not.toHaveProperty('priority');
+  });
+
+  it.each([{ text }, { action: 'speak', text }])('acknowledges an accepted line only once for %j', args => {
+    const guidance = new LiveTurnGuidance();
+    guidance.delivered([viewer]);
+    expect(guidance.accepted(stage, args, queued)).toBe(true);
+    expect(guidance.carry()).toContain(text);
+    expect(guidance.pendingReply([], [stage], false, 1, 4)).toBeNull();
+  });
+
   const incomingGameChat = event('mc-task-agent', 'mc-task-agent.chat', {
     meta: { communicationKind: 'incoming' },
   });
