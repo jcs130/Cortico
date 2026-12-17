@@ -444,7 +444,26 @@ describe('CortiV recall_viewer:按 id 或名字取整份档案', () => {
     const final = String(await tool.handler({ path: 'history.md', cursor }, ctx));
     expect(final.length).toBeLessThanOrEqual(6_500);
     expect(final).toContain('结束。');
+    for (const mixed of [{ offset: -8 }, { limit: 8 }]) {
+      expect(await tool.handler({ path: 'history.md', cursor, ...mixed }, ctx)).toMatchObject({
+        failed: true, trace: { outcomeKind: 'fail_schema' }, text: expect.stringContaining('互斥'),
+      });
+    }
     expect(String(await tool.handler({ path: 'x'.repeat(8_000) }, ctx)).length).toBeLessThanOrEqual(6_500);
+  });
+
+  it('treats an empty cursor as absent for tail reads and deduplication', async () => {
+    const path = 'journal.md';
+    writeFileSync(join(dir, path), 'a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n');
+    const tool = p.declareSessions()[0].tools().find(entry => entry.name === 'read_file')!;
+    const ctx = { role: 'main', log: console as never };
+    const range = { path, offset: -8, limit: 8 };
+    expect(await tool.handler({ ...range, cursor: '' }, ctx)).toContain('\nc\nd\ne\nf\ng\nh\ni\nj');
+    expect(await tool.handler(range, ctx)).toContain('未修改');
+    expect(await tool.handler({ path, offset: -1, cursor: '  ' }, ctx)).toContain('\nj');
+    expect(await tool.handler({ path, cursor: 'invalid' }, ctx)).toMatchObject({
+      failed: true, trace: { outcomeKind: 'fail_schema' },
+    });
   });
 
   const recall = async (args: Record<string, unknown>): Promise<string> => {

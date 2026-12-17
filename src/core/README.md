@@ -73,6 +73,9 @@ piggyback 只入队，随后续唤醒一起投递。
 退回总线，进入下一批。WebUI 的前缀重载与清空 session 在批次边界执行：正在处理批次时等该批
 结束，空闲时立即；并发请求复用同一事务。
 
+Persona 的待回应提醒优先于普通纯文本纠正。自然结束和显式结束共用一次提醒预算。
+新事件投递会取消旧纠正轮的工具选择要求。
+
 模型服务回的 Response 是 `incomplete`(撞输出上限、内容过滤等)且没有工具调用时，这一轮也结束本批:
 轮次记录的 `outcome` 是 `incomplete`,`onTurnEnded` 收到 `IncompleteTurnContext`
 (`kind: 'response-incomplete'`、`responseId`、模型服务给的原因 `incompleteReason`,没给时为 null),不重发。

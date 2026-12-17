@@ -5112,6 +5112,91 @@ describe('MainLoop · 弹幕口播回应提醒与交接衔接', () => {
   });
   const bilibiliDanmaku = { type: 'bilibili.danmaku', source: 'bilibili' };
 
+  it.each(['prose', 'end_turn'])('offers one actual reply or silence during travel after %s', async first => {
+    const calls: string[] = [];
+    const world = makeFakeIO('mc-task-agent', [
+      makeArgTool('mc_do', () => { calls.push('move'); return 'ok'; }),
+      makeArgTool('avatar_voice', args => { calls.push(String(args.text)); return '{"accepted":true}'; }),
+      { ...makeArgTool('end_turn', () => 'waiting'), endsTurn: true },
+    ]);
+    world.requestState = () => '[STATE] busy_task=walking';
+    rig = guidedRig({ worlds: [world] });
+    const spy = vi.spyOn(rig.llm, 'respond');
+    rig.llm.script(
+      first === 'prose' ? textReply('等走完再答。') : toolReply([{ name: 'end_turn', id: 'early' }]),
+      toolReply([{ name: 'avatar_voice', args: { text: '云杉，我还在路上！' } }]),
+      toolReply([{ name: 'end_turn', id: 'finished' }]),
+    );
+    rig.start();
+    rig.pushEvent('[弹幕|云杉] 在路上吗？', bilibiliDanmaku);
+    await until(() => rig.session.messages.some(m => m.tool_call_id === 'finished'));
+    const requests = spy.mock.calls.map(([req]) => req);
+    expect(requests.map(req => req.tool_choice)).toEqual([undefined, 'required', undefined]);
+    expect(requests[1].tools).toEqual(requests[0].tools);
+    expect(JSON.stringify(requests[1].input)).not.toContain('等走完再答');
+    expect(calls).toEqual(['云杉，我还在路上！']);
+    assertPairing(rig.session.messages);
+  });
+
+  it('leaves the emergency response available without a reply correction', async () => {
+    const voice = vi.fn(() => 'ok');
+    rig = guidedRig({ worlds: [makeFakeIO('avatar', [
+      makeArgTool('avatar_voice', voice),
+      { ...makeArgTool('end_turn', () => 'waiting'), endsTurn: true },
+    ])] });
+    rig.llm.script(toolReply([{ name: 'end_turn', id: 'survival' }]));
+    rig.pushEvent('[反射] 环境危机接管(溺水)', {
+      source: 'mc-task-agent', type: 'mc-task-agent.observation', meta: { nativeType: 'minecraft.task' },
+    });
+    rig.pushEvent('[弹幕|云杉] 到哪了？', bilibiliDanmaku);
+    rig.start();
+    await until(() => rig.session.messages.some(m => m.tool_call_id === 'survival') && rig.loop.getStatus().phase.state === 'idle');
+    expect(rig.llm.calls).toHaveLength(1);
+    expect(voice).not.toHaveBeenCalled();
+  });
+
+  it('discards two unsent replies without retrying again or forcing speech when no silent exit exists', async () => {
+    const speak = vi.fn(() => 'ok');
+    rig = guidedRig({ worlds: [makeFakeIO('avatar', [makeArgTool('avatar_voice', speak)])] });
+    const spy = vi.spyOn(rig.llm, 'respond');
+    rig.llm.script(textReply('等一下再回。'), textReply('还是等一下。'), textReply('新一轮。'));
+    rig.start();
+    rig.pushEvent('[弹幕|云杉] 到哪了？', bilibiliDanmaku);
+    await until(() => spy.mock.calls.length >= 2 && rig.loop.getStatus().phase.state === 'idle');
+    expect(spy.mock.calls).toHaveLength(2);
+    expect(spy.mock.calls[1][0].tool_choice).toBeUndefined();
+    rig.pushEvent('另一件事');
+    await until(() => spy.mock.calls.length >= 3);
+    expect(JSON.stringify(spy.mock.calls[2][0].input)).not.toContain('等一下');
+    expect(speak).not.toHaveBeenCalled();
+  });
+
+  it('cancels a pending reply correction when a new delivery takes precedence', async () => {
+    const voice = vi.fn(() => 'ok');
+    rig = guidedRig({
+      worlds: [makeFakeIO('avatar', [
+        makeArgTool('avatar_voice', voice),
+        { ...makeArgTool('end_turn', () => 'waiting'), endsTurn: true },
+      ])],
+    });
+    const respond = rig.llm.respond.bind(rig.llm);
+    const spy = vi.spyOn(rig.llm, 'respond');
+    spy.mockImplementationOnce(async (...args) => {
+      const result = await respond(...args);
+      rig.pushEvent('请先保持安静。');
+      return result;
+    });
+    rig.llm.script(textReply('在路上呢。'), toolReply([{ name: 'end_turn', id: 'quiet' }]));
+    rig.start();
+    rig.pushEvent('[弹幕|云杉] 在路上吗？', bilibiliDanmaku);
+    await until(() => rig.session.messages.some(m => m.tool_call_id === 'quiet'));
+    const next = spy.mock.calls[1][0];
+    expect(next.tool_choice).toBeUndefined();
+    expect(JSON.stringify(next.input)).toContain('请先保持安静');
+    expect(JSON.stringify(next.input)).not.toContain('在路上呢');
+    expect(voice).not.toHaveBeenCalled();
+  });
+
   it('收到 [弹幕|...] 后若本批未调 avatar_voice 就结束，仅注入 1 次提醒且不重复唠叨', async () => {
     const spoken: string[] = [];
     const actions: string[] = [];
@@ -5122,7 +5207,7 @@ describe('MainLoop · 弹幕口播回应提醒与交接衔接', () => {
       worlds: [
         makeFakeIO('mc', [
           makeArgTool('mc_do', (args) => { actions.push(JSON.stringify(args)); return 'ok'; }),
-          makeArgTool('avatar_voice', (args) => { spoken.push(String(args.text ?? '')); return 'ok'; }),
+          makeArgTool('avatar_voice', (args) => { spoken.push(String(args.text ?? '')); return '{"accepted":true,"status":"queued"}'; }),
         ]),
       ],
     });
@@ -5160,7 +5245,7 @@ describe('MainLoop · 弹幕口播回应提醒与交接衔接', () => {
       log: { ...nullLogger(), warn: (msg: string) => warns.push(msg), child: () => nullLogger() },
       worlds: [
         makeFakeIO('mc', [
-          makeArgTool('avatar_voice', (args) => { spoken.push(String(args.text ?? '')); return 'ok'; }),
+          makeArgTool('avatar_voice', (args) => { spoken.push(String(args.text ?? '')); return '{"accepted":true,"status":"queued"}'; }),
         ]),
       ],
     });

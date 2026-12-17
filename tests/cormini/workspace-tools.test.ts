@@ -126,7 +126,9 @@ describe('read_file:整份或行区间', () => {
     expect(recovered).toBe(line);
     expect(firstCursor).toBeDefined();
     put('long.md', line + 'new revision');
-    expect(await run('read_file', { path: 'long.md', cursor: firstCursor })).toContain('文件已修改');
+    expect(await run('read_file', { path: 'long.md', cursor: firstCursor })).toMatchObject({
+      failed: true, trace: { outcomeKind: 'fail_precondition' }, text: expect.stringContaining('文件已修改'),
+    });
   });
 
   describe('超过上下文余量的整份读取只交回开头(fallback)', () => {

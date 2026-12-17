@@ -14,7 +14,7 @@
 import { existsSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join, posix, relative, resolve, sep } from 'node:path';
-import type { ToolDef } from 'cortico/core/types.ts';
+import type { ToolDef, ToolOutcome } from 'cortico/core/types.ts';
 import { BLOBS_DIR, LIST_DIR_CAP, globToRegExp, memHandle, type GitWorkspaceMemory } from './memory.ts';
 import { readTextFile } from 'cortico/core/util.ts';
 
@@ -67,7 +67,11 @@ function readHeadFallback(path: string, text: string, max: number): string {
   return `[${path} 共 ${total} 行、${text.length} 字符,整份太长,只交回${shown};用 offset 和 limit 读其余部分]\n${body}`;
 }
 
-function readBoundedPage(path: string, text: string, args: Record<string, unknown>, max: number): string {
+function readFailure(reason: string, outcomeKind: 'fail_schema' | 'fail_precondition'): ToolOutcome {
+  return { text: `[read failed] ${reason}`, failed: true, trace: { outcomeKind } };
+}
+
+function readBoundedPage(path: string, text: string, args: Record<string, unknown>, max: number): string | ToolOutcome {
   const offset = intArg(args.offset);
   const limit = intArg(args.limit);
   if (args.cursor === undefined && offset === undefined && limit === undefined && text.length <= max) return text;
@@ -77,13 +81,12 @@ function readBoundedPage(path: string, text: string, args: Record<string, unknow
   let { start, end } = lineSpan(total, offset, limit);
   let column = 0;
   if (args.cursor !== undefined) {
-    if (args.offset !== undefined || args.limit !== undefined) return '[read failed] cursor 与 offset/limit 互斥。';
     const parts = typeof args.cursor === 'string'
       ? /^([a-f0-9]{64}):([1-9]\d{0,8}):(\d{1,9}):([1-9]\d{0,8})$/.exec(args.cursor) : null;
-    if (!parts) return '[read failed] 请使用上一页返回的 cursor。';
-    if (revision !== parts[1]) return '[read failed] 文件已修改，请从新的行区间重新读取。';
+    if (!parts) return readFailure('请使用上一页返回的 cursor。', 'fail_schema');
+    if (revision !== parts[1]) return readFailure('文件已修改，请从新的行区间重新读取。', 'fail_precondition');
     start = Number(parts[2]); column = Number(parts[3]); end = Number(parts[4]);
-    if (start > end || end > total || column > lines[start - 1].length) return '[read failed] cursor 超出原文件范围。';
+    if (start > end || end > total || column > lines[start - 1].length) return readFailure('cursor 超出原文件范围。', 'fail_schema');
   }
   if (total === 0) return `[${label} 是空文件]`;
   if (start > total) return `[${label} 共 ${total} 行,没有第 ${start} 行]`;
@@ -418,12 +421,17 @@ function readTool(host: WorkspaceHost): ToolDef {
     ...READ_FILE.parameters,
     properties: {
       ...READ_FILE.parameters.properties as Record<string, unknown>,
-      cursor: { type: 'string', description: 'Continuation from the last page. Use with path, without offset or limit.' },
+      cursor: { type: 'string', description: 'Only for the previous page’s continuation token. Omit for line ranges, including negative offsets.' },
     },
   };
   return {
     ...READ_FILE, parameters,
     handler: async (args, ctx) => {
+      // Normalize before deduplication. A cached page cannot validate a mixed request.
+      if (typeof args.cursor === 'string' && !args.cursor.trim()) args = { ...args, cursor: undefined };
+      if (args.cursor !== undefined && (args.offset !== undefined || args.limit !== undefined)) {
+        return readFailure('cursor 与 offset/limit 互斥。续读只传 path 和 cursor；倒数 N 行用 offset=-N，省略 cursor。', 'fail_schema');
+      }
       const path = String(args.path ?? '');
       const label = budget === null ? path : path.slice(0, 180);
       const force = args.force === true;
@@ -438,7 +446,7 @@ function readTool(host: WorkspaceHost): ToolDef {
         const hit = tracker?.check(vKey, rangeKey, sha256, force);
         if (hit) return dedupHitReceipt(label, hit.lines, hit.chars, sha256, hit.note);
         const out = budget === null ? virtual : readBoundedPage(path, virtual, args, budget);
-        if (!out.startsWith('[read failed]')) tracker?.record(vKey, rangeKey, { sha256, lines: total, chars: virtual.length });
+        if (typeof out === 'string') tracker?.record(vKey, rangeKey, { sha256, lines: total, chars: virtual.length });
         return out;
       }
       // blobs/ 下是二进制:不回正文,回执附上句柄,渲染层决定她看到的是分片还是那一行
@@ -464,7 +472,7 @@ function readTool(host: WorkspaceHost): ToolDef {
 
       if (budget !== null) {
         const out = readBoundedPage(path, text, args, budget);
-        if (!out.startsWith('[read failed]') && total > 0 && !(out.startsWith(`[${label} 共 `) && out.includes('没有第'))) {
+        if (typeof out === 'string' && total > 0 && !(out.startsWith(`[${label} 共 `) && out.includes('没有第'))) {
           tracker?.record(canonicalRel, rangeKey, { sha256, lines: total, chars: text.length });
         }
         return out;
