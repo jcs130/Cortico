@@ -80,6 +80,31 @@ describe('per-request activity evidence', () => {
   const state = (body: string, source = 'mc-task-agent') => message('developer', '[STATE] busy_task=' + body + '\nsecond line',
     { ephemeral: true, requestStateSource: source });
 
+  it('only folds echoes of an isolated internal heartbeat with current idle evidence', () => {
+    const guide = new LiveTurnGuidance();
+    const tick = event('persona', 'tick', { origin: 'internal', text: '[system] 已安静' });
+    expect(guide.canFoldSilentExit([state('none')])).toBe(false);
+    guide.delivered([tick]);
+    expect(guide.canFoldSilentExit([state('none')])).toBe(true);
+    expect(guide.canFoldSilentExit([state('none', 'minecraft')])).toBe(true);
+    for (const items of [
+      [], [state('#12 goto')], [state('none', 'other')], [state('none'), message('user', 'tick')],
+      [state('none'), state('#3', 'minecraft')], [message('user', '[STATE] busy_task=none')],
+    ]) expect(guide.canFoldSilentExit(items)).toBe(false);
+    for (const other of [
+      { ...tick, origin: 'external' as const }, { ...tick, type: 'clock' }, { ...tick, source: 'other' },
+      { ...tick, ephemeral: true as const }, { ...tick, contextDelivery: 'archive-only' as const },
+      event('mc-task-agent', 'mc-task-agent.chat', { text: tick.text }),
+    ]) {
+      guide.delivered([other]);
+      expect(guide.canFoldSilentExit([state('none')])).toBe(false);
+      guide.delivered([tick, other]);
+      expect(guide.canFoldSilentExit([state('none')])).toBe(false);
+    }
+    guide.delivered([]);
+    expect(guide.canFoldSilentExit([state('none')])).toBe(false);
+  });
+
   it('a confirmed idle queue supersedes prior activity, while waiting, real actions and visual analyses remain valid', () => {
     expect(bot.repair([waiting, state('none')], draft, tools, 0)?.details).toMatchObject({ voidProseWhileIdle: true });
     expect(bot.repair([waiting, state('none')], draft, tools, 1)).toBeNull();

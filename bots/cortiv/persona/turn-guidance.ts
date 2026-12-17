@@ -84,13 +84,21 @@ export class LiveTurnGuidance implements TurnGuidance {
   private recentSpokenVoices: Array<{ text: string; at: number }> = [];
   private pendingDanmaku: Array<{ user: string; text: string; at: number; reminded: boolean }> = [];
   private readonly reflexCursors = new Set<number>();
+  private quietHeartbeat = false;
   private lastDeliveryHadIdleWake = false;
   private batchHadSubstantiveAction = false;
   private consecutiveIdleEndTurns = 0;
   private lastViewerInteractionAt = -Infinity;
   private lastGameSpeechAt = -Infinity;
 
+  canFoldSilentExit(outbound: readonly ContextRecord[]): boolean {
+    return this.quietHeartbeat && activeBodyThisRequest(outbound) === false;
+  }
+
   delivered(delivered: readonly EventEnvelope[], now = Date.now()): void {
+    const wake = delivered.length === 1 ? delivered[0] : undefined;
+    this.quietHeartbeat = wake?.source === 'persona' && wake.origin === 'internal' && wake.type === 'tick'
+      && wake.contextDelivery !== 'archive-only' && !wake.ephemeral && !wake.blobs?.length;
     this.pendingDanmaku = this.pendingDanmaku.filter((d) => now - d.at <= 180_000);
     this.batchHadSubstantiveAction = false;
     this.lastDeliveryHadIdleWake = delivered.some((e) => IDLE_WAKE_RE.test(e.text));
@@ -272,6 +280,7 @@ export class LiveTurnGuidance implements TurnGuidance {
   }
 
   accepted(def: ToolDef, voiceArgs: Record<string, unknown> | null, text: string) {
+    this.quietHeartbeat = false;
     if (skippedChat(def.name, text)) return false;
     if (def.name === 'avatar_voice') {
       const spoken = typeof voiceArgs?.text === 'string' ? voiceArgs.text.trim() : '';
