@@ -6,6 +6,7 @@ import {
   appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
   realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
+import { readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, normalize as pathNormalize, relative, resolve, sep } from 'node:path';
 import { MEM_SCHEME, mimeOfHandle } from 'cortico/core/blobs.ts';
 import { retryBusy } from 'cortico/core/fs-busy.ts';
@@ -262,6 +263,56 @@ export interface GrepFileHit {
   path: string;
   lines: string[];
   hits: number[];
+}
+
+interface GrepOptions {
+  match: (line: string) => boolean;
+  path?: string;
+  filter?: RegExp | null;
+}
+
+function searchable(path: string, opts: GrepOptions): boolean {
+  return !path.includes('.tmp-') && (!opts.filter || opts.filter.test(path));
+}
+
+function matchFile(path: string, buf: Buffer, opts: GrepOptions): GrepFileHit | null {
+  const text = decodeText(buf);
+  if (text.includes('\0')) return null;
+  const lines = text.split(/\r?\n/);
+  const hits: number[] = [];
+  lines.forEach((line, i) => { if (opts.match(line)) hits.push(i); });
+  return hits.length ? { path, lines, hits } : null;
+}
+
+/** 保留 walkFilesAbs 的名字顺序。只跟随工作区内的链接，跳过祖先环。 */
+async function* grepPaths(
+  root: string, abs: string, rel: string, ancestors: Set<string>, signal?: AbortSignal,
+): AsyncGenerator<{ path: string; file: string }> {
+  signal?.throwIfAborted();
+  if (ancestors.has(abs)) return;
+  ancestors.add(abs);
+  try {
+    const entries = await readdir(abs, { withFileTypes: true });
+    entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    for (const entry of entries) {
+      signal?.throwIfAborted();
+      if (entry.name.startsWith('.')) continue;
+      const path = rel ? `${rel}/${entry.name}` : entry.name;
+      let file = join(abs, entry.name);
+      let info: Pick<typeof entry, 'isDirectory' | 'isFile'> = entry;
+      if (entry.isSymbolicLink()) {
+        try {
+          file = await realpath(file);
+          if (file !== root && !file.startsWith(root + sep)) continue;
+          info = await stat(file);
+        } catch { continue; }
+      }
+      if (info.isDirectory()) yield* grepPaths(root, file, path, ancestors, signal);
+      else if (info.isFile()) yield { path, file };
+    }
+  } finally {
+    ancestors.delete(abs);
+  }
 }
 
 export class GitWorkspaceMemory {
@@ -534,7 +585,7 @@ export class GitWorkspaceMemory {
  * 从 path（文件或目录，空值为工作区）检索，返回命中文件的行表和命中行号。
  * 跳过含 NUL 的二进制文件及原子写临时文件；按 CRLF/LF 切行。
  */
-  grep(opts: { match: (line: string) => boolean; path?: string; filter?: RegExp | null }): GrepFileHit[] {
+  grep(opts: GrepOptions): GrepFileHit[] {
     const where = opts.path ?? '';
     const abs = this.insideWorkspace(where || '.');
     const files = statSync(abs).isDirectory()
@@ -542,22 +593,48 @@ export class GitWorkspaceMemory {
       : [relative(this.memoryDir, abs).split(sep).join('/')];
     const out: GrepFileHit[] = [];
     for (const f of files) {
-      if (opts.filter && !opts.filter.test(f)) continue;
-      if (f.split('/').some((seg) => seg.includes('.tmp-'))) continue;
+      if (!searchable(f, opts)) continue;
       let buf: Buffer;
-      try {
-        buf = readFileSync(join(this.memoryDir, f));
-      } catch {
-        continue;
-      }
-      const text = decodeText(buf);
-      if (text.includes('\0')) continue;
-      const lines = text.split(/\r?\n/);
-      const hits: number[] = [];
-      lines.forEach((l, i) => { if (opts.match(l)) hits.push(i); });
-      if (hits.length === 0) continue;
-      out.push({ path: f, lines, hits });
+      try { buf = readFileSync(join(this.memoryDir, f)); }
+      catch { continue; }
+      const hit = matchFile(f, buf, opts);
+      if (hit) out.push(hit);
     }
     return out;
+  }
+
+  /** 让每批磁盘读取都交回事件循环，依次产出命中的文件。 */
+  async *grepAsync(opts: GrepOptions, signal?: AbortSignal): AsyncGenerator<GrepFileHit> {
+    signal?.throwIfAborted();
+    const target = this.insideWorkspace(opts.path || '.');
+    const rel = relative(this.memoryDir, target).split(sep).join('/');
+    const root = await realpath(this.memoryDir);
+    const abs = await realpath(target);
+    if (abs !== root && !abs.startsWith(root + sep)) throw new WorkspaceError('path escapes workspace');
+    const info = await stat(abs);
+    const files = info.isDirectory()
+      ? grepPaths(root, abs, rel, new Set(), signal)
+      : info.isFile() ? [{ path: rel, file: abs }] : [];
+    const batch: Array<{ path: string; file: string }> = [];
+    async function* scan() {
+      // 同一批按目录顺序交付，保证 head_limit 和上下文不随读盘完成顺序变化。
+      const buffers = await Promise.all(batch.map(({ file }) =>
+        readFile(file, { signal }).catch(() => null),
+      ));
+      for (const [i, buf] of buffers.entries()) {
+        signal?.throwIfAborted();
+        if (!buf) continue;
+        const hit = matchFile(batch[i].path, buf, opts);
+        if (hit) yield hit;
+      }
+      batch.length = 0;
+    }
+    for await (const entry of files) {
+      signal?.throwIfAborted();
+      if (!searchable(entry.path, opts)) continue;
+      batch.push(entry);
+      if (batch.length === 4) yield* scan();
+    }
+    if (batch.length) yield* scan();
   }
 }
