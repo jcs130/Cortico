@@ -91,6 +91,7 @@ import {
   toolFailedBadReturn,
 } from './markers.ts';
 import { compactUnknownCalls } from './rejected-tool-history.ts';
+import { SilentExitHistory } from './silent-exit-history.ts';
 import { fixPairing, rebuildTail } from './truncate.ts';
 
 import { estimateTokens, nowIso, prefixFingerprint, renderEventLines } from './util.ts';
@@ -342,6 +343,7 @@ export class MainLoop {
   private roundSeq = 0;
   private lastUsage: LLMUsage | null = null;
   private readonly guidance: TurnGuidance | undefined;
+  private readonly silentExitHistory = new SilentExitHistory();
   private handoffCarryPending = false;
   /** 主session的观察句柄(tracker未接线时null) */
   private mainTrack: SessionHandle | null = null;
@@ -798,6 +800,7 @@ export class MainLoop {
   outboundMessages(): ContextRecord[] {
     let stored = compactUnknownCalls(this.d.session.records,
       [...this.toolDefs,...this.deferredToolDefs].map(t=>t.name));
+    if (this.guidance?.canFoldSilentExit) stored = this.silentExitHistory.view(stored);
     if (this.guidance?.isReservedAssistantProse) {
       const seen = new Set<string>(), repeated = new Set<string>();
       const notices = new Map<ContextRecord, string>();
@@ -1987,6 +1990,7 @@ export class MainLoop {
       const streamedNames: string[] = [];
       // endsTurn 工具真正执行过(没被屏障跳过、参数合法)才算数
       let turnEnded = false;
+      let foldableExit = false;
       let yieldedPoll = false;
       let terminalCount = 0;
       const priorRead: { signature: string; count: number } | undefined = streak;
@@ -2100,6 +2104,10 @@ export class MainLoop {
           // Never yield on first reads, mixed calls, errors or attachments. Normal end-of-turn handling persists the receipt,
           // preserves pending replies and requeues events arriving during tools.
           const singleRead = calls.length === 1 && !out.failed && !out.blobs?.length && !flight.interrupted;
+          if (singleRead && round === 1 && def.endsTurn && def.name === silentExit && !incomplete
+            && assistant.length === 2 && this.guidance?.canFoldSilentExit?.(outbound)) {
+            foldableExit = true;
+          }
           const keyFor = (id?: string) => typeof id === 'string' && id.length > 0 && id.length <= 256
             ? JSON.stringify([def.name, id]) : undefined;
           const pending = keyFor(out.pendingEventKey);
@@ -2217,6 +2225,9 @@ export class MainLoop {
           repairContext = message('developer', replyNudge.prompt, { ephemeral: true });
           this.takeReadyBeforeRequest = true;
           continue;
+        }
+        if (foldableExit && silentExit && !flight.interrupted) {
+          this.silentExitHistory.observe(session.records, silentExit);
         }
         noteRound('ended', { toolCalls: calls.length, arrived: arrived.length, ...(yieldedPoll ? { backgroundPollYield: true } : {}), ...(yieldedPending ? { pendingEventYield: true } : {}), ...(yieldedUnchanged ? { unchangedReadYield: true } : {}) });
         this.finishTurn();
