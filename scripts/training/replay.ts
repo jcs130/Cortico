@@ -80,7 +80,48 @@ export function verifiedSnapshots(dir: string, redact: Redactor) {
   };
 }
 
-async function index(dir: string, skip: Log, strictTurns: boolean) {
+// A retained synthetic event can outlive the request that introduced it.
+// Check all requests and scoped events before selecting any target.
+function runScope(header: ObjectRow) {
+  const { run, serverScope, worldReleaseVersion } = header;
+  const identities = header.worldIdentities;
+  const owner = object(identities) ? Object.keys(identities)[0] : undefined;
+  function matches(row: ObjectRow) {
+    const worlds = row.worldIdentities;
+    if (!owner || !object(worlds) || Object.keys(worlds).length !== 1 || !Object.hasOwn(worlds, owner)) return false;
+    const active = worlds[owner];
+    return object(active) && row.run === run && row.traceVersion === 1 &&
+      row.serverScope === serverScope && active.serverScope === serverScope &&
+      row.worldReleaseVersion === worldReleaseVersion && active.worldReleaseVersion === worldReleaseVersion;
+  }
+  let valid = typeof serverScope === 'string' && !!serverScope.trim() &&
+    typeof worldReleaseVersion === 'string' && !!worldReleaseVersion.trim() && matches(header);
+  let count = 0;
+  return {
+    request(row: ObjectRow | null) {
+      if (!row || row.seq !== ++count || !matches(row)) valid = false;
+    },
+    async confirmed(dir: string) {
+      if (!valid || !count) return false;
+      let evidence = false, world: string | undefined;
+      for await (const row of lines(join(dir, 'events.jsonl'), () => {})) {
+        if (!row || row.run !== run) return false;
+        if (row.source !== owner || !object(row.meta)) continue;
+        if (row.meta.contextScope == null && row.meta.world == null) continue;
+        if (row.meta.contextScope !== serverScope) return false;
+        const key = row.meta.world;
+        if (key != null) {
+          if (typeof key !== 'string' || !key.trim() || (world !== undefined && world !== key)) return false;
+          world = key;
+        }
+        evidence = true;
+      }
+      return evidence && world !== undefined;
+    },
+  };
+}
+
+async function index(dir: string, skip: Log, strictTurns: boolean, scope?: ReturnType<typeof runScope>) {
   const runId = basename(dir);
   const calls = new Map<string, ObjectRow | null>(), receipts = new Map<string, ObjectRow | null>();
   const outcomes = new Map<string, ObjectRow | null>(), outputs = new Map<string, ObjectRow[]>();
@@ -116,6 +157,7 @@ async function index(dir: string, skip: Log, strictTurns: boolean) {
   // broken lines only in the replay pass, and keep no request bodies here.
   const seen = new Set<string>(), ambiguous = new Set<string>();
   for await (const m of lines(join(dir, 'request-context.jsonl'), () => {})) {
+    scope?.request(m);
     if (m?.run !== runId || typeof m.responseId !== 'string') continue;
     if (seen.has(m.responseId)) ambiguous.add(m.responseId);
     seen.add(m.responseId);
@@ -292,7 +334,7 @@ export type CurationOptions = {
   /** Positive rows are not affected. Do not infer cause from the receipt's natural language. */
   rejectionRules?: readonly RejectionRule[];
   declaredTargetFields?: boolean; strictTurns?: boolean; dedupRejectionsSeconds?: number;
-  maxInputTokens?: number; excludeUnknownHistory?: boolean; singleRunHistory?: boolean;
+  maxInputTokens?: number; excludeUnknownHistory?: boolean; singleRunHistory?: boolean; singleScopeRun?: boolean;
 };
 export function validateCuration(options: CurationOptions) {
   if (options.declaredTargetFields !== undefined && typeof options.declaredTargetFields !== 'boolean') {
@@ -300,6 +342,9 @@ export function validateCuration(options: CurationOptions) {
   }
   if (options.singleRunHistory !== undefined && typeof options.singleRunHistory !== 'boolean') {
     throw Error('expected boolean singleRunHistory');
+  }
+  if (options.singleScopeRun !== undefined && typeof options.singleScopeRun !== 'boolean') {
+    throw Error('expected boolean singleScopeRun');
   }
   const rules = options.rejectionRules;
   if (rules !== undefined) {
@@ -413,7 +458,9 @@ export async function* replay(dir: string, header: ObjectRow, redact: Redactor, 
   const repeated = rejectionWindow(options.dedupRejectionsSeconds ?? 0);
   const snapshots = verifiedSnapshots(dir, redact);
   try { snapshots(header); } catch { skip('bad_run_fingerprint'); return; }
-  const ix = await index(dir, skip, !!options.strictTurns);
+  const scope = options.singleScopeRun ? runScope(header) : undefined;
+  const ix = await index(dir, skip, !!options.strictTurns, scope);
+  if (scope && !(await scope.confirmed(dir))) { skip('unverified_run_scope'); return; }
   // A supplied episode key may span several runs. Never split inside one run.
   const episode = typeof header.episode === 'string' && header.episode ? digest(header.episode) : basename(dir);
   let previous: Frame | undefined;

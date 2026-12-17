@@ -480,3 +480,63 @@ it('holds the original decision when execution succeeded with adjusted tool argu
   expect(result).toMatchObject({sft:0,dpoRejected:2,skipped:{adjusted_arguments:1},
     byReason:{fail_busy:1,redundant_poll:1}});
 });
+
+function scopedRun() {
+  const args = setup(), dir = example(args.runs);
+  const file = join(dir, 'request-context.jsonl'), events = join(dir, 'events.jsonl');
+  const requests = read(file).trim().split('\n').map(line => JSON.parse(line));
+  const event = { run:requests[0].run, source:'sample', meta:{contextScope:'local', world:'a'} };
+  writeFileSync(events, JSON.stringify(event) + '\n');
+  return { args, file, events, requests, event };
+}
+
+it('allows a stable scope with events from other sources and undeclared ambient events', async () => {
+  const { args, events, event } = scopedRun();
+  appendFileSync(events, JSON.stringify({...event, source:'other', meta:{contextScope:'another'}}) + '\n');
+  appendFileSync(events, JSON.stringify({...event, meta:{contextScope:null}}) + '\n');
+  expect(await exportTraces({...args, curation:{singleScopeRun:true, singleRunHistory:true}}))
+    .toMatchObject({examples:3, curation:{singleScopeRun:true}});
+});
+
+it.each(['other', 'null', 'release', 'inconsistent', 'second', 'gap', 'torn'])(
+  'rejects the entire run before projection when a later request changes scope (%s)', async change => {
+    const {args, file, requests} = scopedRun();
+    const last = requests.at(-1);
+    if (change === 'other') last.serverScope = last.worldIdentities.sample.serverScope = 'another';
+    if (change === 'null') last.serverScope = last.worldIdentities.sample.serverScope = null;
+    if (change === 'release') last.worldReleaseVersion = last.worldIdentities.sample.worldReleaseVersion = 'v2';
+    if (change === 'inconsistent') last.worldIdentities.sample.serverScope = 'another';
+    if (change === 'second') last.worldIdentities.second = last.worldIdentities.sample;
+    if (change === 'gap') last.seq++;
+    writeFileSync(file, requests.map(x=>JSON.stringify(x)).join('\n') + (change === 'torn' ? '\n{' : '\n'));
+    const filtered = { ...args, slice:{serverScope:'local'} };
+    expect((await exportTraces(filtered)).sft).toBe(1);
+    const result = await exportTraces({...filtered, out:args.out+'-strict', curation:{ singleScopeRun:true }});
+    expect(result).toMatchObject({ examples:0, skipped:{ unverified_run_scope:1 } });
+  });
+
+it.each(['no-event', 'other-source', 'different-scope', 'different-world', 'world-without-scope', 'scope-without-world', 'torn'])(
+  'requires consistent independent event evidence (%s)', async change=>{
+    const {args, events, event} = scopedRun();
+    if (change === 'no-event') rmSync(events);
+    if (change === 'other-source') writeFileSync(events, JSON.stringify({...event, source:'other'})+'\n');
+    if (change === 'different-scope') appendFileSync(events, JSON.stringify({...event, meta:{contextScope:'other'}})+'\n');
+    if (change === 'different-world') appendFileSync(events, JSON.stringify({...event, meta:{contextScope:'local',world:'b'}})+'\n');
+    if (change === 'world-without-scope') appendFileSync(events, JSON.stringify({...event, meta:{world:'b'}})+'\n');
+    if (change === 'scope-without-world') writeFileSync(events, JSON.stringify({...event, meta:{contextScope:'local'}})+'\n');
+    if (change === 'torn') appendFileSync(events,'{');
+    expect(await exportTraces({...args,curation:{singleScopeRun:true}}))
+      .toMatchObject({examples:0, skipped:{unverified_run_scope:1}});
+  });
+
+it('validates the strict scope option', async()=>{
+  await expect(exportTraces({...setup(), curation:{singleScopeRun:'false' as any}})).rejects.toThrow('singleScopeRun');
+});
+
+it('does not issue a report when the selected journals grow during projection', async()=>{
+  const {args,events,event} = scopedRun();
+  const pending = exportTraces({...args,curation:{singleScopeRun:true}});
+  appendFileSync(events, JSON.stringify(event)+'\n');
+  await expect(pending).rejects.toThrow('changed during export');
+  expect(()=>readFileSync(join(args.out,'report.json'))).toThrow();
+});

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
-  closeSync, existsSync, mkdirSync, openSync, readdirSync, realpathSync, writeFileSync,
+  closeSync, existsSync, mkdirSync, openSync, readdirSync, realpathSync, statSync, writeFileSync,
 } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +11,16 @@ import { redactor } from './training/redaction.ts';
 import { pinnedRuns, splitBoundary, type RunPin } from './training/split-boundary.ts';
 import { targetValidator } from './training/target-validator.ts';
 import { replay, type CurationOptions, type TraceSlice, validateCuration, validateSlice } from './training/replay.ts';
+
+// The replay index and the projected rows must cover the same closed journals.
+// Snapshot files are already content-addressed and checked when read.
+function journals(dir: string) {
+  return ['run.json', 'request-context.jsonl', 'events.jsonl', 'transcript.jsonl',
+    'toolcalls.jsonl', 'task_outcomes.jsonl'].map(name => {
+    const info = statSync(join(dir, name), { bigint: true, throwIfNoEntry: false });
+    return info ? [info.ino, info.size, info.mtimeNs, info.ctimeNs].join('/') : '-';
+  }).join(',');
+}
 
 const day = (s: string) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(s) || !Number.isFinite(Date.parse(s)) ||
@@ -32,7 +42,7 @@ export async function exportTraces(args: {
   const acceptSplit = splitBoundary();
   const curation = {
     declaredTargetFields: args.curation?.declaredTargetFields,
-    singleRunHistory: args.curation?.singleRunHistory,
+    singleRunHistory: args.curation?.singleRunHistory, singleScopeRun: args.curation?.singleScopeRun,
     rejectionRules: args.curation?.rejectionRules,
     strictTurns: args.curation?.strictTurns ?? false, dedupRejectionsSeconds: args.curation?.dedupRejectionsSeconds ?? 0,
     maxInputTokens: args.curation?.maxInputTokens, excludeUnknownHistory: args.curation?.excludeUnknownHistory,
@@ -77,6 +87,7 @@ export async function exportTraces(args: {
     const unavailable = new Set<string>();
     for (const run of runs) {
       const dir = join(root, run), file = join(dir, 'run.json');
+      const stamp = curation.singleScopeRun ? journals(dir) : undefined;
       let meta: unknown;
       try {
         if (realpathSync(file) !== resolve(file)) throw Error('linked');
@@ -111,6 +122,7 @@ export async function exportTraces(args: {
         if (row.inputTokens !== null) { stats.tokenSamples++; tokens += row.inputTokens; }
         contextChars += JSON.stringify(row.messages.slice(0, row.targetStart)).length;
       }
+      if (stamp && stamp !== journals(dir)) throw Error('source journals changed during export');
     }
     for (const [name, file] of files) stats.files[name] = { sha256: file.hash.digest('hex'), rows: file.rows };
   } finally { for (const file of files.values()) closeSync(file.fd); }
@@ -122,7 +134,7 @@ export async function exportTraces(args: {
 
 async function main() {
   const {values: v} = parseArgs({ options: {
-    'rejection-rules': {type:'string'}, 'single-run-history': {type:'boolean'}, 'declared-target-fields': {type:'boolean'},
+    'rejection-rules': {type:'string'}, 'single-run-history': {type:'boolean'}, 'single-scope-run': {type:'boolean'}, 'declared-target-fields': {type:'boolean'},
     'run-pins': {type:'string'}, 'max-input-tokens': {type:'string'}, 'exclude-unknown-history': {type:'boolean'},
     'strict-turns': {type:'boolean'}, 'dedup-rejections-seconds': {type:'string'},
     'system-sha256': {type:'string'}, 'tools-sha256': {type:'string'}, 'max-system-chars': {type:'string'},
@@ -136,7 +148,7 @@ async function main() {
   const runPins = v['run-pins'] ? JSON.parse(readTextFile(v['run-pins'])) : undefined;
   const stats = await exportTraces({runPins,runs:v.runs, from:v.from, to:v.to, out:v.out, val:Number(v.val), deny, curation: {
     maxInputTokens:v['max-input-tokens'] === undefined ? undefined : Number(v['max-input-tokens']),
-    excludeUnknownHistory:v['exclude-unknown-history'], singleRunHistory:v['single-run-history'],
+    excludeUnknownHistory:v['exclude-unknown-history'], singleRunHistory:v['single-run-history'], singleScopeRun:v['single-scope-run'],
     rejectionRules:v['rejection-rules'] === undefined ? undefined : JSON.parse(readTextFile(v['rejection-rules'])),
     declaredTargetFields:v['declared-target-fields'],
     strictTurns:v['strict-turns'], dedupRejectionsSeconds:Number(v['dedup-rejections-seconds'] ?? '0'),
