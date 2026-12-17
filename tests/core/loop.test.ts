@@ -5327,6 +5327,35 @@ describe('MainLoop · 空闲纯文本独白结构化纠正（防原地静止与 
     expect(spy).toHaveBeenCalledTimes(1);
   });
 
+  it('offers the Persona a single request-only wake hint before the fresh state suffix without a handoff', async () => {
+    const finish = { ...makeArgTool('end_turn', () => 'waiting'), endsTurn: true };
+    const enter = makeArgTool('probe', () => 'ok');
+    const world = makeFakeIO('work', [enter]);
+    const marker = 'current state';
+    const hint = 'quiet wake evidence';
+    world.requestState = () => marker;
+    const once = vi.fn((entries: readonly ContextRecord[]) => {
+      expect(entries.at(-1)?.context.requestStateSource).toBe('work');
+      return hint;
+    });
+    const guide = Object.assign(new LiveTurnGuidance(), { wakeHint: once });
+    const handoff = vi.spyOn(guide, 'carry');
+    rig = makeRig({ worlds: [world], personaTools: [finish], hooks: { createTurnGuidance: () => guide } });
+    const model = vi.spyOn(rig.llm, 'respond');
+    rig.llm.script(toolReply([{ name: 'probe', id: 'one' }]), toolReply([{ name: 'end_turn', id: 'two' }]));
+    rig.start();
+    rig.loop.injectInternal('heartbeat', 'tick');
+    await until(() => rig!.session.messages.some(m => m.tool_call_id === 'two'));
+    expect(once).toHaveBeenCalledTimes(1);
+    expect(handoff).not.toHaveBeenCalled();
+    const first = model.mock.calls[0][0].input;
+    expect(Array.isArray(first)).toBe(true);
+    expect(JSON.stringify(Array.isArray(first) && first.at(-2))).toContain(hint);
+    expect(JSON.stringify(Array.isArray(first) && first.at(-1))).toContain(marker);
+    expect(JSON.stringify(model.mock.calls[1][0].input)).not.toContain(hint);
+    expect(JSON.stringify(rig.session.records)).not.toContain(hint);
+  });
+
   it('replays one commentary for repeated silent exits only on the opt-in wakes', async () => {
     const finish = { ...makeArgTool('end_turn', () => 'waiting'), endsTurn: true };
     let allow = true;

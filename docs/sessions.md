@@ -35,6 +35,8 @@ Persona 声明,Core 只把 `role` 当分类标签。
 
 ## 上下文与交接
 
+正常唤醒的首轮采样各 World 的即时状态后，Persona 可通过 `TurnGuidance.wakeHint` 提供一次回退提示。提示位于即时状态之前，仅用于当前请求，不写入会话，也不额外唤醒模型。接续交接的首轮只走 `carry`。
+
 Persona 可通过 `TurnGuidance.canFoldSilentExit` 选择在安静唤醒时折叠重复旁白。这是模型反复模仿自身输出时的回退选项。仅限相邻首轮中唯一的静默结束工具成功，且助手的 `commentary` 逐字相同。后续请求保留第一份旁白、每次唤醒、调用和回执。任何新内容、其他行为或会话重置都会打断连续判断。原始会话和转录完整保留。
 
 Core 的输入上限为 `hardTokens = max(0, 生效窗口 − (spec.maxTokens ?? 0))`。生效窗口取服务探测值与配置的

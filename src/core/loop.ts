@@ -1532,7 +1532,8 @@ export class MainLoop {
       this.currentRound = flight;
       this.enterPhase('model', { round });
       const outbound = this.outboundMessages();
-      if (round === 1 && this.handoffCarryPending) {
+      const enteringHandoff = round === 1 && this.handoffCarryPending;
+      if (enteringHandoff) {
         this.handoffCarryPending = false;
         const carry = this.guidance?.carry();
         if (carry) outbound.push(message('developer', carry, { ephemeral: true }));
@@ -1593,12 +1594,18 @@ export class MainLoop {
         outbound.push(repairContext);
         repairContext = undefined;
       }
+      const stateStart = outbound.length;
       for (const world of this.d.worlds.visible()) {
         if (!world.requestState) continue;
         try {
           const hint = world.requestState();
           if (hint) outbound.push(message('developer', hint, { ephemeral: true, requestStateSource: world.id }));
         } catch (err) { log.warn('World 状态读取失败', { id: world.id, err }); }
+      }
+      if (round === 1 && !enteringHandoff && this.guidance?.wakeHint) {
+        // Keep requestState as the verifiable suffix for all downstream checks.
+        const hint = this.guidance.wakeHint(outbound, schemas);
+        if (hint) outbound.splice(stateStart, 0, message('developer', hint, { ephemeral: true }));
       }
       const ctx: ToolCallContext = {
         role: decl.id, decisionModel: spec.model,
