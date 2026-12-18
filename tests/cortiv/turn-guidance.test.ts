@@ -177,6 +177,82 @@ describe('per-request activity evidence', () => {
     expect(guide.wakeHint(idle, menu)).toBeUndefined();
   });
 
+  describe('scoped game idle cues', () => {
+    const source = 'mc-task-agent';
+    const scope = { contextScope: 'test', bodyRun: 'one' };
+    const cue = (idleReadinessCue: string) => event(source, source + '.observation', {
+      meta: { ...scope, idleReadinessCue }, text: 'Ready.',
+    });
+    const tick = event('persona', 'tick', { origin: 'internal' });
+    const snapshot = event(source, source + '.snapshot', { meta: scope });
+    const notice = event('persona', 'notice', { origin: 'internal', text: '[system] 1 条新事件,2026-12-01 周二 10:00。' });
+    const end = { name: 'end_turn', description: '', parameters: {}, handler: async () => '', tags: [] };
+    const history = [
+      message('user', notice.text),
+      functionCall('input', 'external_event_frame', '{}'),
+      functionResult('input', '[1 new event]\n[MC] Ready.'),
+    ];
+
+    function exit(guide: LiveTurnGuidance, events: EventEnvelope[], suffix = [state('none')]) {
+      guide.delivered(events);
+      const hint = guide.wakeHint([...history, ...suffix], tools);
+      expect(guide.accepted(end, null, '[turn ended]')).toBe(true);
+      return hint;
+    }
+
+    it('counts one verified exit per wake across event frames, scoped snapshots and heartbeats', () => {
+      const guide = new LiveTurnGuidance();
+      expect(exit(guide, [cue('initial'), notice])).toBeUndefined();
+      expect(exit(guide, [cue('retry'), snapshot, { ...notice, text: '[system] 2 条新事件。' }])).toBeUndefined();
+      expect(exit(guide, [tick])).toBeUndefined();
+      expect(guide.carry()).toBe('');
+      expect(exit(guide, [cue('recheck'), notice])).toContain('等人、要求停手');
+      expect(exit(guide, [tick])).toBeUndefined();
+      expect(exit(guide, [cue('recheck'), notice])).toBeUndefined();
+    });
+
+    it('only reminds on a verified idle request and never folds an external cue', () => {
+      const guide = new LiveTurnGuidance();
+      for (let i = 0; i < 3; i++) expect(exit(guide, [cue('initial'), notice])).toBeUndefined();
+      expect(exit(guide, [tick])).toContain('连续 3 轮');
+      guide.delivered([cue('retry'), notice]);
+      expect(guide.canFoldSilentExit([state('none')])).toBe(false);
+    });
+
+    it('drops stale evidence after player input, task results, untrusted metadata or a changed body', () => {
+      const initial = cue('initial');
+      for (const batch of [
+        [initial, event(source, source + '.chat', { text: 'Please stop.' }), notice],
+        [initial, event('bilibili', 'bilibili.danmaku'), notice],
+        [initial, event(source, source + '.evidence'), notice],
+        [initial, { ...notice, text: 'Other notice' }],
+        [initial, { ...snapshot, meta: { ...scope, contextScope: 'other' } }],
+        [{ ...initial, source: 'other' }], [{ ...initial, type: source + '.chat' }],
+        [{ ...initial, contextDelivery: 'archive-only' as const }],
+        [{ ...initial, meta: { ...initial.meta, bodyRun: 'two' } }],
+        [{ ...initial, meta: { ...initial.meta, contextScope: 'other' } }],
+        [cue('unknown')], [{ ...initial, meta: { idleReadinessCue: 'retry' } }],
+      ]) {
+        const guide = new LiveTurnGuidance();
+        for (let i = 0; i < 3; i++) exit(guide, [initial, notice]);
+        expect(exit(guide, batch)).toBeUndefined();
+        expect(exit(guide, [initial, notice])).toBeUndefined();
+      }
+    });
+
+    it('breaks the streak when the queue is busy, held, unverified or another action succeeds', () => {
+      for (const suffix of [[], [state('held')], [state('queued')], [state('#7 build')],
+        [state('none', 'minecraft')], [state('none'), state('#1', 'minecraft')]]) {
+        const guide = new LiveTurnGuidance();
+        for (let i = 0; i < 3; i++) exit(guide, [cue('retry'), notice]);
+        expect(exit(guide, [tick], suffix)).toBeUndefined();
+        expect(exit(guide, [cue('recheck'), notice])).toBeUndefined();
+        guide.accepted({ ...end, name: 'mc_do' }, {}, 'accepted');
+        for (let i = 0; i < 3; i++) expect(exit(guide, [cue('initial'), notice])).toBeUndefined();
+      }
+    });
+  });
+
   it('a confirmed idle queue supersedes prior activity, while waiting, real actions and visual analyses remain valid', () => {
     expect(bot.repair([waiting, state('none')], draft, tools, 0)?.details).toMatchObject({ voidProseWhileIdle: true });
     expect(bot.repair([waiting, state('none')], draft, tools, 1)).toBeNull();
