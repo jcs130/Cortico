@@ -95,6 +95,32 @@ const IDLE_WAKE_RE = /当前无执行中或排队的身体任务|身体已原地
 /** Fallback: 连续空闲唤醒下只用 end_turn 结束而不采取任何行动时，达到此阈值后于下一轮附带一次语义提醒（不拦截 end_turn）。 */
 const IDLE_END_TURN_STREAK_NOTICE = 3;
 
+interface IdleBody {
+  source: string;
+  scope: string;
+  run: string;
+}
+
+/** Only a delivery count and the same body's snapshot may accompany an idle cue. */
+function idleBodyOf(events: readonly EventEnvelope[]): IdleBody | undefined {
+  const cue = events.find(e => e.meta?.idleReadinessCue !== undefined);
+  const { idleReadinessCue, contextScope, bodyRun } = cue?.meta ?? {};
+  if (!cue || !GAME_CHANNELS.has(cue.source) || cue.type !== `${cue.source}.observation`
+    || cue.origin !== 'external' || typeof idleReadinessCue !== 'string'
+    || !['initial', 'retry', 'recheck'].includes(idleReadinessCue)) return;
+  if (typeof contextScope !== 'string' || !contextScope || typeof bodyRun !== 'string' || !bodyRun) return;
+  for (const e of events) {
+    if (e.contextDelivery === 'archive-only' || e.ephemeral || e.blobs?.length
+      || e.meta?.communicationKind || e.meta?.worldTransition) return;
+    if (e === cue) continue;
+    if (e.source === 'persona' && e.origin === 'internal' && e.type === 'notice'
+      && /^\[system\] \d+ 条新事件(?:,.*)?。$/u.test(e.text)) continue;
+    if (e.source !== cue.source || e.origin !== 'external' || e.type !== `${cue.source}.snapshot`
+      || e.meta?.contextScope !== contextScope || e.meta.bodyRun !== bodyRun) return;
+  }
+  return { source: cue.source, scope: contextScope, run: bodyRun };
+}
+
 export class LiveTurnGuidance implements TurnGuidance {
   private readonly quietHandoff?: QuietHandoffFallback;
 
@@ -107,6 +133,7 @@ export class LiveTurnGuidance implements TurnGuidance {
   private pendingDanmaku: Array<{ user: string; text: string; at: number; reminded: boolean }> = [];
   private readonly reflexCursors = new Set<number>();
   private quietHeartbeat = false;
+  private idleBody?: IdleBody;
   private lastDeliveryHadIdleWake = false;
   private idleNoticeShown = false;
   private consecutiveIdleEndTurns = 0;
@@ -125,10 +152,18 @@ export class LiveTurnGuidance implements TurnGuidance {
     this.quietHeartbeat = wake?.source === 'persona' && wake.origin === 'internal' && wake.type === 'tick'
       && wake.contextDelivery !== 'archive-only' && !wake.ephemeral && !wake.blobs?.length;
     this.pendingDanmaku = this.pendingDanmaku.filter((d) => now - d.at <= 180_000);
-    this.lastDeliveryHadIdleWake = this.quietHeartbeat || (!!wake && GAME_CHANNELS.has(wake.source)
+    const body = idleBodyOf(delivered);
+    if (body && (body.source !== this.idleBody?.source || body.scope !== this.idleBody.scope || body.run !== this.idleBody.run)) {
+      this.consecutiveIdleEndTurns = 0;
+      this.idleNoticeShown = false;
+    }
+    if (!this.quietHeartbeat) this.idleBody = body;
+    // Scoped cues and subsequent heartbeats need a fresh idle sample before counting an exit.
+    this.lastDeliveryHadIdleWake = !this.idleBody && (this.quietHeartbeat || (!!wake && GAME_CHANNELS.has(wake.source)
       && wake.type === `${wake.source}.observation` && wake.origin === 'external'
-      && wake.contextDelivery !== 'archive-only' && !wake.blobs?.length && IDLE_WAKE_RE.test(wake.text));
-    if (!this.lastDeliveryHadIdleWake) this.consecutiveIdleEndTurns = 0;
+      && wake.meta?.idleReadinessCue === undefined && wake.contextDelivery !== 'archive-only'
+      && !wake.ephemeral && !wake.blobs?.length && IDLE_WAKE_RE.test(wake.text)));
+    if (!this.idleBody && !this.lastDeliveryHadIdleWake) this.consecutiveIdleEndTurns = 0;
     for (const e of delivered) {
       if (e.origin === 'external' && e.contextDelivery !== 'archive-only') {
         if (e.source === 'bilibili' && VIEWER_INTERACTIONS.has(e.type)) this.lastViewerInteractionAt = now;
@@ -215,6 +250,11 @@ export class LiveTurnGuidance implements TurnGuidance {
   }
 
   wakeHint(outbound: readonly ContextRecord[], schemas: readonly ToolSchema[]) {
+    if (this.idleBody) {
+      this.lastDeliveryHadIdleWake = activeBodyThisRequest(outbound, this.idleBody.source) === false;
+      if (!this.lastDeliveryHadIdleWake || !schemas.some(s => s.name === 'mc_do' || s.name === 'mymc_do')) return;
+      return this.idleNotice();
+    }
     if (this.idleNoticeShown || this.consecutiveIdleEndTurns < IDLE_END_TURN_STREAK_NOTICE
       || !this.quietHeartbeat || activeBodyThisRequest(outbound) !== false
       || !schemas.some(s => s.name === 'mc_do' || s.name === 'mymc_do')) return;
@@ -255,7 +295,8 @@ export class LiveTurnGuidance implements TurnGuidance {
     if (pendingCarry.length > 0) {
       carryParts.push(`尚未口播回应的近期弹幕：${pendingCarry.map((d) => `[弹幕|${d.user}] ${d.text}`).join('；')}。请尽快用 avatar_voice 直接喊对方名字回应并同步行动。`);
     }
-    const idle = this.idleNotice();
+    // Handoff carry precedes the current World sample.
+    const idle = this.idleBody ? undefined : this.idleNotice();
     if (idle) carryParts.push(idle);
     return carryParts.join('\n');
   }
@@ -336,6 +377,7 @@ export class LiveTurnGuidance implements TurnGuidance {
     this.quietHeartbeat = false;
     if (def.name !== 'end_turn') {
       this.quietHandoff?.reset();
+      this.idleBody = undefined;
       this.consecutiveIdleEndTurns = 0;
       this.lastDeliveryHadIdleWake = false;
     }
