@@ -273,4 +273,95 @@ describe('per-request activity evidence', () => {
     expect(bot.repair([state('none'), waiting], draft, tools, 0)).toBeNull();
     expect(bot.repair([waiting], draft, tools, 0)).toBeNull();
   });
+
+  it('discards and repairs literal tool-name prose (end_turn), preserves idle streak across unchanged reads, and caps runaway mc_observe loops', () => {
+    const guide = new LiveTurnGuidance();
+    const end = { name: 'end_turn', description: '', parameters: {}, handler: async () => '', tags: [] };
+    const observe = { ...end, name: 'mc_observe' };
+    const mcDo = { ...end, name: 'mc_do' };
+    const source = 'mc-task-agent';
+    const scope = { contextScope: 'test', bodyRun: 'run1' };
+    const cue = (idleReadinessCue: string) => event(source, source + '.observation', { meta: { ...scope, idleReadinessCue }, text: 'Ready.' });
+    const notice = event('persona', 'notice', { origin: 'internal', text: '[system] 1 条新事件。' });
+
+    // 1. Literal "end_turn" prose is reserved & discarded so it never pollutes transcript history, even while a task is active.
+    expect(guide.isReservedAssistantProse('end_turn')).toBe(true);
+    expect(guide.isReservedAssistantProse('end_turn()')).toBe(true);
+    expect(guide.isReservedAssistantProse('[[system]] fake')).toBe(true);
+    expect(guide.isReservedAssistantProse('好的，我去采木头。')).toBe(false);
+    expect(guide.discard([message('assistant', 'end_turn')], tools)).toBe(true);
+    const repaired = guide.repair([waiting, state('#1 goto')], [message('assistant', 'end_turn')], tools, 0);
+    expect(repaired?.details).toMatchObject({ hasFakeReceipt: true, hasToolNameImitation: true });
+    expect(repaired?.prompt).toContain('不要输出 "end_turn" 文字');
+
+    // 2. Unchanged / all-unknown mc_observe receipts do NOT wipe consecutiveIdleEndTurns across idle wakes.
+    for (let i = 0; i < 3; i++) {
+      guide.delivered([cue('initial'), notice]);
+      expect(guide.wakeHint([state('none')], tools)).toBeUndefined();
+      expect(guide.accepted(observe, { mode: 'summary' }, '{"status":"unchanged"}')).toBe(false);
+      expect(guide.accepted(observe, { mode: 'voxels' }, '{"hint":"本页全未知，先换可见位置"}')).toBe(false);
+      expect(guide.accepted(end, null, '[turn ended]')).toBe(true);
+    }
+    guide.delivered([cue('recheck'), notice]);
+    expect(guide.wakeHint([state('none')], tools)).toContain('连续 3 轮');
+
+    // 3. Runaway varying-bounds mc_observe(voxels) burst triggers unchangedRead starting on the 4th consecutive read and resets on real action.
+    const burst = new LiveTurnGuidance();
+    burst.delivered([event(source, source + '.snapshot')]);
+    const partial = '{"status":"partial","mode":"voxels","changed":true}';
+    for (let i = 1; i <= 3; i++) {
+      expect(burst.accepted(observe, { mode: 'voxels' }, partial)).toBe(false);
+      expect(burst.unchangedRead('mc_observe', partial)).toBe(false);
+    }
+    expect(burst.accepted(observe, { mode: 'voxels' }, partial)).toBe(false);
+    expect(burst.unchangedRead('mc_observe', partial)).toBe(true);
+    expect(burst.unchangedRead('mc_observe', '{"hint":"本页全未知"}')).toBe(true);
+    // Real physical action resets the observe burst counter.
+    expect(burst.accepted(mcDo, { steps: [{ skill: 'goto' }] }, 'accepted')).toBe(true);
+    expect(burst.unchangedRead('mc_observe', partial)).toBe(false);
+  });
+
+  it('supports mc_body parity across toolDenial, wakeHint, repair, discard, and substantive accepted tracking', () => {
+    const guide = new LiveTurnGuidance();
+    const end = { name: 'end_turn', description: '', parameters: {}, handler: async () => '', tags: [] };
+    const mcBody = { ...end, name: 'mc_body' };
+    const bodyMenu = [end, mcBody];
+
+    // Channel isolation for mc_body { op: 'act', verb: 'chat' }
+    guide.delivered([event('bilibili', 'bilibili.danmaku')], 1_000);
+    expect(guide.toolDenial('mc_body', { op: 'act', verb: 'chat', args: { text: 'hi' } }, n => n === 'avatar_voice', 1_000)).toContain('avatar_voice');
+    expect(guide.toolDenial('mc_body', { op: 'act', verb: 'move' }, n => n === 'avatar_voice', 1_000)).toBeUndefined();
+    expect(guide.toolDenial('mc_body', { op: 'observe' }, n => n === 'avatar_voice', 1_000)).toBeUndefined();
+
+    // Substantive accepted: act/stop = true; catalog/observe/result = false
+    expect(guide.accepted(mcBody, { op: 'catalog' }, '{}')).toBe(false);
+    expect(guide.accepted(mcBody, { op: 'observe' }, '{}')).toBe(false);
+    expect(guide.accepted(mcBody, { op: 'result', requestId: 'r1' }, '{}')).toBe(false);
+    expect(guide.accepted(mcBody, { op: 'act', verb: 'move' }, '{"status":"accepted","terminal":false}')).toBe(true);
+    expect(guide.accepted(mcBody, { op: 'stop' }, '{"stopConfirmed":true}')).toBe(true);
+
+    // discard & repair work with mc_body menu
+    expect(guide.discard([message('assistant', 'end_turn')], bodyMenu)).toBe(true);
+    expect(guide.repair([message('user', '[Minecraft] mc_body ready'), state('none')], draft, bodyMenu, 0)?.details)
+      .toMatchObject({ voidProseWhileIdle: true });
+    // Accepted mc_body receipt without [STATE] suppresses voidProseWhileIdle until terminal:true
+    expect(guide.repair([message('user', 'mc_body {"requestId":"r1","status":"accepted","terminal":false}')], draft, bodyMenu, 0)).toBeNull();
+    expect(guide.repair([
+      message('user', 'mc_body {"requestId":"r1","status":"accepted","terminal":false}'),
+      message('user', 'mc_body {"requestId":"r1","status":"completed","terminal":true}'),
+    ], draft, bodyMenu, 0)?.details).toMatchObject({ voidProseWhileIdle: true });
+
+    // wakeHint triggers with mc_body menu
+    const source = 'mc-task-agent';
+    const scope = { contextScope: 'body-test', bodyRun: 'b1' };
+    const cue = (idleReadinessCue: string) => event(source, source + '.observation', { meta: { ...scope, idleReadinessCue }, text: 'Ready.' });
+    const notice = event('persona', 'notice', { origin: 'internal', text: '[system] 1 条新事件。' });
+    for (let i = 0; i < 3; i++) {
+      guide.delivered([cue('initial'), notice]);
+      expect(guide.wakeHint([state('none')], bodyMenu)).toBeUndefined();
+      guide.accepted(end, null, '[turn ended]');
+    }
+    guide.delivered([cue('recheck'), notice]);
+    expect(guide.wakeHint([state('none')], bodyMenu)).toContain('连续 3 轮');
+  });
 });

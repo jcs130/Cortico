@@ -5,6 +5,8 @@ import { hasRole, textOf } from 'cortico/protocol/open-responses/context-helpers
 
 const DANMAKU_LINE_RE = /\[弹幕\|([^\]|\r\n]+)\]\s*([^\r\n]+)/u;
 const SYSTEM_IMITATION = /^\[\[system\]\](?:\s|$)/iu;
+const TOOL_NAME_IMITATION = /^(?:end_turn|mc_do|mc_body|mc_observe|mc_goal|mc_chat|avatar_voice)(?:\(\s*\))?[.。!！]?$/iu;
+const BODY_ACTION_TOOLS = new Set(['mc_do', 'mymc_do', 'mc_body']);
 const DANMAKU_STOPWORDS = new Set([
   '可以', '一下', '怎么', '什么', '这个', '那个', '去找', '看看', '我们', '你们', '还是', '或者', '现在', '这里', '那里', '大家', '知道',
 ]);
@@ -137,6 +139,7 @@ export class LiveTurnGuidance implements TurnGuidance {
   private lastDeliveryHadIdleWake = false;
   private idleNoticeShown = false;
   private consecutiveIdleEndTurns = 0;
+  private consecutiveObserveReads = 0;
   private lastViewerInteractionAt = -Infinity;
   private lastGameSpeechAt = -Infinity;
 
@@ -148,6 +151,7 @@ export class LiveTurnGuidance implements TurnGuidance {
   }
 
   delivered(delivered: readonly EventEnvelope[], now = Date.now()): void {
+    this.consecutiveObserveReads = 0;
     const wake = delivered.length === 1 ? delivered[0] : undefined;
     this.quietHeartbeat = wake?.source === 'persona' && wake.origin === 'internal' && wake.type === 'tick'
       && wake.contextDelivery !== 'archive-only' && !wake.ephemeral && !wake.blobs?.length;
@@ -188,19 +192,28 @@ export class LiveTurnGuidance implements TurnGuidance {
   }
 
   toolDenial(name: string, args: Record<string, unknown>, hasTool: (name: string) => boolean, now = Date.now()) {
-    if (!(CHAT_TOOLS.has(name) || VOICE_TOOLS.has(name) && args.action === 'speak') || !hasTool('avatar_voice')) return;
+    const isGameSpeech = CHAT_TOOLS.has(name)
+      || (VOICE_TOOLS.has(name) && args.action === 'speak')
+      || (name === 'mc_body' && args.op === 'act' && args.verb === 'chat');
+    if (!isGameSpeech || !hasTool('avatar_voice')) return;
     if (now - this.lastViewerInteractionAt > 45_000 || this.lastGameSpeechAt >= this.lastViewerInteractionAt) return;
     return '[频道隔离] 当前要回应的是直播间观众。请用 avatar_voice（priority:"urgent"）在直播间回复。';
   }
 
-  unchangedRead(name: string, receipt: string): boolean {
+  private isStaleReadReceipt(name: string, receipt: string): boolean {
     if (skippedChat(name, receipt)) return true;
     return WORLD_STATUS_READS.has(name) && (receipt.includes('"status":"unchanged"')
-      || receipt.includes('"status":"throttled"') || receipt.includes('正在做任务'));
+      || receipt.includes('"status":"throttled"') || receipt.includes('正在做任务')
+      || receipt.includes('本页全未知'));
+  }
+
+  unchangedRead(name: string, receipt: string): boolean {
+    if (this.isStaleReadReceipt(name, receipt)) return true;
+    return WORLD_STATUS_READS.has(name) && this.consecutiveObserveReads >= 4;
   }
 
   unchangedReadHint(): string {
-    return '本轮重复查询或发言没有新进展。被跳过的发言不必改写重试。目标明确时提交 mc_do，已有任务在跑时用 end_turn 等待新事件。';
+    return '本轮重复查询或发言没有新进展。被跳过的发言不必改写重试。目标明确时提交 mc_do 或 mc_body，已有任务在跑时用 end_turn 等待新事件。';
   }
 
   private isInActiveEmergency(outbound: readonly ContextRecord[]): boolean {
@@ -252,12 +265,12 @@ export class LiveTurnGuidance implements TurnGuidance {
   wakeHint(outbound: readonly ContextRecord[], schemas: readonly ToolSchema[]) {
     if (this.idleBody) {
       this.lastDeliveryHadIdleWake = activeBodyThisRequest(outbound, this.idleBody.source) === false;
-      if (!this.lastDeliveryHadIdleWake || !schemas.some(s => s.name === 'mc_do' || s.name === 'mymc_do')) return;
+      if (!this.lastDeliveryHadIdleWake || !schemas.some(s => BODY_ACTION_TOOLS.has(s.name))) return;
       return this.idleNotice();
     }
     if (this.idleNoticeShown || this.consecutiveIdleEndTurns < IDLE_END_TURN_STREAK_NOTICE
       || !this.quietHeartbeat || activeBodyThisRequest(outbound) !== false
-      || !schemas.some(s => s.name === 'mc_do' || s.name === 'mymc_do')) return;
+      || !schemas.some(s => BODY_ACTION_TOOLS.has(s.name))) return;
 
     // Do not stack fallbacks on a folded echo or on an intentional silent exit.
     // Look back only through the last few visible turns and the current wake.
@@ -302,9 +315,10 @@ export class LiveTurnGuidance implements TurnGuidance {
   }
 
   repair(outbound: readonly ContextRecord[], assistant: readonly ContextRecord[], schemas: readonly ToolSchema[], batchActionToolCalls: number) {
-    if (!schemas.some(s => s.name === 'mc_do' || s.name === 'avatar_voice')) return null;
+    if (!schemas.some(s => BODY_ACTION_TOOLS.has(s.name) || s.name === 'avatar_voice')) return null;
     const assistantText = assistant.map((entry) => textOf(entry)).join('\n');
-    const hasFakeReceipt = /\[(?:对话已发送|mc_do|mc_chat|任务#\d+)\b|\[对话已发送\]/u.test(assistantText);
+    const hasToolNameImitation = TOOL_NAME_IMITATION.test(assistantText.trim());
+    const hasFakeReceipt = hasToolNameImitation || /\[(?:对话已发送|mc_do|mc_body|mc_chat|任务#\d+)\b|\[对话已发送\]/u.test(assistantText);
     const recentWindow = outbound.slice(-24).map((m) => textOf(m)).join('\n');
     const latestUserText = outbound.slice(-4).map((m) => textOf(m)).join('\n');
     const lastAcceptedIdx = Math.max(
@@ -315,11 +329,14 @@ export class LiveTurnGuidance implements TurnGuidance {
       recentWindow.lastIndexOf('已在后台从断点续推'),
       recentWindow.lastIndexOf('[后台任务执行中]'),
       recentWindow.lastIndexOf('"status":"running"'),
+      recentWindow.lastIndexOf('"status":"accepted"'),
+      recentWindow.lastIndexOf('"phase":"accepted"'),
     );
     const lastTerminalIdx = Math.max(
       recentWindow.lastIndexOf('"phase":"completed"'),
       recentWindow.lastIndexOf('"phase":"blocked"'),
       recentWindow.lastIndexOf('"phase":"cancelled"'),
+      recentWindow.lastIndexOf('"terminal":true'),
       recentWindow.lastIndexOf('[MC 执行 Worker 结束]'),
       recentWindow.lastIndexOf('当前无执行中或排队的身体任务'),
       recentWindow.lastIndexOf('身体已原地空闲'),
@@ -333,7 +350,7 @@ export class LiveTurnGuidance implements TurnGuidance {
     );
     const lastViewCompletedIdx = recentWindow.lastIndexOf('[view completed]');
     const hasPendingVisualAnalysis = lastViewStartedIdx > lastViewCompletedIdx;
-    const hasMcContext = /\[Minecraft|当前无执行中或排队的身体任务|身体已原地空闲|手上没有在做的事|我站着没动|"phase":"(?:completed|blocked|cancelled)"|goto 已达成|\[system\] 已安静|\[进场\||mc_observe|mc_options|mc_memory|mc_queue/u.test(recentWindow);
+    const hasMcContext = /\[Minecraft|当前无执行中或排队的身体任务|身体已原地空闲|手上没有在做的事|我站着没动|"phase":"(?:completed|blocked|cancelled)"|goto 已达成|\[system\] 已安静|\[进场\||mc_observe|mc_options|mc_memory|mc_queue|mc_body/u.test(recentWindow);
     const hasExplicitIdleWake = latestUserText.includes('当前无执行中或排队的身体任务')
       || latestUserText.includes('身体已原地空闲')
       || (latestUserText.includes('[system] 已安静') && !hasActiveTaskInContext);
@@ -341,21 +358,25 @@ export class LiveTurnGuidance implements TurnGuidance {
       && hasMcContext
       && !hasActiveTaskInContext
       && !hasPendingVisualAnalysis
-      && schemas.some(s => s.name === 'mc_do')
+      && schemas.some(s => BODY_ACTION_TOOLS.has(s.name))
       && (assistantText.trim().length > 0 || hasExplicitIdleWake);
     if (!hasFakeReceipt && !voidProseWhileIdle) return null;
     return {
-      prompt: '上轮只有未送达的文字。依据最新事件选择实际工具。若任务在推进、需要等待或无需回应，可以用 end_turn，不要模拟系统通知或回执。',
-      details: { hasFakeReceipt, voidProseWhileIdle, hasExplicitIdleWake },
+      prompt: hasToolNameImitation
+        ? '上轮把工具名当纯文本输出了，并未触发真实工具调用。请发起真实工具调用；需要结束本轮时必须调用 end_turn 工具，不要输出 "end_turn" 文字。'
+        : '上轮只有未送达的文字。依据最新事件选择实际工具。若任务在推进、需要等待或无需回应，可以用 end_turn，不要模拟系统通知或回执。',
+      details: { hasFakeReceipt, voidProseWhileIdle, hasExplicitIdleWake, ...(hasToolNameImitation ? { hasToolNameImitation: true } : {}) },
     };
   }
 
   discard(assistant: readonly ContextRecord[], schemas: readonly ToolSchema[]) {
-    return schemas.some(s => s.name === 'mc_do') && assistant.some(row =>
+    return schemas.some(s => BODY_ACTION_TOOLS.has(s.name)) && assistant.some(row =>
       hasRole(row, 'assistant') && this.isReservedAssistantProse(textOf(row).trim()));
   }
 
-  isReservedAssistantProse(text: string): boolean { return SYSTEM_IMITATION.test(text); }
+  isReservedAssistantProse(text: string): boolean {
+    return SYSTEM_IMITATION.test(text) || TOOL_NAME_IMITATION.test(text);
+  }
 
   prepareArgs(def: ToolDef, args: Record<string, unknown>, outbound: readonly ContextRecord[]) {
     let effectiveArgs = args;
@@ -375,13 +396,19 @@ export class LiveTurnGuidance implements TurnGuidance {
 
   accepted(def: ToolDef, voiceArgs: Record<string, unknown> | null, text: string) {
     this.quietHeartbeat = false;
+    if (this.isStaleReadReceipt(def.name, text)) return false;
+    if (WORLD_STATUS_READS.has(def.name)) {
+      this.consecutiveObserveReads += 1;
+      if (this.consecutiveObserveReads >= 4) return false;
+    } else if (def.name !== 'end_turn') {
+      this.consecutiveObserveReads = 0;
+    }
     if (def.name !== 'end_turn') {
       this.quietHandoff?.reset();
       this.idleBody = undefined;
       this.consecutiveIdleEndTurns = 0;
       this.lastDeliveryHadIdleWake = false;
     }
-    if (skippedChat(def.name, text)) return false;
     if (def.name === 'avatar_voice') {
       const spoken = speechLine(voiceArgs);
       if (!spoken || !speechAccepted(text)) return false;
@@ -394,7 +421,8 @@ export class LiveTurnGuidance implements TurnGuidance {
         (d) => now - d.at <= 180_000 && !voiceAddressesDanmaku(spoken, d),
       );
     }
-    const substantive = ['mc_do', 'mc_worker', 'mc_analyze', 'mc_escape', 'mc_stop', 'mc_command', 'mc_chat', 'mc_review_view', 'avatar_voice', 'avatar_music', 'aigc_create', 'call_deferred_tool'].includes(def.name);
+    const isBodySubstantive = def.name === 'mc_body' && (voiceArgs?.op === 'act' || voiceArgs?.op === 'stop');
+    const substantive = isBodySubstantive || ['mc_do', 'mc_worker', 'mc_analyze', 'mc_escape', 'mc_stop', 'mc_command', 'mc_chat', 'mc_review_view', 'avatar_voice', 'avatar_music', 'aigc_create', 'call_deferred_tool'].includes(def.name);
     if (substantive) {
       this.idleNoticeShown = false;
       return true;
