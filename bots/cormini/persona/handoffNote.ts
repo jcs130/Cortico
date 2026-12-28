@@ -39,7 +39,15 @@ const LEGACY_DREAM_NOTE_RE = /^\[memory\] (?:最近在说的事|后台整理浮�
 const INTERNAL_LINE_RE = /^\[[^\[\]\r\n]{1,80}\]/u;
 const REFERENCE_BUDGET_TOKENS = 512;
 
+/** Short-lived, already delivered operator context. Never derive it from a transcript. */
+export interface HandoffRequest {
+  scopeKey: string;
+  time: number;
+  text: string;
+}
+
 export interface HandoffNoteOptions {
+  recentRequest?: HandoffRequest;
   liveState?: ReadonlyMap<string, import('cortico/core/types.ts').WorldHandoffState>;
   /** speak 类工具名(core 按 'speak' tag 现场给) */
   speechTools: ReadonlySet<string>;
@@ -78,6 +86,7 @@ export interface HandoffArchiveRef {
 }
 
 export interface HandoffStateCard {
+  recentRequest?: string;
   goal?: string;
   receipts: string[];
   blockers: string[];
@@ -487,6 +496,12 @@ function cardFromEntries(entries: readonly Entry[], speechTools: ReadonlySet<str
   };
 }
 
+/** Compare every participating world and partition. A missing scope cannot authorize replay. */
+export function handoffScopeKey(state: HandoffNoteOptions['liveState']): string | undefined {
+  if (!state?.size || [...state.values()].some(row => !row.scope?.trim())) return undefined;
+  return JSON.stringify([...state.keys()].sort().map(id => [id, state.get(id)!.scope]));
+}
+
 function effectiveCard(entries: readonly Entry[], opts: HandoffNoteOptions, recentSpeech: string[]): HandoffStateCard {
   if (!opts.liveState?.size) return cardFromEntries(entries, opts.speechTools, recentSpeech);
   const rows = [...opts.liveState.values()];
@@ -494,7 +509,12 @@ function effectiveCard(entries: readonly Entry[], opts: HandoffNoteOptions, rece
     rows.flatMap(row => row.scope ? row[key] : key === 'blockers' ? ['当前世界未确认，等待实测'] : [])
       .filter(Boolean).slice(0, 5).map(value => oneLinePreview(value, 280));
   const goal = rows.flatMap(row => row.scope && row.goal ? [oneLinePreview(row.goal, 420)] : []).join(' | ');
-  return { ...(goal ? { goal } : {}), receipts: take('receipts'), blockers: take('blockers'), pending: take('pending') };
+  const request = opts.recentRequest;
+  const age = request ? opts.now.getTime() - request.time : Infinity;
+  const recentRequest = request && age >= 0 && age < 8 * 60_000 && request.scopeKey === handoffScopeKey(opts.liveState)
+    ? request.text : undefined;
+  return { ...(goal ? { goal } : {}), ...(recentRequest ? { recentRequest } : {}),
+    receipts: take('receipts'), blockers: take('blockers'), pending: take('pending') };
 }
 
 export function extractHandoffStateCard(snapshot: readonly ContextRecord[], opts: HandoffNoteOptions): HandoffStateCard {
@@ -505,6 +525,7 @@ export function extractHandoffStateCard(snapshot: readonly ContextRecord[], opts
 
 function renderStateCardText(card: HandoffStateCard, archive?: HandoffArchiveRef): string {
   const lines = ['# 交接状态卡'];
+  if (card.recentRequest) lines.push(`- 最近控制台留言（进度看回执，已办勿重做）: ${JSON.stringify(card.recentRequest)}`);
   if (card.goal) lines.push(`- 目标/阶段回执: ${card.goal}`);
   if (card.receipts.length > 0) lines.push(`- 最近工具回执: ${card.receipts.join(' | ')}`);
   if (card.blockers.length > 0) lines.push(`- 卡点与恢复线索: ${card.blockers.join(' | ')}`);
@@ -541,7 +562,7 @@ export function renderHandoffDelivery(
   const recentSpeech = extractRecentAcceptedSpeech(snapshot, opts.speechTools);
   const stateCard = effectiveCard(prepared.entries, opts, recentSpeech);
   const hasCardContent = Boolean(
-    stateCard.goal || stateCard.receipts.length || stateCard.blockers.length || stateCard.pending.length || stateCard.recentSpeech?.length,
+    stateCard.goal || stateCard.recentRequest || stateCard.receipts.length || stateCard.blockers.length || stateCard.pending.length || stateCard.recentSpeech?.length,
   );
   const deliveryBudget = Math.max(0, opts.budgetTokens ?? HANDOFF_DELIVERY_TOKENS);
   const cardText = hasCardContent || archive
