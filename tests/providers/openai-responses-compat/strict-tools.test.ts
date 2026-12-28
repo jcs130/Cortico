@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import compat from '../../../src/providers/openai-responses-compat/index.ts';
-import { buildResponsesBody } from '../../../src/providers/openai-responses-compat/native.ts';
+import { buildResponsesBody, ResponsesProvider } from '../../../src/providers/openai-responses-compat/native.ts';
 import { applyStrictTools } from '../../../src/providers/openai-responses-compat/strict-tools.ts';
 import { protocolConfig } from '../../../src/providers/openai-responses-compat/config.ts';
 import type { Request } from '../../../src/protocol/open-responses/index.ts';
@@ -101,6 +101,22 @@ describe('openai-responses-compat strictTools option', () => {
 
   it('preserves tool declarations with the default option', () => {
     expect(buildResponsesBody(request, {}, {}).tools).toEqual([tool]);
+  });
+
+  it('sends an explicit opt-out without rewriting optional fields, authored flags or the cached request', () => {
+    const optional = definition({
+      type: 'object', properties: { name: { type: 'string' }, count: { type: 'integer' } }, required: ['name'],
+    });
+    const strict = { ...tool, name: 'authored', strict: true };
+    const input = { ...request, tools: [optional, strict] };
+    class Probe extends ResponsesProvider {
+      project() { return this.buildResponseBody(input, {}).tools; }
+    }
+    const baseUrl = 'https://example.invalid/v1';
+    expect(new Probe({ baseUrl, strictTools: false }).project()).toEqual([{ ...optional, strict: false }, strict]);
+    expect(optional).not.toHaveProperty('strict');
+    expect(optional.parameters).toMatchObject({ required: ['name'] });
+    expect(new Probe({ baseUrl }).project()).toEqual([optional, strict]);
   });
 
   it('applies strict decoding only to the outbound tools when enabled', () => {

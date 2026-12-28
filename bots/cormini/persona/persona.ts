@@ -11,7 +11,7 @@ import { renderSections, renderTemplate } from 'cortico/core/template.ts';
 import type { Language } from 'cortico/core/language.ts';
 import { historyPanelDecl, workspaceInvoke, workspacePanelDecl } from './webUiSurface.ts';
 import { webUiText } from './strings.ts';
-import { HANDOFF_DELIVERY_TOKENS, HANDOFF_NOTE_TYPE, clipHandoffText, deliveryNotice, handoffNoteStamp, renderHandoffDelivery, renderHandoffNote } from './handoffNote.ts';
+import { HANDOFF_DELIVERY_TOKENS, HANDOFF_NOTE_TYPE, clipHandoffText, deliveryNotice, handoffNoteStamp, handoffScopeKey, type HandoffRequest, renderHandoffDelivery, renderHandoffNote } from './handoffNote.ts';
 import { estimateTokens } from 'cortico/core/util.ts';
 import { SAVE_BLOB_DECL, saveBlobTool } from './blobs.ts';
 import { BLOBS_DIR, GitWorkspaceMemory, LIST_DIR_CAP, type WorkspaceBlobStore } from './memory.ts';
@@ -273,6 +273,7 @@ export class Cormini implements Persona {
   protected lastHandoffFile: string | null = null;
   /** 最近一份交接档案的内容版本短哈希 */
   protected lastHandoffVersion: string | null = null;
+  private handoffRequest?: HandoffRequest;
   /** 当前上下文周期内的 read_file 已读去重状态（交接时清空） */
   private readonly readCycleState = new ReadCycleTracker();
   /** 交接之后还没投递过 */
@@ -656,6 +657,24 @@ export class Cormini implements Persona {
       this.handedOff = false;
       this.floorPending = true;
     }
+    // Keep at most the latest console event for one handoff. The rendered line may include a
+    // PIN or attachment handles. Only the operator's original plain text can cross.
+    let operator: EventEnvelope | undefined;
+    for (const e of ctx.events) {
+      if (e.source === 'console' && e.type === 'console.message' && e.origin === 'internal'
+        && e.contextDelivery !== 'archive-only') operator = e;
+    }
+    if (operator) {
+      this.handoffRequest = undefined;
+      const body = operator.meta?.body;
+      if (typeof body === 'string' && body.trim() && operator.senderKey && operator.senderKey === operator.meta?.from) {
+        const scopeKey = handoffScopeKey(this.core?.visibleHandoffStates?.());
+        if (scopeKey) this.handoffRequest = {
+          scopeKey, time: Date.parse(operator.ts),
+          text: clipHandoffText(body.replace(/\s+/g, ' ').trim(), 240),
+        };
+      }
+    }
     const externals = ctx.events.filter((e) => e.origin === 'external');
     if (externals.length === 0) return;
     // 外部事件投递复位静默时长。
@@ -825,7 +844,10 @@ export class Cormini implements Persona {
     const textBudget = Math.max(0, deliveryBudget - frameTokens);
     const wake = clipHandoffText(this.handoffNote(), Math.floor(textBudget / 2));
     const liveState = this.core?.visibleHandoffStates?.();
-    const delivery = renderHandoffDelivery(snapshot, { ...noteOpts, liveState, budgetTokens: textBudget - estimateTokens(wake) }, {
+    const recentRequest = this.handoffRequest;
+    this.handoffRequest = undefined;
+    const delivery = renderHandoffDelivery(snapshot, { ...noteOpts, liveState, recentRequest,
+      budgetTokens: textBudget - estimateTokens(wake) }, {
       path: file,
       version,
     });

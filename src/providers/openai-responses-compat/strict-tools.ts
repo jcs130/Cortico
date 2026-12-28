@@ -32,9 +32,12 @@ function prepareSchema(schema: unknown, support: { compatible: boolean }): unkno
   return result;
 }
 
-export function applyStrictTools(tools: NonNullable<Request['tools']>): NonNullable<Request['tools']> {
+export function applyStrictTools(tools: NonNullable<Request['tools']>, enabled = true): NonNullable<Request['tools']> {
   return tools.map(tool => {
-    if (tool.type !== 'function' || tool.strict !== undefined || !isSchemaObject(tool.parameters)) return tool;
+    if (tool.type !== 'function' || tool.strict !== undefined) return tool;
+    // Responses may normalize an omitted flag into strict schemas with every property required.
+    if (!enabled) return { ...tool, strict: false };
+    if (!isSchemaObject(tool.parameters)) return tool;
     const support = { compatible: true };
     const parameters = prepareSchema(tool.parameters, support) as Schema;
     return support.compatible ? { ...tool, strict: true, parameters } : tool;

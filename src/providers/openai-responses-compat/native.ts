@@ -44,12 +44,12 @@ export function buildResponsesBody(
   options: GenerateOptions,
   input: ResponsesInputOptions,
   extraBody: Record<string, unknown> = {},
-  strictTools = false,
+  strictTools?: boolean,
 ): Record<string, unknown> {
   const replay = responsesInput(request, options, input);
   const body: Item = {
     ...request,
-    ...(strictTools && request.tools ? { tools: applyStrictTools(request.tools) } : {}),
+    ...(strictTools !== undefined && request.tools ? { tools: applyStrictTools(request.tools, strictTools) } : {}),
     input: replay.input,
     store: false,
     stream: Boolean(options.onEvent),
@@ -94,7 +94,7 @@ export class ResponsesProvider extends OpenAIHttpClient {
       media: this.opts.media, keepThinking: this.opts.keepThinking, reasoningReplay: this.opts.reasoningReplay,
       inlineEphemeralDeveloper: this.opts.inlineEphemeralDeveloper,
       syntheticReasoningText: this.opts.syntheticReasoningText, sendSyntheticReasoning: this.opts.sendSyntheticReasoning,
-    }, this.opts.extraBody, this.opts.strictTools === true);
+    }, this.opts.extraBody, this.opts.strictTools);
   }
 
   /** The Chat body builder is unreachable here: `buildResponseBody` is overridden whole. */

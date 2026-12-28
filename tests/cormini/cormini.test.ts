@@ -276,6 +276,38 @@ describe('Cormini 交接压不回软阈值时的前缀清单', () => {
     expect(wsAfter).toBe(wsBefore);
   });
 
+  it('同一范围只带一次最近的控制台原话，保持回执独立，不带口令、旧历史或旁听', async () => {
+    const visible = new Map([['app', { scope: 'a', receipts: ['measured 1/3'], pending: [], blockers: [] }]]);
+    const operator = { cursor: 10, ts: new Date().toISOString(), source: 'console', origin: 'internal' as const,
+      type: 'console.message', text: '[private marker] message', senderKey: 'operator',
+      meta: { from: 'operator', body: 'continue the previous project' } };
+    p = new Cormini({ memoryDir: wsDir, context: () => ({ ...CONTEXT(), maxTokens: 8000 }) });
+    p.attach(makeFakeHarnessApi({ visibleHandoffStates: () => visible, injectExternal: text => injected.push(text) }));
+    const deliver = async () => {
+      injected.length = 0;
+      await p.onHandoff(records([{ role: 'user', content: 'unrelated old task' }]), { hardTokens: null });
+      return injected.join('\n');
+    };
+    p.onDelivery({ events: [
+      { ...operator, meta: { from: 'operator', body: 'superseded' } }, operator,
+      { ...operator, source: 'elsewhere', meta: { from: 'operator', body: 'not from console' } },
+      { ...operator, origin: 'external', meta: { from: 'operator', body: 'chat' } },
+    ] });
+    const card = await deliver();
+    expect(card).toContain('continue the previous project');
+    expect(card).toContain('measured 1/3');
+    expect(card).not.toMatch(/superseded|not from console|chat|private marker|unrelated old task/);
+    expect(await deliver()).not.toContain(operator.meta.body);
+    p.onDelivery({ events: [operator] });
+    visible.get('app')!.scope = 'another';
+    expect(await deliver()).not.toContain(operator.meta.body);
+    p.onDelivery({ events: [{ ...operator, ts: new Date(Date.now() - 9 * 60_000).toISOString() }] });
+    expect(await deliver()).not.toContain(operator.meta.body);
+    p.onDelivery({ events: [operator] });
+    visible.clear();
+    expect(await deliver()).not.toContain(operator.meta.body);
+  });
+
   it('交接后第一次请求的输入仍超软阈值:只列顶层再交接一次并记 warn,仍超就不再提醒和请求交接并记 error;整理记忆只请一次', async () => {
     attach(900);
     p.onBatchEnd();
