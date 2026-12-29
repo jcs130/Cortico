@@ -27,7 +27,7 @@ Open `http://127.0.0.1:7788/` and talk to it in the console view.
   its opening lines), `write_file`, `edit_file`
   (exact-string replace), `append_file`, `delete_file` (one file), `move_file` (a file or a folder; as a
   fallback for the model's output limit, it also cuts a line range from one file into
-  another), `list_files` (folded directory listing) and `glob_files` (by name pattern),
+  another), `list_files` (directory pages from the end of the name order, with a returned `before` key for earlier names) and `glob_files` (by name pattern),
   both with each file's size and modified date, and
   `grep_files` (by content); nothing else survives a context handoff. The file listing is
   part of the system prefix, so the bot always knows what it has.

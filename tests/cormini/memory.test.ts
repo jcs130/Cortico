@@ -146,7 +146,7 @@ describe('工作区记忆的磁盘底层', () => {
     expect(m.walkFiles('note')).toEqual(['note/a.md', 'note/deep/b.md']);
   });
 
-  it('listing 指定的目录全量,其余子目录折叠成一行计数', () => {
+  it('listing 指定的小目录列全,其余子目录折叠成一行计数', () => {
     for (let i = 0; i < 12; i++) m.writeFileAtomic(`note/library/n${i}.md`, 'x');
     const root = m.listing();
     expect(root).toContain('note/library/n0.md');

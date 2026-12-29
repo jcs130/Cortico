@@ -135,22 +135,32 @@ function fileFacts(size: number, mtimeMs: number): string {
   return `(${formatSize(size)}, ${nowIso(SYSTEM_TIMEZONE, new Date(mtimeMs)).slice(0, 10)})`;
 }
 
-/** 一个目录的清单行,文件带大小和日期。`full` 为假时只取前 `LIST_DIR_CAP` 项,末尾补一行"共几项、怎么看全"。 */
-function listDirLines(abs: string, prefix: string, full: boolean): string[] {
-  const names = readdirSync(abs).sort().filter((name) => !name.startsWith('.'));
-  const shown = full ? names : names.slice(0, LIST_DIR_CAP);
-  const out: string[] = [];
-  for (const name of shown) {
-    const child = join(abs, name);
-    const rel = prefix ? `${prefix}/${name}` : name;
-    const st = statSync(child);
-    if (st.isDirectory()) out.push(...listDirLines(child, rel, false));
-    else out.push(`${rel} ${fileFacts(st.size, st.mtimeMs)}`);
+/** The cursor is an exclusive basename. Newer names can arrive between reads. */
+export const LIST_PAGE_CAP = 48;
+export const LIST_PAGE_CHARS = 6_000;
+
+function listingNames(abs: string): string[] {
+  return readdirSync(abs).filter(visibleEntry).sort();
+}
+
+/** A nested preview fits on one page or folds into its direct directory. */
+function previewEntry(abs: string, rel: string, budget: { left: number }): string | null {
+  if (--budget.left < 0) return null;
+  const st = lstatSync(abs);
+  if (st.isSymbolicLink()) return `- ${rel} (link)`;
+  if (!st.isDirectory()) return `- ${rel} ${fileFacts(st.size, st.mtimeMs)}`;
+  const names = listingNames(abs);
+  if (!names.length) return `- ${rel}/ (empty)`;
+  const rows: string[] = [];
+  for (const name of names.slice(0, LIST_DIR_CAP)) {
+    const child = previewEntry(join(abs, name), `${rel}/${name}`, budget);
+    if (child === null) return null;
+    rows.push(child);
   }
-  if (names.length > shown.length) {
-    out.push(`${prefix}/ … 共 ${names.length} 项,以上只列了前 ${shown.length} 项;list_files 指定 dir 为 ${prefix} 可列出全部`);
+  if (names.length > LIST_DIR_CAP) {
+    rows.push(`- ${rel}/ … 共 ${names.length} 项，以上只列了前 ${LIST_DIR_CAP} 项。list_files 指定 dir 为 ${rel} 可分页查看`);
   }
-  return out;
+  return rows.join('\n');
 }
 
 function walkFilesAbs(dir: string, prefix: string, out: string[] = []): string[] {
@@ -516,18 +526,41 @@ export class GitWorkspaceMemory {
     return walkFilesAbs(abs, prefix);
   }
 
-  /**
- * 完整列出 dir（空值为工作区根）；各子目录最多显示 LIST_DIR_CAP 项，其余报告计数。
- * 指定该子目录可查看全部。前缀的 prefixWorkspaceListing 把超过此上限的目录整个折叠为计数。
- */
-  listing(dir = ''): string {
+  /** 按文件名从末页往前翻，页内保持升序。before 只参与比较，不解析为路径。 */
+  listing(dir = '', before?: string): string {
     const abs = this.insideWorkspace(dir || '.');
     if (!existsSync(abs)) return `[not found] ${dir}`;
     if (!statSync(abs).isDirectory()) return `[not a directory] ${dir}`;
-    const rel = relative(this.memoryDir, abs).split(sep).filter((s) => s !== '').join('/');
-    const lines = listDirLines(abs, rel, true);
-    if (lines.length === 0) return rel ? `${rel}/ is empty.` : 'Your workspace is empty.';
-    return `Files in ${rel ? `${rel}/` : 'your workspace'}:\n${lines.map((f) => `- ${f}`).join('\n')}`;
+    const rel = relative(this.memoryDir, abs).split(sep).filter(Boolean).join('/');
+    const actual = relative(realpathSync.native(this.memoryDir), realpathSync.native(abs));
+    if (isAbsolute(actual) || actual.split(sep).includes('..')) throw new Error('Directory outside workspace');
+    const names = listingNames(abs);
+    if (!names.length) return rel ? `${rel}/ is empty.` : 'Your workspace is empty.';
+    const cut = before === undefined ? -1 : names.findIndex((name) => name >= before);
+    const end = cut < 0 ? names.length : cut;
+    if (!end) return 'No earlier entries.';
+    const header = `Files in ${rel ? `${rel}/` : 'your workspace'}:\n`;
+    const earlier = (i: number) => i ? `\n… ${i} earlier. list_files ${JSON.stringify({ dir: rel, before: names[i] })}` : '';
+    const rows: string[] = [];
+    let used = header.length;
+    let start = end;
+    while (start > 0 && rows.length < LIST_PAGE_CAP) {
+      const name = names[start - 1];
+      const path = rel ? `${rel}/${name}` : name;
+      const preview = previewEntry(join(abs, name), path, { left: LIST_PAGE_CAP });
+      const suffixSize = earlier(start - 1).length;
+      const row = preview === null || (preview.includes('\n') && header.length + preview.length + suffixSize > LIST_PAGE_CHARS)
+        ? `- ${path}/ … list_files ${JSON.stringify({ dir: path })}`
+        : preview;
+      if (used + row.length + suffixSize > LIST_PAGE_CHARS) {
+        if (!rows.length) return '[list failed] Path too long for a page.';
+        break;
+      }
+      rows.push(row);
+      used += row.length + 1;
+      start--;
+    }
+    return header + rows.reverse().join('\n') + earlier(start);
   }
 
   /** 整棵树的树枝图。 */
