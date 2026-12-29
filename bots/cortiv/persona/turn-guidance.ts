@@ -213,7 +213,11 @@ export class LiveTurnGuidance implements TurnGuidance {
   }
 
   unchangedReadHint(): string {
-    return '本轮重复查询或发言没有新进展。被跳过的发言不必改写重试。目标明确时提交 mc_do 或 mc_body，已有任务在跑时用 end_turn 等待新事件。';
+    return '请按最新回执决定下一步。跳过的发言不必改写重试。目标明确时提交 mc_do 或 mc_body，已有任务在跑时用 end_turn 等待新事件。';
+  }
+
+  readYieldHint(): string {
+    return '[system] 本轮查询或重试达到限额，已保留最新结果，等待新事件。';
   }
 
   private isInActiveEmergency(outbound: readonly ContextRecord[]): boolean {

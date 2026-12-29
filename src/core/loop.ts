@@ -2191,18 +2191,19 @@ export class MainLoop {
         unchangedReadTool = calls.every((call) => call.name === calls[0]?.name) ? calls[0]?.name : undefined;
         if (unchangedReadTotal >= 5 && !turnEnded) {
           yieldedUnchanged = turnEnded = true;
-          results[results.length - 1] = withText(
-            results[results.length - 1],
-            `${textOf(results[results.length - 1])}\n[system] 本轮已连续多次无变化重复观测，自动结束本轮等待新事件，避免空转。`,
-          );
-          log.warn('连续无变化观测过多，自动结束本轮', { event: 'unchanged-read-yield', tool: unchangedReadTool, count: unchangedReadTotal, round });
+          const hint = this.guidance?.readYieldHint?.();
+          if (hint) {
+            const last = results[results.length - 1];
+            results[results.length - 1] = withText(last, `${textOf(last)}\n${hint}`);
+          }
+          log.warn('本轮查询或重试达到限额，等待新事件', { event: 'unchanged-read-yield', tool: unchangedReadTool, count: unchangedReadTotal, round });
         }
       } else {
         unchangedReadBurst = 0;
         unchangedReadTool = undefined;
       }
       if (results.length > 0) {
-        const hint = round === Math.min(caps.soft, caps.hard - 1) ? caps.softHint?.()
+        const hint = !yieldedUnchanged && round === Math.min(caps.soft, caps.hard - 1) ? caps.softHint?.()
           : round >= caps.hard && !turnEnded ? caps.hardHint?.()
             : null;
         if (hint) results[results.length - 1] = withText(results[results.length - 1], `${textOf(results[results.length - 1])}\n${hint}`);

@@ -5402,6 +5402,32 @@ describe('MainLoop · 空闲纯文本独白结构化纠正（防原地静止与 
     expect(JSON.stringify(rig.loop.outboundMessages()).split(echo)).toHaveLength(3);
   });
 
+  it('yields on a burst of changing samples and keeps the last measured result', async () => {
+    const read = makeArgTool('mc_observe', ({ x }) => JSON.stringify({ status: 'complete', changed: true, x }));
+    const finish = { ...makeArgTool('end_turn', () => 'waiting'), endsTurn: true };
+    rig = guidedRig({
+      worlds: [makeFakeIO('mc-task-agent', [read, finish])],
+      cfgPatch: cfg => { cfg.loop.softCap = 8; },
+      softHint: 'finish at the next step',
+    });
+    for (let x = 1; x <= 8; x++) {
+      rig.llm.script(toolReply([{ name: 'mc_observe', args: { x }, id: `sample-${x}` }]));
+    }
+    rig.llm.script(toolReply([{ name: 'end_turn', id: 'later-event' }]));
+    rig.pushEvent('start');
+    rig.start();
+    await until(() => rig.session.messages.some(m => m.tool_call_id === 'sample-8') && rig.loop.getStatus().phase.state === 'idle');
+    expect(rig.llm.calls).toHaveLength(8);
+    const last = rig.session.messages.find(m => m.tool_call_id === 'sample-8')!;
+    expect(last.content).toContain('"changed":true,"x":8');
+    expect(last.content).not.toContain('无变化');
+    expect(last.content).toContain('等待新事件');
+    expect(last.content).not.toContain('finish at the next step');
+    rig.pushEvent('next');
+    await until(() => rig.session.messages.some(m => m.tool_call_id === 'later-event'));
+    assertPairing(rig.session.messages);
+  });
+
   it('keeps ordinary text when a persona has no live guidance', async () => {
     rig = makeRig({ worlds: [makeFakeIO('test', [makeArgTool('mc_do', () => 'ok')])] });
     const spy = vi.spyOn(rig.llm, 'respond');
