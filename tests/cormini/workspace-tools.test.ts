@@ -6,7 +6,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { CORMINI_CONTEXT_DEFAULTS, Cormini } from '../../bots/cormini/persona/persona.ts';
-import { GitWorkspaceMemory, globToRegExp, writeBlockReason } from '../../bots/cormini/persona/memory.ts';
+import { GitWorkspaceMemory, LIST_DIR_CAP, LIST_PAGE_CAP, LIST_PAGE_CHARS, globToRegExp, writeBlockReason } from '../../bots/cormini/persona/memory.ts';
 import { workspaceInvoke } from '../../bots/cormini/persona/webUiSurface.ts';
 import { nullLogger } from '../../src/core/util.ts';
 import { responseRequest } from '../../src/protocol/open-responses/context-helpers.ts';
@@ -319,6 +319,60 @@ describe('move_file:按行移动', () => {
 });
 
 describe('list_files', () => {
+  it('uses an exclusive name across inserts and removal of the page boundary', async () => {
+    const names = Array.from({ length: 2 * LIST_PAGE_CAP + 1 }, (_, i) => `a${String(i).padStart(4, '0')}.md`);
+    for (const name of names) put('notes/' + name, 'abc');
+    put('notes/.hidden', 'hidden');
+    const seen: string[] = [];
+    let args = { dir: 'notes' };
+    for (let page = 0; page < 3; page++) {
+      const out = await run('list_files', args);
+      expect(out.length).toBeLessThanOrEqual(LIST_PAGE_CHARS);
+      expect(out).not.toContain('.hidden');
+      const at = [...out.matchAll(/^- notes\/(a\d+\.md) /gm)].map((m) => m[1]);
+      seen.push(...at);
+      const next = /earlier\. list_files (.+)$/.exec(out);
+      if (page === 2) {
+        expect(next).toBeNull();
+        break;
+      }
+      expect(at).toHaveLength(LIST_PAGE_CAP);
+      args = JSON.parse(next![1]);
+      expect(args).toEqual({ dir: 'notes', before: at[0] });
+      if (page === 0) {
+        rmSync(join(dir, 'notes', at[0]));
+        put('notes/z.md', 'latest');
+      }
+    }
+    expect(seen.sort()).toEqual(names);
+  });
+
+  it('bounds long rows and folds wide nested previews without clipping a filename', async () => {
+    const names = Array.from({ length: LIST_PAGE_CAP }, (_, i) => `${i}-${'x'.repeat(111)}.md`);
+    for (const name of names) put('box/' + name, '');
+    const page = await run('list_files', { dir: 'box' });
+    expect(page.length).toBeLessThanOrEqual(LIST_PAGE_CHARS);
+    const args = JSON.parse(/earlier\. list_files (.+)$/.exec(page)![1]);
+    const end = await run('list_files', args);
+    const entries = [...(page + '\n' + end).matchAll(/^- box\/(\S+) /gm)].map((m) => m[1]);
+    expect(entries.sort()).toEqual(names.sort());
+    for (let i = 0; i < LIST_DIR_CAP; i++) {
+      for (let j = 0; j < LIST_DIR_CAP; j++) put(`wide/tree/d${i}/file${j}`, 'x');
+    }
+    const nested = await run('list_files', { dir: 'wide' });
+    expect(nested).toContain('list_files {"dir":"wide/tree"}');
+    expect(nested.length).toBeLessThanOrEqual(LIST_PAGE_CHARS);
+    expect(await run('list_files', { dir: 'wide/tree/d2' })).toContain('wide/tree/d2/file3');
+  });
+
+  it('rejects invalid page keys and never treats a boundary as a directory', async () => {
+    put('notes/a.md', 'x');
+    for (const before of ['', 12, '../notes']) {
+      expect(await run('list_files', { dir: 'notes', before })).toContain('[list failed]');
+    }
+    expect(await run('list_files', { dir: 'notes', before: 'a.md' })).toBe('No earlier entries.');
+  });
+
   it('每份文件带大小和最后修改日期', async () => {
     put('notes/a.md', 'abc');
     const t = new Date(2026, 8, 1, 12);

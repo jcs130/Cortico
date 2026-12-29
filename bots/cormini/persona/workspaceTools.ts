@@ -15,7 +15,7 @@ import { existsSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join, posix, relative, resolve, sep } from 'node:path';
 import type { ToolDef, ToolOutcome } from 'cortico/core/types.ts';
-import { BLOBS_DIR, LIST_DIR_CAP, globToRegExp, memHandle, type GitWorkspaceMemory } from './memory.ts';
+import { BLOBS_DIR, LIST_DIR_CAP, LIST_PAGE_CAP, globToRegExp, memHandle, type GitWorkspaceMemory } from './memory.ts';
 import { readTextFile } from 'cortico/core/util.ts';
 
 /** `glob_files` 一次最多交回的文件数。 */
@@ -331,14 +331,14 @@ const APPEND_FILE: Omit<ToolDef, 'handler'> = {
 
 const LIST_FILES: Omit<ToolDef, 'handler'> = {
   name: 'list_files',
-  description: 'List files in your workspace, each with its size and last-modified date. The directory you name is listed in full; '
-    + `every other directory shows at most its first ${LIST_DIR_CAP} entries plus a count of the rest. `
-    + 'Name a directory to see all of it.',
+  description: `List up to ${LIST_PAGE_CAP} entries from the end of a workspace directory sorted by name. `
+    + `Nested previews show at most ${LIST_DIR_CAP} entries per folder. For earlier names use the returned before value.`,
   tags: ['read'],
   parameters: {
     type: 'object',
     properties: {
-      dir: { type: 'string', description: 'Directory relative to your workspace to list in full. Omit for the workspace root.' },
+      dir: { type: 'string', description: 'Workspace-relative directory. Omit for the root.' },
+      before: { type: 'string', minLength: 1, description: 'Exclusive basename from the previous page in the same directory.' },
     },
     required: [],
   },
@@ -730,7 +730,11 @@ function listTool(host: WorkspaceHost): ToolDef {
     handler: async (args) => {
       const dir = typeof args.dir === 'string' ? args.dir : '';
       try {
-        return host.memory.listing(dir);
+        const before = args.before;
+        if (before !== undefined && (typeof before !== 'string' || !before || before.includes('/'))) {
+          return '[list failed] before must be a basename from the previous page';
+        }
+        return host.memory.listing(dir, before);
       } catch (e) {
         return `[list failed] ${errText(e)}`;
       }

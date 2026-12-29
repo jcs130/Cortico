@@ -123,7 +123,7 @@ describe('Cormini', () => {
     expect(decls[0]).toMatchObject({ id: 'main', persistent: true, receivesEvents: true });
   });
 
-  it('list_files:指定目录全量,其余每个子目录只列前 10 项并折叠计数', async () => {
+  it('list_files:小目录列全,其余每个子目录只列前 10 项并折叠计数', async () => {
     mkdirSync(join(memoryDir, 'archive', 'sub'), { recursive: true });
     for (let i = 0; i < 12; i++) {
       writeFileSync(join(memoryDir, 'archive', `a${String(i).padStart(2, '0')}.md`), 'x', 'utf8');
@@ -139,7 +139,7 @@ describe('Cormini', () => {
     expect(root).toContain('- archive/a09.md');
     expect(root).not.toContain('archive/a10.md');
     expect(root).not.toContain('archive/sub/');
-    expect(root).toContain('archive/ … 共 13 项,以上只列了前 10 项;list_files 指定 dir 为 archive 可列出全部');
+    expect(root).toContain('archive/ … 共 13 项，以上只列了前 10 项。list_files 指定 dir 为 archive 可分页查看');
 
     // 指定目录:全量,子目录 sub/ 只有一项,不折叠
     const full = String(await list.handler({ dir: 'archive' }, ctx));
@@ -256,7 +256,7 @@ describe('Cormini 交接压不回软阈值时的前缀清单', () => {
       writeFileSync(join(wsDir, 'venv', 'lib', `pkg${i}`, 'b.py'), 'x', 'utf8');
     }
     const ws = await workspace();
-    expect(ws).toContain('- venv/ (已折叠;list_files 指定 dir 为 venv 可列出全部)');
+    expect(ws).toContain('- venv/ (已折叠;list_files 指定 dir 为 venv 可分页查看)');
     expect(ws).not.toContain('venv/lib/');
     expect(ws).toContain('- notes/a.md');
   });
@@ -267,8 +267,8 @@ describe('Cormini 交接压不回软阈值时的前缀清单', () => {
     writeFileSync(join(wsDir, 'archive', 'sessions', 's1.md'), 'x', 'utf8');
     writeFileSync(join(wsDir, 'handoffs', '2026-12-05T00-00-00Z.md'), 'x', 'utf8');
     const wsBefore = await workspace();
-    expect(wsBefore).toContain('- archive/ (归档目录;list_files 指定 dir 为 archive 可列出全部)');
-    expect(wsBefore).toContain('- handoffs/ (交接笔记目录;list_files 指定 dir 为 handoffs 可列出全部)');
+    expect(wsBefore).toContain('- archive/ (归档目录;list_files 指定 dir 为 archive 可分页查看)');
+    expect(wsBefore).toContain('- handoffs/ (交接笔记目录;list_files 指定 dir 为 handoffs 可分页查看)');
     expect(wsBefore).not.toContain('archive/sessions/s1.md');
     writeFileSync(join(wsDir, 'archive', 'old.md'), 'x', 'utf8');
     writeFileSync(join(wsDir, 'handoffs', '2026-12-05T01-00-00Z.md'), 'x', 'utf8');

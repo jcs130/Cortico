@@ -15,7 +15,7 @@ import { hasRole, textOf } from 'cortico/protocol/open-responses/context-helpers
  *    ——senderKey 不进归一化正文,这是梦拿到立档主键的唯一通路。
  *  - 主动取档 `recall_viewer`:按 id 或名字取档;长档案只显示开头和最近记录。
  *    唤起只带首行、弹幕正文不带 id,这是主动查询档案的入口。
- *  - 前缀卫生:前缀树里 viewers/ 折叠为计数(handoffs/ 的折叠与交接笔记本身在 Cormini);list_files 指定目录时全量。
+ *  - 前缀卫生:前缀树里 viewers/ 折叠为计数(handoffs/ 的折叠与交接笔记本身在 Cormini);list_files 指定目录时分页。
  *  - 笔记写入后尝试提交工作区 Git 历史；提交失败时文件写入仍保留。
  *    `git_log`/`git_show` 让她自己读得到这份历史,覆写缩水时回执点名丢的小节。
  *  - 并行梦:交接立即返回(直播不断流),交接前完整快照头部优先渲染交后台

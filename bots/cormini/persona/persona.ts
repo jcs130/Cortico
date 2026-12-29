@@ -115,7 +115,7 @@ export const CORMINI_TOOL_SUMMARIES: Readonly<Record<string, DescribeText>> = {
     zh: '移动或改名一个文件或文件夹,或把一份文件的几行剪到另一份里。',
     en: 'Moves or renames a file or a folder, or cuts lines from one file into another.',
   },
-  list_files: { zh: '列出工作区里的文件和各自的大小、修改日期,点名的目录列全。', en: 'Lists workspace files with size and modified date; a named directory is listed in full.' },
+  list_files: { zh: '列出工作区里的文件和各自的大小、修改日期,大目录按文件名分页。', en: 'Pages through workspace files with sizes and dates.' },
   glob_files: { zh: '按文件名模式找文件,最近改过的在前。', en: 'Finds files by name pattern, most recently modified first.' },
   grep_files: { zh: '用正则搜工作区文件的内容。', en: 'Searches workspace file contents with a regular expression.' },
   save_blob: {
@@ -127,7 +127,7 @@ export const CORMINI_TOOL_SUMMARIES: Readonly<Record<string, DescribeText>> = {
 
 /** 目录在前缀清单里折成的那一行（不含动态计数，避免每次交接或归档导致前缀缓存失效）。 */
 function foldLine(dir: string, _n?: number): string {
-  return `${dir} (已折叠;list_files 指定 dir 为 ${dir.slice(0, -1)} 可列出全部)`;
+  return `${dir} (已折叠;list_files 指定 dir 为 ${dir.slice(0, -1)} 可分页查看)`;
 }
 
 /** `f` 的各级上级目录(带末尾 `/`),由浅到深。 */
@@ -588,10 +588,10 @@ export class Cormini implements Persona {
 
   /**
    * 前缀里的工作区清单。大目录折叠为一行计数(每场几十份交接笔记会撑爆缓存前缀);
-   * list_files 指定目录时全量。变体经 prefixFolds() 追加自己的折叠目录。
+   * list_files 指定目录时分页。变体经 prefixFolds() 追加自己的折叠目录。
    * 其余目录直属文件超过 LIST_DIR_CAP 份的,同样折叠为一行计数(场次蒸馏一场几份,会越攒越多)。
    * Fallback:一棵子树逐行列出的路径总字符数超过 wholeReadFallbackChars() 时,整棵折成一行计数
-   * (每层只有几份、总数上万的深树)。点名这个目录的 list_files 能看到全部,常驻前缀里的一棵子树
+   * (每层只有几份、总数上万的深树)。点名这个目录的 list_files 可翻页,常驻前缀里的一棵子树
    * 不比一次整份读取能交回的更大。交接没能把计数压回软阈值(见 handoffFellShort)后,只列顶层各项与计数。
    */
   protected prefixWorkspaceListing(): string {
@@ -614,15 +614,15 @@ export class Cormini implements Persona {
     return [
       {
         prefix: HANDOFF_DIR,
-        line: () => `${HANDOFF_DIR} (交接笔记目录;list_files 指定 dir 为 ${HANDOFF_DIR.replace(/\/$/, '')} 可列出全部)`,
+        line: () => `${HANDOFF_DIR} (交接笔记目录;list_files 指定 dir 为 ${HANDOFF_DIR.replace(/\/$/, '')} 可分页查看)`,
       },
       {
         prefix: BLOBS_DIR,
-        line: () => `${BLOBS_DIR} (二进制目录;list_files 指定 dir 为 ${BLOBS_DIR.replace(/\/$/, '')} 可列出全部,read_file 看图)`,
+        line: () => `${BLOBS_DIR} (二进制目录;list_files 指定 dir 为 ${BLOBS_DIR.replace(/\/$/, '')} 可分页查看,read_file 看图)`,
       },
       {
         prefix: 'archive/',
-        line: () => `archive/ (归档目录;list_files 指定 dir 为 archive 可列出全部)`,
+        line: () => `archive/ (归档目录;list_files 指定 dir 为 archive 可分页查看)`,
       },
     ];
   }
