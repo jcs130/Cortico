@@ -1137,6 +1137,8 @@ export interface TurnGuidance {
   /** Identify unproductive reads and provide the prompt rendered after repeated reads. */
   unchangedRead?(name: string, receipt: string): boolean;
   unchangedReadHint?(): string;
+  /** Optional note on yielding after a burst. Individual results may still be fresh. */
+  readYieldHint?(): string;
   prepareArgs(def: ToolDef, args: Record<string, unknown>, outbound: readonly ContextRecord[]): Record<string, unknown>;
   /** Return true if this receipt counts as an action for this batch. */
   accepted(def: ToolDef, args: Record<string, unknown> | null, text: string): boolean;
