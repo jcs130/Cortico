@@ -14,6 +14,23 @@ function sample(id: string, text = 'I will wait here.') {
 }
 
 describe('silent exit history', () => {
+  it.each(['tool', 'attachment', 'annotation', 'reasoning', 'different-response'])(
+    'keeps the entire truncated response with %s', field => {
+      const history = new SilentExitHistory();
+      const [, first, tool] = sample('a');
+      Object.assign(first.context, { responseStatus: 'incomplete', incompleteReason: 'max_output_tokens' });
+      const second = structuredClone(first);
+      if (field === 'tool') second.item = tool.item;
+      if (field === 'attachment') Object.assign(second.context, { blobs: [{}] });
+      if (field === 'annotation') Object.assign(second.item, { content: [{ type: 'output_text', text: 'draft', annotations: [{}] }] });
+      if (field === 'reasoning') Object.assign(second.item, { type: 'reasoning' });
+      if (field === 'different-response') second.context.responseId = 'other';
+      const rows = [first, second];
+      expect(history.omitTruncatedProse(rows)).toBe(false);
+      expect(history.view(rows)).toEqual(rows);
+    },
+  );
+
   it('keeps the original and every receipt, never edits the previous prefix or session', () => {
     const history = new SilentExitHistory();
     const rows: ContextRecord[] = [];

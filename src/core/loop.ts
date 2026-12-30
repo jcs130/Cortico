@@ -800,7 +800,9 @@ export class MainLoop {
   outboundMessages(): ContextRecord[] {
     let stored = compactUnknownCalls(this.d.session.records,
       [...this.toolDefs,...this.deferredToolDefs].map(t=>t.name));
-    if (this.guidance?.canFoldSilentExit) stored = this.silentExitHistory.view(stored);
+    if (this.guidance?.canFoldSilentExit || this.guidance?.omitTruncatedProse) {
+      stored = this.silentExitHistory.view(stored);
+    }
     if (this.guidance?.isReservedAssistantProse) {
       const seen = new Set<string>(), repeated = new Set<string>();
       const notices = new Map<ContextRecord, string>();
@@ -1978,9 +1980,16 @@ export class MainLoop {
       const discardRepair = !calls.length && !incomplete && (repairingTextOnly || this.guidance?.discard(assistant, schemas));
       if (discardRepair) log.warn('未送达的纠正回复或模拟系统通知未写入会话', { round });
       else for (const entry of assistant) session.append(entry);
+      const omitDraft = incomplete?.incompleteReason === 'max_output_tokens'
+        && calls.length === 0 && assistant.length > 0 && this.guidance?.omitTruncatedProse?.(schemas)
+        && this.silentExitHistory.omitTruncatedProse(session.records.slice(-assistant.length));
       this.newInput.length = 0;
       if (!discardRepair && meters && meters.input !== null && meters.output !== null) {
-        this.anchor = { records: session.records.length, tokens: meters.input + meters.output, reasoningTokens: meters.reasoning ?? 0 };
+        this.anchor = {
+          records: session.records.length,
+          tokens: meters.input + (omitDraft ? 0 : meters.output),
+          reasoningTokens: omitDraft ? 0 : (meters.reasoning ?? 0),
+        };
       }
       this.noteOpening(outbound, meters?.input ?? null);
       if (tap) {

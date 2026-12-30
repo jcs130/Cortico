@@ -730,6 +730,47 @@ describe('MainLoop standard Response execution', () => {
     } finally { await rig.cleanup(); }
   });
 
+  it.each([
+    [true, 'max_output_tokens', false, false],
+    [false, 'max_output_tokens', false, true],
+    [true, 'content_filter', false, true],
+    [true, 'max_output_tokens', true, true],
+  ] as const)('selects replay of clipped prose by policy %s, reason %s and tool presence %s', async (optIn, reason, tool, replay) => {
+    const finish = { ...makeTool('finish', () => 'accepted'), endsTurn: true };
+    const guidance = Object.assign(new LiveTurnGuidance(), { omitTruncatedProse: () => optIn });
+    const ended = vi.fn<NonNullable<Persona['onTurnEnded']>>();
+    const rig = makeRig({ silent: true, personaTools: [finish], hooks: { createTurnGuidance: () => guidance, onTurnEnded: ended } });
+    const draft = 'unfinished output from the previous response';
+    let calls = 0;
+    const spy = vi.spyOn(rig.llm, 'respond').mockImplementation(async request => {
+      const first = ++calls === 1;
+      const response = createResponse(first ? 'cut' : 'next', request);
+      if (first) {
+        response.status = 'incomplete';
+        response.incomplete_details = { reason };
+        response.output = [{ type: 'message', id: 'draft', role: 'assistant', status: 'completed', phase: 'final_answer',
+          content: [{ type: 'output_text', text: draft, annotations: [] }] }];
+        if (tool) response.output.push({ type: 'function_call', id: 'f', call_id: 'finished', name: 'finish',
+          arguments: '{}', status: 'completed' });
+      }
+      return { response, origin, attempts: [{ ...attempt(response.id), outcome: first ? 'incomplete' : 'completed' }] };
+    });
+    try {
+      rig.start(); rig.pushEvent('one');
+      await until(() => ended.mock.calls.length === 1);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(rig.session.records)).toContain(draft);
+      expect(JSON.stringify(rig.loop.outboundMessages()).includes(draft)).toBe(replay);
+      rig.pushEvent('two');
+      await until(() => spy.mock.calls.length === 2);
+      const input = JSON.stringify(spy.mock.calls[1][0].input);
+      expect(input.includes(draft)).toBe(replay);
+      expect(input).toContain('two');
+      if (tool) expect(input).toContain('accepted');
+      expect(rig.session.records.filter(x => x.context.responseId === 'cut' && x.item.type === 'message')).toHaveLength(1);
+    } finally { await rig.cleanup(); }
+  });
+
   it('preserves and executes a complete tool from an incomplete response exactly once', async () => {
     const act = vi.fn(() => 'received');
     const ended = vi.fn<NonNullable<Persona['onTurnEnded']>>();
