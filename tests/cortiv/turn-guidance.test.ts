@@ -177,6 +177,16 @@ describe('per-request activity evidence', () => {
     expect(guide.wakeHint(idle, menu)).toBeUndefined();
   });
 
+  it('filters capped prose only on turns that offer a body action', () => {
+    const guide = new LiveTurnGuidance();
+    const tool = (name: string) => ({ name, description: '', parameters: {} });
+    for (const name of ['mc_do', 'mymc_do', 'mc_body']) {
+      expect(guide.omitTruncatedProse([tool('avatar_voice'), tool(name)])).toBe(true);
+    }
+    expect(guide.omitTruncatedProse([tool('avatar_voice'), tool('mc_observe')])).toBe(false);
+    expect(guide.omitTruncatedProse([])).toBe(false);
+  });
+
   describe('scoped game idle cues', () => {
     const source = 'mc-task-agent';
     const scope = { contextScope: 'test', bodyRun: 'one' };
