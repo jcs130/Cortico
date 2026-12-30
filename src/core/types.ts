@@ -1123,6 +1123,8 @@ export interface TurnGuidance {
   readonly silentExitTool?: string;
   /** Opt in for a quiet wake. Only duplicate commentary can be omitted from replay. */
   canFoldSilentExit?(outbound: readonly ContextRecord[]): boolean;
+  /** Opt into hiding output-limited, text-only drafts from subsequent inputs in this session. */
+  omitTruncatedProse?(schemas: readonly ToolSchema[]): boolean;
   /** One request-only fallback at the first round of a normal wake, after sampling current state. */
   wakeHint?(outbound: readonly ContextRecord[], schemas: readonly ToolSchema[]): string | undefined;
   delivered(events: readonly EventEnvelope[]): void;

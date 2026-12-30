@@ -266,6 +266,10 @@ export class LiveTurnGuidance implements TurnGuidance {
     return `连续 ${this.consecutiveIdleEndTurns} 轮在空闲唤醒时直接 end_turn。若在等人、要求停手或委托已结束且没有其他授权，就继续 end_turn，无需查询或记笔记。仅暂停某个目标时，仍可按已有授权做一件不冲突的小事。`;
   }
 
+  omitTruncatedProse(schemas: readonly ToolSchema[]) {
+    return schemas.some(s => BODY_ACTION_TOOLS.has(s.name));
+  }
+
   wakeHint(outbound: readonly ContextRecord[], schemas: readonly ToolSchema[]) {
     if (this.idleBody) {
       this.lastDeliveryHadIdleWake = activeBodyThisRequest(outbound, this.idleBody.source) === false;

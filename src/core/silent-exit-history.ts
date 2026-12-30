@@ -35,6 +35,22 @@ export class SilentExitHistory {
     this.previous = { receipt, comment };
   }
 
+  // A message item may be marked completed even when the response hit its cap.
+  // Keep the original for accounting and transcripts. Never split a mixed response.
+  omitTruncatedProse(records: readonly ContextRecord[]): boolean {
+    const id = records[0]?.context.responseId;
+    if (!id || !records.every(({ context, item }) =>
+      context.responseId === id && context.responseStatus === 'incomplete'
+      && context.incompleteReason === 'max_output_tokens'
+      && !context.blobs?.length && !context.ephemeral && !context.head && !context.frame
+      && item.type === 'message' && item.role === 'assistant'
+      && Array.isArray(item.content) && item.content.length > 0
+      && item.content.every(part => part.type === 'output_text' && !part.annotations?.length)
+    )) return false;
+    for (const record of records) this.folded.add(record);
+    return true;
+  }
+
   view(records: readonly ContextRecord[]): ContextRecord[] {
     return records.filter(record => !this.folded.has(record));
   }
