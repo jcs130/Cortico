@@ -77,9 +77,15 @@ it('uses the probed socket and preserves its virtual host for an authenticated c
   const server = await serve('1.21.11');
   const bridge = bridgeAt(1, async () => selected(server.port, '1.21.11', 'routing.fixture.invalid'));
   bridge.start();
-  await vi.waitFor(() => expect(bridge.link.negotiated?.protocol).toBe(774));
+  // This is a real socket login, just like the version matrix above.
+  // Allow its handshake budget even when Windows is running the full suite.
+  await vi.waitFor(() => {
+    expect(bridge.link.phase).toBe('online');
+    expect(bridge.link.negotiated?.protocol).toBe(774);
+  }, { timeout: 10_000 });
+  expect(server.handshakes).toEqual([774]);
   expect(server.virtualHosts).toEqual(['routing.fixture.invalid']);
-});
+}, 12_000);
 
 it('retires the old probe and its profile overrides after retargeting', async () => {
   const old = await serve('1.20.6');
