@@ -49,6 +49,7 @@ import { AUTHOR_SELF, type WorkspaceGit } from '../../cormini/persona/workspaceG
 import { personaWebUiDecl } from './webUiSurface.ts';
 import { DEFAULT_REFLECTION_POLICY, PeriodicReflection, REFLECTION_SESSION, type ReflectionPolicy } from './periodicReflection.ts';
 import { VIEWERS_DIR, VIEWER_MEMORY_NOTE_FILE, viewerMemoryNote } from './viewers.ts';
+import { SHARED_PLAN, SharedThreads, THREAD_KEY } from './shared-threads.ts';
 import { IdentityContacts, type HostFastChatContext, type HostFastChatContact, type HostFastChatContextRequest } from './identity-contacts.ts';
 
 export { HANDOFF_DIR, VIEWERS_DIR, VIEWER_MEMORY_NOTE_FILE, viewerMemoryNote };
@@ -448,6 +449,7 @@ export const CORTIV_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
   GIT_LOG_DECL,
   GIT_SHOW_DECL,
   RECALL_VIEWER_DECL,
+  SHARED_PLAN,
 ];
 
 const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
@@ -487,6 +489,7 @@ export interface CortiVOptions extends CorminiOptions {
 export class CortiV extends Cormini {
   private readonly quietHandoff = new QuietHandoffFallback();
   private readonly identityContacts: IdentityContacts;
+  private readonly shared: SharedThreads;
   /** `<来源>/<键>` 对应上次唤起摘要的指纹；热重启续用，交接与新 session 清空。 */
   private readonly recalledSummary = new Map<string, string>();
   /** `<来源>/<键>` → 本场最近一次见到的昵称;recall_viewer 按名字找人用。新 session 清空。 */
@@ -535,6 +538,7 @@ export class CortiV extends Cormini {
   constructor(opts: CortiVOptions) {
     super(opts);
     this.identityContacts = new IdentityContacts(this.memoryDir);
+    this.shared = new SharedThreads(this.identityContacts);
     this.cognitionEnabled = opts.cognitionEnabled ?? ((): boolean => true);
     this.cognitionPolicy = opts.cognitionPolicy ?? (() => ({}));
     this.dreamPolicy = opts.dreamPolicy ?? (() => DEFAULT_DREAM_POLICY);
@@ -564,6 +568,9 @@ export class CortiV extends Cormini {
    */
   override onOpening(ctx: { reason: SessionOpeningReason }): void {
     this.quietHandoff.reset();
+    const bag = this.core?.personaState();
+    this.shared.restore(ctx.reason==='cleared' ? undefined : bag?.[THREAD_KEY], Date.now());
+    if (bag && THREAD_KEY in bag) this.saveShared();
     if (this.boundedContext) this.openDreamBatch(ctx.reason);
     this.openCooldownDream(ctx.reason);
     if (ctx.reason === 'restarted') {
@@ -853,7 +860,7 @@ export class CortiV extends Cormini {
     const allowed = new Set(
       rawAllow.filter((name): name is string => typeof name === 'string').map((name) => name.trim()).filter(Boolean),
     );
-    const workspace = this.tools();
+    const workspace = this.tools().filter(t=>t.name!==SHARED_PLAN.name);
     if (!allowed.size) return workspace;
     const scoped = this.core?.visibleHandoffStates?.();
     let historicalRead = false;
@@ -896,6 +903,12 @@ export class CortiV extends Cormini {
                           : t)),
       ...this.historyTools(),
       this.recallTool(),
+      { ...SHARED_PLAN, handler: async (args,ctx) => {
+        if (ctx.role!==MAIN || !this.core) return { failed:true as const, text:'只有当前对话能记录公开约定。' };
+        const result = this.shared.update(args,this.core.visibleHandoffStates?.(),Date.now());
+        if (!result.failed && args.phase!=='review') this.saveShared();
+        return result;
+      } },
     ];
   }
 
@@ -1229,10 +1242,21 @@ export class CortiV extends Cormini {
     this.quietHandoff.delivered(ctx.events);
     super.onDelivery(ctx);
     let recallChanged = false;
+    let updated = false;
+    let reminded = false;
     let contactsLeft = CONTACT_RECALL_LIMIT;
     const limitedBudget = { remaining: LIMITED_VIEWER_RECALL_TOKENS };
     for (const e of ctx.events) {
       if (e.origin !== 'external') continue;
+      if (!isAudienceLimited(e)) {
+        const row=this.shared.observe(e,Date.now());
+        updated ||= row.changed;
+        if (!reminded && row.previous && (row.scope==='bilibili' ||
+          row.scope===this.core?.visibleHandoffStates?.().get('mc-task-agent')?.scope)) {
+          this.core?.injectExternal('[记忆·再遇] 旧话只作背景，按现在的意愿相处，不复述、不催。'+row.previous,'prior-contact');
+          reminded=true;
+        }
+      }
       if (contactsLeft > 0 && !isAudienceLimited(e)) {
         const identity = this.identityContacts.forEvent(e);
         if (identity) {
@@ -1246,13 +1270,29 @@ export class CortiV extends Cormini {
       }
       // A World-generated snapshot or delivery receipt is not a viewer.
       // Do not count those events towards enrolling the adapter itself.
-      if (e.source === 'mc-task-agent' && (e.senderKey === e.source || e.type === 'mc-task-agent.chat.reply')) continue;
+      if (e.source === 'mc-task-agent' && (e.senderKey === e.source || e.type === 'mc-task-agent.chat.reply'
+        || e.meta?.senderKind==='companion' || e.meta?.senderKind==='npc'
+        || e.meta?.replyEligibility==='bystander' || e.meta?.channel==='private')) continue;
       recallChanged = (isAudienceLimited(e)
         ? this.recallImportantViewers(e, limitedBudget)
         : this.recallViewers(e)) || recallChanged;
     }
+    if (updated) this.saveShared();
     if (recallChanged) this.persistRecalled();
     this.reflection.observe(ctx.events);
+  }
+
+  protected override handoffContinuity(live: Parameters<SharedThreads['handoff']>[0], now: number): string[] {
+    if (this.shared.prune(now)) this.saveShared();
+    return this.shared.handoff(live,now);
+  }
+
+  private saveShared(): void {
+    if (!this.core) return;
+    const state=this.core.personaState(), rows=this.shared.snapshot(Date.now());
+    if (rows.length) state[THREAD_KEY]=rows;
+    else delete state[THREAD_KEY];
+    this.core.savePersonaState();
   }
 
   /** 指纹表落进人格状态袋:热重启从这里恢复(见 onOpening)。 */
