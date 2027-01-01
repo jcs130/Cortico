@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
+  CandidateProjection,
   CandidatePushSpec,
   DeferredEventSpec,
   EventEnvelope,
@@ -57,7 +58,7 @@ class FakeHost implements WorldHost {
       gateText: spec.gateText,
       value: spec.value,
       project: spec.project,
-    }]);
+    }]) as readonly CandidateProjection[]; // 直播间的投影是同步的
     for (const projection of projections) {
       const { blobs: _blobs, ...projected } = projection.event;
       const full: EventEnvelope = {
@@ -166,7 +167,7 @@ class BatchCandidateHost extends FakeHost {
       value: spec.value,
       project,
     }));
-    for (const projection of project(sourceCandidates)) {
+    for (const projection of project(sourceCandidates) as readonly CandidateProjection[]) {
       const sources = projection.candidateIndexes.flatMap((index) => this.pending[index].archived);
       const { blobs: _blobs, ...projected } = projection.event;
       const full: EventEnvelope = {
@@ -410,6 +411,58 @@ describe('BilibiliWorld', () => {
       ['bilibili.entry', [1]],
       ['bilibili.enter', [2]],
     ]);
+  });
+
+  it('keeps a short follow-up on the same route without a second draft or automatic speech', async () => {
+    vi.useFakeTimers();
+    const batches: unknown[] = [];
+    const { module, host, feed } = await mount({
+      coalesceWindowMs: () => 0,
+      fastReply: receipt => new FastReply({
+        aliases: ['Host'],
+        draft: async ({ payload }) => {
+          batches.push(JSON.parse(payload));
+          return { text: '{"action":"ignore"}' };
+        },
+        submit: async () => { throw new Error('unexpected automatic speech'); }, receipt,
+      }),
+    });
+    feed(danmaku(71, '甲', '你开始研究水车了啊'));
+    await vi.advanceTimersByTimeAsync(37_000);
+    feed(danmaku(71, '甲', '在哪呢？'));
+    feed(danmaku(72, '乙', '在哪呢？'));
+    await vi.advanceTimersByTimeAsync(600);
+    expect(batches).toEqual([[{ viewer: 1, addressed: false, body: '在哪呢？' }]]);
+    const delivered = host.events.filter((event, i) => event.type === 'bilibili.danmaku' && host.pushOpts[i]?.deliver !== false);
+    expect(delivered.map(event => [event.senderKey, event.meta?.body])).toEqual([
+      ['71', '你开始研究水车了啊'], ['71', '在哪呢？'],
+    ]);
+    await module.stop();
+  });
+
+  it('forgets route affinity on expiry and stream changes and does not infer it from an @mention', async () => {
+    vi.useFakeTimers();
+    const lane = new FastReply({
+      aliases: ['Host'], draft: async () => ({ text: '{"action":"fallback"}' }),
+      submit: async () => ({ status: 'fallback' }), receipt: () => {},
+    });
+    const offer = (body: string) => lane.offer({
+      body, senderKey: '81', text: body, meta: {}, ts: new Date().toISOString(), archive: async () => 1,
+    });
+    lane.setStream('one');
+    expect(offer('新手村真好看')).toBe(false);
+    expect(offer('在什么地方呢？')).toBe(false);
+    await vi.advanceTimersByTimeAsync(91_000);
+    expect(offer('怎么走？')).toBe(true);
+    await vi.advanceTimersByTimeAsync(500);
+    // The draft returned fallback. A contextual follow-up belongs to that same conversation.
+    expect(offer('还有多远？')).toBe(false);
+    lane.setStream('two');
+    expect(offer('新手村真好看')).toBe(false);
+    lane.setStream('three');
+    expect(offer('@其他人 你好')).toBe(false);
+    expect(offer('在什么地方呢？')).toBe(true);
+    lane.setStream(null);
   });
 
   it('batches identified viewers, archives original identities and delivers only the stage receipt', async () => {

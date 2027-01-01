@@ -273,6 +273,10 @@ const definition: BotDefinition<CortiVConfig> = {
       ...CORMINI_TOOL_SUMMARIES,
       git_log: { zh: '看工作区某个文件或整个工作区的修改历史。', en: 'Lists the edit history of a workspace file or of the whole workspace.' },
       git_show: { zh: '读某个文件在旧版本里的内容。', en: 'Reads a file as it was at an earlier version.' },
+      shared_plan: {
+        zh: '按同场原话记下、暂缓或结束约定，只有再遇或交接时才回想。',
+        en: 'Records or retires a shared plan grounded in the latest public conversation.',
+      },
       recall_viewer: {
         zh: '按 id 或名字调出一位观众的档案。',
         en: "Looks up a viewer's file by id or by name.",

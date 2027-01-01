@@ -11,7 +11,7 @@ import { renderSections, renderTemplate } from 'cortico/core/template.ts';
 import type { Language } from 'cortico/core/language.ts';
 import { historyPanelDecl, workspaceInvoke, workspacePanelDecl } from './webUiSurface.ts';
 import { webUiText } from './strings.ts';
-import { HANDOFF_DELIVERY_TOKENS, HANDOFF_NOTE_TYPE, clipHandoffText, deliveryNotice, handoffNoteStamp, handoffScopeKey, type HandoffRequest, renderHandoffDelivery, renderHandoffNote } from './handoffNote.ts';
+import { HANDOFF_DELIVERY_TOKENS, HANDOFF_NOTE_TYPE, clipHandoffText, deliveryNotice, handoffNoteStamp, handoffScopeKey, type HandoffRequest, type HandoffNoteOptions, renderHandoffDelivery, renderHandoffNote } from './handoffNote.ts';
 import { estimateTokens } from 'cortico/core/util.ts';
 import { SAVE_BLOB_DECL, saveBlobTool } from './blobs.ts';
 import { BLOBS_DIR, GitWorkspaceMemory, LIST_DIR_CAP, type WorkspaceBlobStore } from './memory.ts';
@@ -811,6 +811,9 @@ export class Cormini implements Persona {
     return `[system] 上一轮调用 ${info.toolName}${path}${keyword} 未通过参数声明校验${hint}，已结束该轮。`;
   }
 
+  /** Collected only at the handoff boundary and charged against its existing budget. */
+  protected handoffContinuity(_live: HandoffNoteOptions['liveState'], _now: number): string[] { return []; }
+
   /**
    * 交接:交回空尾,上一窗的 assistant 消息与思维链签名不回灌。清空前的一段按越过软阈值那一批的
    * 开头切成"更早"与"最近"两段渲染成交接笔记,写进 handoffs/,再各以外部事件投递进新 session
@@ -847,6 +850,7 @@ export class Cormini implements Persona {
     const recentRequest = this.handoffRequest;
     this.handoffRequest = undefined;
     const delivery = renderHandoffDelivery(snapshot, { ...noteOpts, liveState, recentRequest,
+      continuity: this.handoffContinuity(liveState, now.getTime()),
       budgetTokens: textBudget - estimateTokens(wake) }, {
       path: file,
       version,

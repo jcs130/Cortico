@@ -141,9 +141,9 @@ export class IdentityContacts {
     if (!Number.isFinite(occurrence) || occurrence > now + 2_000 || occurrence < now - FRESH_EVENT_MS) return '';
     let accounts: Account[];
     const native = event.source === 'minecraft' && ['minecraft.chat', 'minecraft.chat.intent'].includes(event.type);
-    const adapted = event.source === 'mc-task-agent' &&
-      ((event.type === 'mc-task-agent.chat' && meta?.nativeType === 'minecraft.chat') ||
-       (event.type === 'mc-task-agent.chat.intent' && meta?.nativeType === 'minecraft.chat.intent'));
+    const adapted = event.source === 'mc-task-agent' && meta?.replyEligibility !== 'bystander' &&
+      ((event.type === 'mc-task-agent.chat' && (meta?.nativeType === 'minecraft.chat' || meta?.nativeType === 'mymc.chat')) ||
+        (event.type === 'mc-task-agent.chat.intent' && (meta?.nativeType === 'minecraft.chat.intent' || meta?.nativeType === 'mymc.chat.intent')));
     if ((native || adapted)
       && meta?.contactIdentityVerified === true && validToken(meta.contactRealm, 512)
       && validToken(meta.contactAccount) && typeof meta.senderUuid === 'string'
@@ -164,7 +164,8 @@ export class IdentityContacts {
       for (const link of matches) {
         const pins = link.accounts.filter(a => mcSource(a.source) && a.realm === accounts[0].realm
           && /^[0-9a-f]{32}$/u.test(uuid(a.id)));
-        if (pins.length && !pins.some(pin => sameAccount(pin, accounts[0]))) return '';
+        if ((pins.length || String(meta?.nativeType).startsWith('mymc.')) &&
+            !pins.some(pin => sameAccount(pin, accounts[0]))) return '';
       }
     }
     const summary = this.describe(matches, links);

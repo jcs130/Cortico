@@ -48,6 +48,8 @@ export interface HandoffRequest {
 
 export interface HandoffNoteOptions {
   recentRequest?: HandoffRequest;
+  /** Optional already-scoped historical context from a derived persona. */
+  continuity?: readonly string[];
   liveState?: ReadonlyMap<string, import('cortico/core/types.ts').WorldHandoffState>;
   /** speak 类工具名(core 按 'speak' tag 现场给) */
   speechTools: ReadonlySet<string>;
@@ -87,6 +89,7 @@ export interface HandoffArchiveRef {
 
 export interface HandoffStateCard {
   recentRequest?: string;
+  continuity?: string[];
   goal?: string;
   receipts: string[];
   blockers: string[];
@@ -503,7 +506,9 @@ export function handoffScopeKey(state: HandoffNoteOptions['liveState']): string 
 }
 
 function effectiveCard(entries: readonly Entry[], opts: HandoffNoteOptions, recentSpeech: string[]): HandoffStateCard {
-  if (!opts.liveState?.size) return cardFromEntries(entries, opts.speechTools, recentSpeech);
+  const lines = opts.continuity?.filter(Boolean).slice(0, 2).map(s=>oneLinePreview(s,240));
+  const extra = lines?.length ? { continuity: lines } : {};
+  if (!opts.liveState?.size) return { ...cardFromEntries(entries, opts.speechTools, recentSpeech), ...extra };
   const rows = [...opts.liveState.values()];
   const take = (key: 'receipts' | 'blockers' | 'pending') =>
     rows.flatMap(row => row.scope ? row[key] : key === 'blockers' ? ['当前世界未确认，等待实测'] : [])
@@ -513,7 +518,7 @@ function effectiveCard(entries: readonly Entry[], opts: HandoffNoteOptions, rece
   const age = request ? opts.now.getTime() - request.time : Infinity;
   const recentRequest = request && age >= 0 && age < 8 * 60_000 && request.scopeKey === handoffScopeKey(opts.liveState)
     ? request.text : undefined;
-  return { ...(goal ? { goal } : {}), ...(recentRequest ? { recentRequest } : {}),
+  return { ...extra, ...(goal ? { goal } : {}), ...(recentRequest ? { recentRequest } : {}),
     receipts: take('receipts'), blockers: take('blockers'), pending: take('pending') };
 }
 
@@ -527,6 +532,7 @@ function renderStateCardText(card: HandoffStateCard, archive?: HandoffArchiveRef
   const lines = ['# 交接状态卡'];
   if (card.recentRequest) lines.push(`- 最近控制台留言（进度看回执，已办勿重做）: ${JSON.stringify(card.recentRequest)}`);
   if (card.goal) lines.push(`- 目标/阶段回执: ${card.goal}`);
+  if (card.continuity?.length) lines.push('- 旧对话（只作回忆，不提记录。照原意，提议≠约好≠做完。未知性别用名字。以新话为准，忙或拒绝就不催，勿据此行动） ' + card.continuity.join(' | '));
   if (card.receipts.length > 0) lines.push(`- 最近工具回执: ${card.receipts.join(' | ')}`);
   if (card.blockers.length > 0) lines.push(`- 卡点与恢复线索: ${card.blockers.join(' | ')}`);
   if (card.pending.length > 0) lines.push(`- 未完成线索/最近请求: ${card.pending.join(' | ')}`);
@@ -562,7 +568,7 @@ export function renderHandoffDelivery(
   const recentSpeech = extractRecentAcceptedSpeech(snapshot, opts.speechTools);
   const stateCard = effectiveCard(prepared.entries, opts, recentSpeech);
   const hasCardContent = Boolean(
-    stateCard.goal || stateCard.recentRequest || stateCard.receipts.length || stateCard.blockers.length || stateCard.pending.length || stateCard.recentSpeech?.length,
+    stateCard.goal || stateCard.recentRequest || stateCard.continuity?.length || stateCard.receipts.length || stateCard.blockers.length || stateCard.pending.length || stateCard.recentSpeech?.length,
   );
   const deliveryBudget = Math.max(0, opts.budgetTokens ?? HANDOFF_DELIVERY_TOKENS);
   const cardText = hasCardContent || archive

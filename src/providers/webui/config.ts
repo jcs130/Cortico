@@ -3,10 +3,12 @@ import type { LLMProviderEntry } from '../../core/types.ts';
 import type { Language } from '../../core/language.ts';
 import type { WebUiPanelDecl } from '../../web/shared/webui-protocol.ts';
 import { text } from './strings.ts';
+export { BLOCK_FIELDS } from '../../web/shared/webui-protocol.ts';
 
 /**
- * The editor's own sections with their default wording. A module lists them among its panels,
- * in the order its workflow wants, and may override title and description.
+ * The editor's own sections with suggested wording. A module lists them among its panels,
+ * in the order its workflow wants, and may override title and description; an editor may use
+ * titles of its own.
  */
 export function connectionBlocks(language: Language): Record<'endpoint' | 'model' | 'pricing' | 'protocol', WebUiPanelDecl> {
   const S = text(language);
@@ -30,6 +32,7 @@ export function connectionGroup(name: string, entry: LLMProviderEntry, language:
         [`${prefix}baseUrl`]: { type: 'string', title: S.baseUrl, 'x-hot': true },
         [`${prefix}secret`]: { type: 'string', title: S.secret, description: S.secretDescription, 'x-hot': true },
         [`${prefix}multimodal`]: { type: 'boolean', title: S.multimodal, 'x-hot': true },
+        [`${prefix}maxRetryAfterMs`]: { type: 'integer', nullable: true, title: S.maxRetryAfter, description: S.maxRetryAfterDescription, 'x-scale': 1000, 'x-suffix': 's', 'x-hot': true },
       },
     },
   };

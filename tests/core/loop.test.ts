@@ -5724,3 +5724,62 @@ describe('MainLoop · 空闲纯文本独白结构化纠正（防原地静止与 
     assertPairing(rig.session.messages);
   });
 });
+
+describe('MainLoop provider switch', () => {
+  const origin = { instance: 'first', module: 'test', model: 'test', compatibilityDomain: 'test' };
+  /**
+   * The first request waits to retry a 429 until its retryWaitSignal aborts, then fails with that 429,
+   * as the transport does; every later request completes. `models` is one entry per request.
+   */
+  function waitingClient() {
+    const models: string[] = [];
+    let waitSignal: AbortSignal | undefined;
+    const client: ResponseClient = {
+      respond: async (request, options) => {
+        models.push(request.model ?? '');
+        if (models.length === 1) {
+          waitSignal = options!.retryWaitSignal!;
+          await new Promise<void>((resolve, reject) => {
+            waitSignal!.addEventListener('abort', () => resolve(), { once: true });
+            options!.signal!.addEventListener('abort', () => reject(options!.signal!.reason), { once: true });
+          });
+          throw new GenerationError('LLM API 429: quota used up', [], null, origin, 429, 'quota used up');
+        }
+        const response = createResponse(`r_${models.length}`, request);
+        response.status = 'completed';
+        return { response, origin, attempts: [] };
+      },
+    };
+    return { client, models, waitSignal: () => waitSignal };
+  }
+  const switchProvider = (cfg: BotConfig): void => {
+    cfg.providers.second = { kind: 'openai-responses-compat', baseUrl: 'https://second.test', spec: { model: 'second-model', thinking: false } };
+    cfg.activeProvider = 'second';
+  };
+
+  it('a request waiting to retry stops waiting, and the batch re-requests with the endpoint now active', async () => {
+    const { client, models, waitSignal } = waitingClient();
+    const rig = makeRig({ silent: true, llm: client });
+    try {
+      rig.start(); rig.pushEvent('go');
+      await until(() => waitSignal() !== undefined);
+      switchProvider(rig.cfg);
+      rig.loop.providerSwitched();
+      await until(() => models.length === 2);
+      expect(models).toEqual(['test-model', 'second-model']);
+    } finally { await rig.cleanup(); }
+  });
+
+  it('with cancelRetryWaitOnProviderSwitch off, the request keeps waiting', async () => {
+    const { client, models, waitSignal } = waitingClient();
+    const rig = makeRig({ silent: true, llm: client, cfgPatch: (cfg) => { cfg.cancelRetryWaitOnProviderSwitch = false; } });
+    try {
+      rig.start(); rig.pushEvent('go');
+      await until(() => waitSignal() !== undefined);
+      switchProvider(rig.cfg);
+      rig.loop.providerSwitched();
+      expect(waitSignal()!.aborted).toBe(false);
+      expect(models).toEqual(['test-model']);
+    } finally { await rig.cleanup(); }
+  });
+});

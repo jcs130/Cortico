@@ -66,6 +66,8 @@ const DETAIL = {
 };
 const LIFE = { deployment: 'this-deployment', bootId: 'boot-1', ready: true };
 let calls: Any[] = [];
+/** The layout the page sent last. */
+const lastLayout = () => calls.filter((call: Any) => call.url === '/api/worlds/layout' && call.method === 'POST').at(-1)?.body;
 function stub(over: Any = {}) {
   vi.stubGlobal('fetch', (url: Any, init: Any) => {
     const u = String(url);
@@ -73,7 +75,9 @@ function stub(over: Any = {}) {
     calls.push({ url: u, method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
     let status = 200;
     let body: Any = {};
-    if (u === '/api/worlds') body = { worlds: over.worlds ?? [{ id: 'alpha', label: '甲扩展', status: 'active', visible: true }, { id: 'builtin', label: 'Builtin', status: 'inactive' }] };
+    if (u === '/api/worlds/layout' && method === 'POST') { status = over.layoutSaveStatus ?? 200; over.layoutStored = JSON.parse(init.body); body = status === 200 ? { ok: true, layout: over.layoutStored } : { error: '磁盘已满' }; }
+    else if (u === '/api/worlds/layout') { if (over.layoutReadError) { status = 500; body = { error: over.layoutReadError }; } else body = { layout: over.layoutStored ?? null }; }
+    else if (u === '/api/worlds') body = { worlds: over.worlds ?? [{ id: 'alpha', label: '甲扩展', status: 'active', visible: true }, { id: 'builtin', label: 'Builtin', status: 'inactive' }] };
     else if (u === '/api/worlds/visibility') body = { driftedWorlds: over.driftedWorlds ?? [] };
     else if (u === '/api/providers') body = { scope: 'test-provider-tabs', active: over.active ?? '', providers: over.providers ?? [] };
     else if (u.startsWith('/api/providers/') && u.endsWith('/delete')) { over.onDelete?.(u); body = { ok: true }; }
@@ -99,7 +103,7 @@ function stub(over: Any = {}) {
       status = over.installStatus ?? 200;
       if (status === 200)
         over.onInstall?.(JSON.parse(init.body));
-      body = status === 200 ? { ok: true, result: '已安装 x。重启进程后加载。\n+ x 1.0.0' } : { error: 'pnpm add 退出码 1' };
+      body = status === 200 ? { ok: true, result: '已安装 x。重启进程后加载。\n+ x 1.0.0', restartRequired: over.restartRequired ?? true } : { error: 'pnpm add 退出码 1' };
     }
     else if (u === '/api/extensions/uninstall') {
       over.onUninstall?.(JSON.parse(init.body));
@@ -395,6 +399,29 @@ describe('installation feedback', () => {
     await flush();
     expect(calls.find((c: Any) => c.url === '/api/extensions/check')?.body).toEqual({ target: { path: 'C:/work/my-world' }, kind: 'world' });
     expect(calls.find((c: Any) => c.url === '/api/extensions/install')?.body).toEqual({ path: 'C:/work/my-world' });
+  });
+  const installTyped = async (root: Any) => {
+    const input = $('input[aria-label="包名与版本"]', root); input.value = 'typed-world'; input.dispatchEvent(new Event('input'));
+    button(root, '安装').click();
+    await vi.waitFor(() => expect(calls.filter((c: Any) => c.url === '/api/extensions').length).toBe(2));
+    await flush();
+    return $('.extension-manual-actions .msgline', root);
+  };
+  it.each([true, false])('says an installed package waits for a restart only when the install response does (restartRequired=%s)', async (restartRequired) => {
+    const list: Any = { ...LIST, extensions: [...LIST.extensions] };
+    stub({ list, restartRequired, onInstall: (target: Any) => list.extensions.push({ name: target.name, version: '1.0.0', kind: 'world', worldId: 'typed', loaded: !restartRequired, state: restartRequired ? 'pending-restart' : 'loaded' }) });
+    const { root } = mount(); await flush();
+    const line = await installTyped(root);
+    expect(line.textContent).toContain(extensionStrings.completed(extensionStrings.installedAction, 'typed-world'));
+    expect(line.textContent.includes(extensionStrings.restartNeeded)).toBe(restartRequired);
+  });
+  it('shows why the process refused to load a package it just installed', async () => {
+    const list: Any = { ...LIST, extensions: [...LIST.extensions] };
+    stub({ list, onInstall: (target: Any) => list.extensions.push({ name: target.name, version: '1.0.0', kind: 'world', loaded: false, state: 'failed', reason: 'World id 已被占用' }) });
+    const { root } = mount(); await flush();
+    const line = await installTyped(root);
+    expect(line.textContent).toBe('World id 已被占用');
+    expect(line.classList.contains('bad')).toBe(true);
   });
 
 });
@@ -773,8 +800,11 @@ describe('provider page tabs', () => {
     const { ctx, root } = await openProviders();
     expect($$('h1', root)).toHaveLength(1);
     expect($('.provider-market', root).hidden).toBe(true);
-    expect(calls.some((call: Any) => call.url.startsWith('/api/extensions'))).toBe(false);
+    // Settings reads what is installed, to know when a restart is pending; the catalog waits for the market tab
+    const extensionCalls = () => calls.map((call: Any) => call.url).filter((url: string) => url.startsWith('/api/extensions'));
+    expect(extensionCalls()).toEqual(['/api/extensions']);
     await navigate(ctx, 'market');
+    expect(extensionCalls().some((url: string) => url.startsWith('/api/extensions/search'))).toBe(true);
     const market = $('.provider-market', root);
     expect($('.provider-settings', root).hidden).toBe(true);
     expect($('.world-catalog', market)).not.toBeNull();
@@ -796,18 +826,21 @@ describe('provider page tabs', () => {
     const { ctx, root } = await openProviders({ extensions: true, restart: true, supervised: true });
     await navigate(ctx, 'market');
     const market = $('.provider-market', root);
-    expect($('.extension-restart', market).hidden).toBe(false);
+    // the restart control waits in the provider editor under the type, not in the market
+    const restart = () => $('.provider-settings .connection-restart .extension-restart', root);
+    expect($('.extension-restart', market)).toBeNull();
+    expect(restart().hidden).toBe(false);
     const card = $('.extension-market-card', market);
     expect(card.textContent).toContain('gamma-prov');
     $('.extension-get', card).click(); await flush();
     expect($('.extension-detail').textContent).toContain('2.0.0');
     const drawer = $('.extension-detail');
-    button(drawer, '删除扩展').click(); await flush(); answer(false); await flush();
+    $('.extension-erase', drawer).click(); await flush(); answer(false); await flush();
     expect($('.extension-market-card', market)).not.toBeNull();
-    button(drawer, '删除扩展').click(); await flush(); answer(true); await flush();
+    $('.extension-erase', drawer).click(); await flush(); answer(true); await flush();
     expect($('.extension-market-card', market)).toBeNull();
     expect($('.extension-detail')).toBeNull();
-    expect($('.extension-restart', market).hidden).toBe(false);
+    expect(restart().hidden).toBe(false);
   });
   it('installs a provider from a catalog card and shows it under the installed filter', async () => {
     const hit = { ...HITS.hits[0], kind: 'provider', name: 'found-provider' };
@@ -821,7 +854,7 @@ describe('provider page tabs', () => {
     button($('.world-catalog-installation', market), '已安装').click(); await flush();
     expect($$('.extension-market-card', market)).toHaveLength(1);
     expect($('.extension-get', market).getAttribute('aria-label')).toBe('已安装');
-    expect($('.extension-restart', market).hidden).toBe(false);
+    expect($('.provider-settings .connection-restart .extension-restart', root).hidden).toBe(false);
   });
   it('restores the catalog scroll when search finishes while Settings is visible', async () => {
     stub(); const fetch = globalThis.fetch; let finish: Any;
@@ -845,7 +878,7 @@ describe('provider page tabs', () => {
 
 describe('World library and catalog', () => {
   async function openWorlds(over: Any = {}, caps: Any = { worlds: true, extensions: true, worldActivation: true, restart: true, supervised: true }) {
-    stub(over); window.localStorage.removeItem('cortico.world-groups.v1');
+    stub(over);
     window.history.replaceState(null, '', '#/world?view=market');
     const context = mkCtx(caps); lives.push(context.lifecycle);
     mountWorlds(context.ctx); await flush(); return context;
@@ -1159,8 +1192,8 @@ describe('World library and catalog', () => {
     button($('.world-library-tools', root), '新建分组').click(); await flush();
     const rename = $('.world-group-rename', root);
     rename.value = '聊天'; rename.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
-    $('.world-group-toggle', root).click();
-    const saved = JSON.parse(window.localStorage.getItem('cortico.world-groups.v1')!);
+    $('.world-group-toggle', root).click(); await flush();
+    const saved = lastLayout();
     expect(Object.values(saved.groups)).toEqual([expect.objectContaining({ name: '聊天', collapsed: true, items: [] })]);
     expect(saved.top[0]).toMatch(/^group:/);
   });
@@ -1213,9 +1246,117 @@ describe('World library and catalog', () => {
     expect($('.modal')).toBeNull();
     expect(calls.some((call: Any) => call.url === '/api/worlds/activation')).toBe(false);
   });
+  it('hands the layout this window kept to a deployment that has none, and leaves the old record', async () => {
+    const legacy = JSON.stringify({ top: ['group:g', 'world:builtin'], groups: { g: { id: 'g', name: 'G', collapsed: true, items: ['alpha-mod'] } } });
+    window.localStorage.setItem('cortico.world-groups.v1', legacy);
+    try {
+      await openWorlds();
+      expect(lastLayout().groups).toEqual(JSON.parse(legacy).groups);
+      expect(lastLayout().top.slice(-2)).toEqual(['group:g', 'world:builtin']);
+      expect(window.localStorage.getItem('cortico.world-groups.v1')).toBe(legacy);
+    } finally { window.localStorage.removeItem('cortico.world-groups.v1'); }
+  });
+  it('uses the deployment\'s layout over the one this window kept', async () => {
+    window.localStorage.setItem('cortico.world-groups.v1', JSON.stringify({ top: ['group:old'], groups: { old: { name: 'Old', items: [] } } }));
+    try {
+      stub({ layoutStored: { top: ['group:new'], groups: { new: { id: 'new', name: 'New', collapsed: false, items: ['alpha-mod'] } } } });
+      window.history.replaceState(null, '', '#/world');
+      const context = mkCtx({ worlds: true, extensions: true }); lives.push(context.lifecycle);
+      mountWorlds(context.ctx); await flush();
+      expect(Object.keys(lastLayout().groups)).toEqual(['new']);
+    } finally { window.localStorage.removeItem('cortico.world-groups.v1'); }
+  });
+  it('never saves over a layout file that could not be read, and says changes are not kept', async () => {
+    const { root, ctx } = await openWorlds({ layoutReadError: 'Unexpected token' });
+    ctx.router.navigate(['world']); window.dispatchEvent(new HashChangeEvent('hashchange')); await flush();
+    button($('.world-library-tools', root), '新建分组').click(); await flush();
+    expect(lastLayout()).toBeUndefined();
+    expect($('.world-feedback .msgline.bad', root).textContent).toContain('Unexpected token');
+  });
+  it('reports a save the deployment refused', async () => {
+    const { root } = await openWorlds({ layoutSaveStatus: 500, layoutStored: { top: [], groups: {} } });
+    expect(lastLayout()).toBeDefined();
+    await vi.waitFor(() => expect($('.world-feedback .msgline.bad', root)?.textContent).toContain('磁盘已满'));
+  });
+  it('still sends a change made just before the page is left', async () => {
+    const { root, ctx, lifecycle } = await openWorlds();
+    ctx.router.navigate(['world']); window.dispatchEvent(new HashChangeEvent('hashchange')); await flush();
+    button($('.world-library-tools', root), '新建分组').click();
+    lives.splice(lives.indexOf(lifecycle), 1); lifecycle.dispose(); await flush();
+    expect(Object.values(lastLayout().groups)).toHaveLength(1);
+  });
+  /** Opens the ⋯ menu beside 新建分组 and picks `label`. */
+  const pickGroupAction = (root: Any, label: string) => {
+    $('.world-group-menu-button', root).click();
+    button($('.world-group-menu'), label).click();
+  };
+  /** The file input the import picks from, caught as the menu opens it. */
+  const importPicker = (root: Any) => {
+    let picker: Any;
+    const pick = vi.spyOn(HTMLInputElement.prototype, 'click').mockImplementation(function (this: Any) { picker = this; });
+    try { pickGroupAction(root, '导入分组'); } finally { pick.mockRestore(); }
+    return async (text: string) => { Object.defineProperty(picker, 'files', { configurable: true, value: [new File([text], 'world-layout.json')] }); picker.dispatchEvent(new Event('change')); await flush(); };
+  };
+  it('exports the layout as the deployment stores it', async () => {
+    const stored = { top: ['group:g', 'world:builtin'], groups: { g: { id: 'g', name: 'G', collapsed: true, items: ['alpha-mod', 'gone-mod'] } } };
+    const { root } = await openWorlds({ layoutStored: stored });
+    let blob: Any, name: Any;
+    vi.stubGlobal('URL', Object.assign(Object.create(URL), { createObjectURL: (b: Any) => { blob = b; return 'blob:layout'; }, revokeObjectURL: () => {} }));
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: Any) { name = this.download; });
+    try {
+      pickGroupAction(root, '导出分组');
+      expect(name).toBe('world-layout.json');
+      const file = JSON.parse(await blob.text());
+      expect(file).toMatchObject({ version: 1, groups: stored.groups });
+      expect(file.top.slice(-2)).toEqual(stored.top);
+      expect($('.world-group-menu').hidden).toBe(true);
+      // The helper revokes the URL on the next turn, while the stub is still in place.
+      await new Promise(resolve => setTimeout(resolve, 0));
+    } finally { click.mockRestore(); }
+  });
+  it('imports a file once confirmed, keeps extensions not installed here, and counts them', async () => {
+    const { root } = await openWorlds();
+    const choose = importPicker(root);
+    await choose(JSON.stringify({ version: 1, top: ['group:chat'], groups: { chat: { id: 'chat', name: '聊天', collapsed: false, items: ['other-mod', 'alpha-mod'] } } }));
+    answer(true); await flush();
+    expect(lastLayout().groups.chat.items).toEqual(['other-mod', 'alpha-mod']);
+    expect($$('.world-group-name', root).map((node: Any) => node.textContent)).toEqual(['聊天']);
+    expect($('.toast').textContent).toContain('1 个扩展');
+  });
+  it('leaves the layout alone when the file is not JSON or the import is cancelled', async () => {
+    const { root } = await openWorlds();
+    const before = calls.length;
+    const choose = importPicker(root);
+    await choose('{ not json');
+    expect($('.toast.bad').textContent).toContain('不是有效的 JSON');
+    await choose(JSON.stringify({ top: [], groups: {} }));
+    answer(false); await flush();
+    expect(calls.slice(before).some((call: Any) => call.url === '/api/worlds/layout' && call.method === 'POST')).toBe(false);
+  });
+  it('drops an uninstalled package from the groups, so installing it again places it as new', async () => {
+    const list = structuredClone(LIST);
+    const { root, ctx } = await openWorlds({
+      list, layoutStored: { top: ['group:g'], groups: { g: { id: 'g', name: 'G', collapsed: false, items: ['beta-mod', 'gone-mod'] } } },
+      onUninstall: () => { list.extensions.find((item: Any) => item.name === 'beta-mod')!.state = 'removed'; },
+    });
+    ctx.router.navigate(['world']); window.dispatchEvent(new HashChangeEvent('hashchange')); await flush();
+    $('.iobtn-remove', $$('.world-blade', root).find((item: Any) => item.dataset.key === 'beta-mod')).click(); await flush();
+    answer(true); await flush(100);
+    expect(lastLayout().groups.g.items).toEqual(['gone-mod']);
+    expect(lastLayout().top).not.toContain('beta-mod');
+  });
+  it('sends nothing when the page opens with no record anywhere, or on the layout the deployment already holds', async () => {
+    await openWorlds();
+    expect(lastLayout()).toBeUndefined();
+    lives.splice(0).forEach((life: Any) => life.dispose());
+    await openWorlds({ layoutStored: { top: [], groups: {} } });
+    const stored = lastLayout();
+    lives.splice(0).forEach((life: Any) => life.dispose()); calls.length = 0;
+    await openWorlds({ layoutStored: stored });
+    expect(lastLayout()).toBeUndefined();
+  });
   it('recounts a group after one of its rows moves out', async () => {
-    window.localStorage.setItem('cortico.world-groups.v1', JSON.stringify({ top: ['group:g', 'world:builtin'], groups: { g: { name: 'G', collapsed: false, items: ['alpha-mod', 'delta-mod'] } } }));
-    stub({}); window.history.replaceState(null, '', '#/world');
+    stub({ layoutStored: { top: ['group:g', 'world:builtin'], groups: { g: { name: 'G', collapsed: false, items: ['alpha-mod', 'delta-mod'] } } } }); window.history.replaceState(null, '', '#/world');
     const context = mkCtx({ worlds: true, extensions: true, worldActivation: true, restart: true, supervised: true }); lives.push(context.lifecycle);
     mountWorlds(context.ctx); await flush();
     const root = context.root;
@@ -1337,18 +1478,14 @@ describe('World library and catalog', () => {
 
 describe('World sidebar order', () => {
   it('records the displayed order with grouped Worlds flattened in place', async () => {
-    const key = 'cortico.world-groups.v1';
-    const saved = localStorage.getItem(key);
     try {
-      localStorage.setItem(key, JSON.stringify({ top: ['group:g', 'world:builtin'], groups: { g: { name: 'G', collapsed: true, items: ['alpha-mod', 'delta-mod'] } } }));
-      stub({}); window.history.replaceState(null, '', '#/world');
+      stub({ layoutStored: { top: ['group:g', 'world:builtin'], groups: { g: { name: 'G', collapsed: true, items: ['alpha-mod', 'delta-mod'] } } } }); window.history.replaceState(null, '', '#/world');
       const context = mkCtx({ worlds: true, extensions: true }); lives.push(context.lifecycle);
       mountWorlds(context.ctx); await flush();
       const shown = $$('.world-library-list .world-blade[data-world]', context.root).map(row => `world:${row.dataset.world}`);
       expect(shown.length).toBeGreaterThan(1);
       expect(JSON.parse(localStorage.getItem('cortico.world-nav-order.v1')!)).toEqual(shown);
     } finally {
-      if (saved === null) localStorage.removeItem(key); else localStorage.setItem(key, saved);
       localStorage.removeItem('cortico.world-nav-order.v1');
     }
   });

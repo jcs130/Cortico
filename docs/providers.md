@@ -1,4 +1,4 @@
-<!-- Owner: src/providers/base.ts, src/providers/webui/hub.ts, src/providers/hub-api.ts, src/providers/name.ts, src/providers/registry.ts, src/providers/webui/settings.ts, src/providers/webui/config.ts, src/providers/openai-responses-compat/config.ts, src/providers/openai-responses-compat/native.ts, src/providers/llamacpp/config.ts, src/providers/llamacpp/options.ts, src/providers/llamacpp/native.ts, src/providers/llamacpp/huggingface.ts, src/providers/transport/responses-input.ts, src/providers/transport/native-input.ts, src/providers/transport/attachment-fallback.ts, src/providers/pricebook.ts, src/core/generation.ts (PriceSnapshot, priceUsage) -->
+<!-- Owner: src/providers/base.ts, src/providers/webui/hub.ts, src/providers/hub-api.ts, src/providers/name.ts, src/providers/registry.ts, src/providers/webui/settings.ts, src/providers/webui/config.ts, src/providers/openai-responses-compat/config.ts, src/providers/openai-responses-compat/native.ts, src/providers/llamacpp/config.ts, src/providers/llamacpp/options.ts, src/providers/llamacpp/native.ts, src/providers/llamacpp/huggingface.ts, src/providers/transport/responses-input.ts, src/providers/transport/native-input.ts, src/providers/transport/attachment-fallback.ts, src/providers/transport/response-http.ts, src/providers/pricebook.ts, src/core/generation.ts (PriceSnapshot, priceUsage) -->
 
 # Provider
 
@@ -21,6 +21,7 @@ Provider 适配模型服务的通信协议。仓库内建 `openai-responses-comp
 | `secret` | 自定义密钥环境变量名；优先读取进程环境，其次读取端点目录的 `.env` |
 | `spec` | 模型与生成参数：`model`、`thinking`、`reasoningEffort`、`temperature`、`maxTokens`、`contextWindow` |
 | `multimodal` | 是否接受图片 |
+| `maxRetryAfterMs` | 上游 `Retry-After` 的等待上限,毫秒;缺省或 `null` 不设上限(见「传输」) |
 | `serviceTier` / `pricing` / `options` | 服务档位、价目、模块自定义项 |
 
 主 session 与 fork 用哪个端点见 [sessions.md](sessions.md)。
@@ -35,23 +36,49 @@ provider 模块不预设任何模型名;端点
 
 ## WebUI
 
-模型供应商页列出共享端点,一次编辑其中一条。选中一条不改变 `activeProvider`,「设为当前」只写
-当前部署的那一项。字段改动随手暂存在浏览器,切走再回来接着编,「放弃更改」丢掉暂存;保存时整条端点
+模型供应商页列出共享端点,一次编辑其中一条。选中一条不改变 `activeProvider`,卡片右上角的「设为当前」只写
+当前部署的那一项。这个角标一次只显示一种状态,优先级依次是:有问题(端点不可用,或被另一个正在运行的部署使用;
+悬停显示原因,点开卡片)、草稿、当前、可设为当前。选了它但没在运行的部署不算问题,运行起来后才会显示。
+卡片悬停时出现复制和删除;新卡片排在最前,保存后卡片留在原来的位置。
+
+字段改动随手暂存在浏览器,切走再回来接着编,「放弃更改」丢掉暂存;保存时整条端点
 一次写入配置与密钥;暂存不进共享配置,API Key 不写入浏览器。保存带上读取时的 revision,配置或密钥
-已被别处改过就返回 409,重新加载后再保存。复制端点只在新端点有密钥变量且与来源同名时复制 `.env`,没有密钥变量的端点(已登录账号的令牌)不复制。改名连带目录和部署根内各部署的 `activeProvider` 引用一起改;
+已被别处改过就返回 409。暂存记着开始编辑时的配置:只有密钥或账号变了时编辑页换上新 revision 重试,配置也变了
+才问操作员是否覆盖。复制端点只在新端点有密钥变量且与来源同名时复制 `.env`,没有密钥变量的端点(已登录账号的令牌)不复制。改名连带目录和部署根内各部署的 `activeProvider` 引用一起改;
 还被引用的端点不能删。`kind` 保存后不可更改。
 
 编辑页的段落顺序由模块声明:模块在 `webUi()` 的 `panels` 里把编辑页自带的
 四块(`connection-endpoint` 地址与密钥、`connection-model` 模型与生成、`connection-pricing` 计价、
 `connection-protocol` 协议,默认文案由 `connectionBlocks` 给)与自己的面板排成一列,标题与说明可改;
 一块都不声明的模块得到默认顺序,自家面板排在模型与计价之间。`openai-responses-compat` 是
-连接→模型→思维链→计价→协议,`llamacpp` 是服务地址→运行时→模型→模型与生成→计价→协议。
+连接→模型→思维链→计价→协议,`llamacpp` 是服务地址→运行时→llama-server 的模型→模型与生成→计价→协议。
 每个段落可折叠,面板声明的 `defaultOpen` 是初始状态,省略时展开;操作员折叠或展开后,浏览器按段落 id
 记住,所有端点共用。`connectionBlocks` 里计价与协议默认收起。
+
+模块也可以在 `webUi()` 的返回值里写 `layout`(`ConnectionLayoutGroup`,定义在 `web/shared/webui-protocol.ts`,
+`webui/types.ts` 转出),
+自己定字段放在哪:有哪些组、组名(WebUI 语言)、每组依次放哪些条目。条目是框架字段
+(`CONNECTION_FIELDS`:`baseUrl`、`key`、`secret`、`multimodal`、`model`、`reasoning`、
+`serviceTier`、`temperature`、`maxTokens`、`contextWindow`、`maxRetryAfterMs`、`pricing`)、模块自己的字段
+(`{ option: 'protocol' }` 即 `options.protocol`)、模块自己的面板(`panels` 里的 id)或组内小标题。
+没放进 layout 的框架字段不显示,也不是保存的必需项:没有地址的端点保存时取模块的 `defaultBaseUrl`。
+没选模型的端点可以保存,状态是待配置;有部署正在使用的端点必须有模型。
+`/api/provider-modules` 把 layout 随模块列出,认不出的条目去掉。WebUI 的编辑页按 layout 画。
+
+没写 layout 的模块按 `panels` 里的编辑页块解释,每块代表一组字段(`BLOCK_FIELDS`,同在 `webui-protocol.ts`):
+
+| 块 | 字段 |
+|---|---|
+| `connection-endpoint` | 地址、Key |
+| `connection-model` | 模型、推理、服务档位、接受图片、温度、最大输出、上下文上限 |
+| `connection-pricing` | 报价 |
+| `connection-protocol` | 密钥环境变量名、重试等待上限、模块自己的协议字段 |
+
+`connectionBlocks` 给的标题是建议,编辑器可以用自己的。
 面板的 `setConfig` 同样只进暂存;运行时启停、安装与拉取模型要求端点已保存。「测试连接」与
 「获取模型列表」按编辑页当前内容(含刚输入的 API Key)发请求,不写盘,不参与可用性判断。
 连接测试与正式生成一样使用流式请求；响应中的错误或流提前中断会报告为失败。
-取到的模型(`ProviderInstance.listModels()` 的返回项;没带 `contextWindow` 的项用 `ProviderInstance.contextWindow(id)` 补上;llamacpp 端点不补,它的列表只带已探测过的窗口)进入模型选单,标签取 `displayName`,缺省用 id;
+取到的模型(`ProviderInstance.listModels()` 的返回项;没带 `contextWindow` 的项用 `ProviderInstance.contextWindow(id)` 补上;llamacpp 端点不补,它的列表只带已探测过的窗口)成为模型输入框的候选,标签取 `displayName`,缺省用 id;
 选一项等同手填它的 id:该项的 `contextWindow` 填进上下文上限,`inputImages` 设定图像开关,
 `maxOutputTokens` 只显示,不改最大输出。列表外的 id 照样可以手填。
 
@@ -125,6 +152,10 @@ session 记录不改，调用执行没有仍由回执说明。模块的 `detect`
   `<部署根>/models/llamacpp/`。启动参数在下一次启动时生效,面板会标出待生效。
   端点已有外部服务时不接管该进程。
 
+自备启动器支持在标准输入关闭时退出，且接受 `--exit-on-stdin-eof` 时，可将此标志填入附加参数。
+停止托管服务或退出 Cortico 时，提供方会关闭该进程的输入管道，等它清理并退出。
+2.5 秒后仍在运行就强制结束。附加参数会原样传给程序，普通 llama-server 无需添加此标志。
+
 模型段落调用 llama-server 的 `/models*` 接口。输入 HuggingFace 仓库 id 后，由服务器
 下载到缓存，面板从接口读取进度和状态。搜索框查 HuggingFace 上带 `gguf` 标签的仓库,站点与
 llama-server 拉取的同一个(`MODEL_ENDPOINT`,其次 `HF_ENDPOINT`,缺省 huggingface.co);点开一个仓库
@@ -139,7 +170,20 @@ router 自动加载。
 流里的 `error` 事件是上游自己报的失败,不重试。非 2xx 的错误消息是 `LLM API <状态码>: <上游的错误说明>`,
 说明取 JSON 正文的 `error.message` 或 `message`,没有就取正文，压成一行;完整正文在 `GenerationError.body`。
 最后一次发出的请求体有多少字节在 `GenerationError.requestBytes`,尝试失败、去掉附件重发和 Core 记录生成失败的日志都带 `requestBytes`。
-响应带 `Retry-After` 时按它退避,等待与生成中的其他等待一样可被调用方中断。
+响应带 `Retry-After` 时按它退避,等待与生成中的其他等待一样可被调用方中断。端点设了 `maxRetryAfterMs` 时,
+`Retry-After` 要求的等待超过它就等满它再发下一次尝试,不超过的照上游要求的时长等;固定间隔不受它影响。
+`ProviderRegistry.bind` 把它放进 `GenerateOptions.maxRetryAfterMs`,经这个端点的每次请求都带,读它的是共享传输
+`response-http.ts`;自带 HTTP 传输的 provider 扩展不读。编辑页在协议段落里填,单位是秒。
+尝试失败的日志带下一次尝试前的等待时长:上游给了 `Retry-After` 时是 `retryAfterMs`,否则是 `backoffMs`;
+`retryAfterMs` 超过上限时同一条日志另带 `maxRetryAfterMs`,等的是后者。
+
+「设为当前」换到另一个端点时,主 session 正在两次尝试之间等待的模型请求立即结束等待:这次生成以上一次尝试的错误失败,
+日志记 `Provider retry wait cancelled`,Core 按 `ResubmitPolicy`(`src/core/README.md`)在同一批里重新请求,重新请求用新端点;
+连续失败已用完重试预算时这一批结束,下一批用新端点。换端点之后才失败的那次请求同样不再等待重试。已发出、正在接收的请求不取消;
+fork 与探测请求不受影响。部署配置 `cancelRetryWaitOnProviderSwitch`(缺省 `true`)设为 `false` 时没有这一条。
+`ProviderHub.activate` 经 `onActivate` 通知 `MainLoop.providerSwitched()`,后者取消这一轮的 `GenerateOptions.retryWaitSignal`;
+端点改名和别的进程改写部署 `config.json` 不触发。读这个信号的只有共享传输。
+
 已提交不可逆增量之后不再重试。终态只接受 `completed` 与 `incomplete`:截断落成
 `incomplete_details.reason`,被截断的工具调用由 Core 标成未执行。输出字符数超过
 `max_output_tokens × 12` 时终止请求并报告输出字符数超限。
@@ -165,8 +209,8 @@ router 自动加载。
 都不命中用窗口外的那张表;窗口随价目写进快照,重算历史流水得到同一结果。窗口的时区、时刻、星期
 或日期读不出来时,这次调用的金额记为未知。
 
-内建 provider 不带分时段价目,端点的 `pricing` 也不接受 `timeWindows`:按时段计费由 provider
-扩展在自己的模块价目里声明。
+内建 provider 不带分时段价目。模块价目和端点的 `pricing` 都可以带 `timeWindows`;端点写入时
+校验窗口的时刻、时区、星期和日期,读不出来的拒绝保存。
 
 ## 添加 Provider
 
