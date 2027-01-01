@@ -17,7 +17,8 @@
 ```
 definition.ts / config.ts / world.ts  World 定义、配置段与 World 本体(事件面、工具面、
                  webUi 自报、世界变化节流、摄像机编排、PWSR 三张表)
-proxy.ts / engine-child.ts / engine-ipc.ts  主进程代理、引擎子进程与两者之间的协议
+proxy.ts / engine-child.ts / engine-ipc.ts  主进程代理、引擎子进程入口、初始化参数与上报数据的类型;
+                 进程管理与消息在 src/world-engine/
 
 连上去
 bridge.ts        mineflayer 连接/断线重连/prismarine-viewer 拉起
@@ -647,6 +648,9 @@ ID，表示中文词表未覆盖。覆盖率可用 `scratch/` 下的探针脚本
 画面**不是**事件：观众那边由 OBS 采集， World 只投递世界数据。
 
 ### 目标表陈旧自察
+
+`mc_goal` 的 `add.plan[].verify` 每步填 1 到 8 个旁证，全部成立才通过。单个旁证也用数组，例如
+`"verify": [{"source":"inventory","item":"oak_log","count":">=8"}]`。解析器仍接受单个旁证对象。
 
 带 plan 的目标在 1 秒世界心跳和任务终态各做一次独立现读。任务回执只触发采样，不能
 充当旁证；求值复用 `mc_check` 的方块、背包和蓝图世界取用面，实体与掉落物只在明确

@@ -26,6 +26,7 @@
 | `providers` | 空表 | 共享端点配置,从部署根 `providers/` 读取(见 [providers.md](providers.md)) |
 | `providerCatalog` | 省略 | 启动时加载的共享端点名列表。设置后 WebUI 也使用此范围，列表必须包含当前端点。 |
 | `activeProvider` | 空字符串 | 当前端点 |
+| `cancelRetryWaitOnProviderSwitch` | `true` | `activeProvider` 换成另一个端点时,主 session 正在等待重试的模型请求结束等待,这一批改用新端点重新请求(见 [providers.md](providers.md) 的「传输」) |
 | `web.port` | `7777` | WebUI 端口;三个参考 bot 各自改成 7777 / 7788 / 7789 |
 | `web.host` | `127.0.0.1` | WebUI 监听地址;`0.0.0.0` 或 `::` 监听所有网卡。`--host=` 覆盖本次运行 |
 | `web.allowedHosts` | `[]` | 回环名与监听地址之外还接受的 Host 名(域名、反向代理对外的名字),可带端口;作 Origin 时同样放行 |
@@ -48,7 +49,7 @@ Persona 自己的段(如 CortiV 的 `context.maxTokens`、`context.firstTurn`、
 
 每个可调项在所属模块的 `ConfigGroup` 中声明为 JSON Schema 属性,键使用点分路径。
 WebUI 按 schema 渲染表单。owner 是 `core`、`persona`、`world:<id>` 或 `provider:<kind>`。
-支持的类型:integer、number、boolean、string(可 enum)、二元数组;其余降级为只读。扩展键:
+支持的类型:integer、number、boolean、string(可 enum)、二元数组;其余降级为只读。`default` 是未设置时实际生效的取值,前端用它显示没设过的项,不写进配置。扩展键:
 
 | 键 | 作用 |
 |---|---|

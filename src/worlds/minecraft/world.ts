@@ -2742,6 +2742,7 @@ export class MinecraftWorld implements World {
 
   constructor(opts: MinecraftWorldOptions) {
     this.voiceBlob = opts.voiceBlob ?? (async (handle) => {
+      if (this.host?.blobAsync) return this.host.blobAsync(handle);
       const blob = this.host?.blob(handle);
       return blob ? { bytes: blob.bytes, mime: blob.mime } : null;
     });

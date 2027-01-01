@@ -74,6 +74,13 @@ export interface ProviderAttempt {
 }
 export interface GenerateOptions {
   signal?: AbortSignal;
+  /** The longest an upstream `Retry-After` is waited before the next attempt; a longer one is waited this long. Absent: the header is waited out. */
+  maxRetryAfterMs?: number;
+  /**
+   * Once aborted, the generation no longer waits before a retry: it fails with the last attempt's error.
+   * An attempt already sent runs on.
+   */
+  retryWaitSignal?: AbortSignal;
   /**
    * Present: the request streams and each event is passed here. Generations and connection probes always
    * pass it; the comparison request a transport sends while diagnosing a failure omits it.
@@ -164,14 +171,14 @@ export function standardUsage(meters: TokenMeters): Usage | null {
     input_tokens_details: { cached_tokens: cachedInput }, output_tokens_details: { reasoning_tokens: reasoning } };
 }
 /** Minutes since midnight for an `HH:MM` bound, 24:00 included; null when the text is not one. */
-function clockMinutes(value: string): number | null {
+export function clockMinutes(value: string): number | null {
   const match = /^(\d{1,2}):(\d{2})$/.exec(value);
   if (!match) return null;
   const minutes = Number(match[1]) * 60 + Number(match[2]);
   return Number(match[2]) > 59 || minutes > 24 * 60 ? null : minutes;
 }
 /** Whether the text is a real calendar date written `YYYY-MM-DD`. */
-function isCalendarDate(value: string): boolean {
+export function isCalendarDate(value: string): boolean {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
   if (!match) return false;
   const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];

@@ -44,6 +44,43 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+describe('follow 的寻路目标归属', () => {
+  function setup() {
+    const player = { type: 'player', username: 'Alex', position: new V(10, 64, 0), isValid: true };
+    const pathfinder = fakePathfinder();
+    const { exec } = makeExecutorOn({
+      entity: { position: new V(0, 64, 0) },
+      players: { Alex: player }, entities: { 1: player }, registry: {}, pathfinder,
+    });
+    const follow = { skill: 'follow', name: player.username } as const;
+    exec.submit([follow]);
+    return { exec, pathfinder, player, follow };
+  }
+
+  it('抢占后旧跟随退出时保留新 follow 的目标', async () => {
+    const { exec, pathfinder, follow } = setup();
+    const previous = pathfinder.goal;
+    expect(previous).toBeTruthy();
+    exec.submit([follow], 'now');
+    const next = pathfinder.goal;
+    expect(next).toBeTruthy();
+    expect(next).not.toBe(previous);
+    await sleep(600);
+    expect(pathfinder.goal).toBe(next);
+    exec.clear();
+    expect(pathfinder.goal).toBeNull();
+  });
+
+  it('队友离开时释放仍属于该跟随的目标', async () => {
+    const { exec, pathfinder, player } = setup();
+    expect(pathfinder.goal).toBeTruthy();
+    player.isValid = false;
+    await sleep(600);
+    expect(pathfinder.goal).toBeNull();
+    expect(exec.status().running).toBeNull();
+  });
+});
+
 describe('parseScoutSteps:同一套校验,只留下试算', () => {
   const ok = (raw: unknown): SkillCall[] => {
     const r = parseScoutSteps(raw);
@@ -557,6 +594,26 @@ describe('find:站着扫与边走边找', () => {
     await waitUntil(() => b.reports.length === 1, 8000);
     expect(b.reports[0].text).toContain('多半在屋里');
     expect(b.reports[0].text).toContain('门口或者窗户');
+  });
+
+  it('找与食品同 id 的活物:任务名、命中、未命中都用生物名,拾取和食用仍用食品名', async () => {
+    const bot = standBot([]);
+    bot.registry = {
+      ...bot.registry,
+      entitiesByName: { chicken: { id: 26 }, cod: { id: 27 }, salmon: { id: 105 }, rabbit: { id: 97 } },
+      itemsByName: { chicken: { id: 1 }, cod: { id: 2 }, salmon: { id: 3 }, rabbit: { id: 4 } },
+    } as never;
+    bot.entities = { '7': { name: 'chicken', height: 0.7, position: new V(4.5, 64, 0.5) } };
+    const { exec, reports } = makeExecutorOn(bot);
+    const targets = ['chicken', 'cod', 'salmon', 'rabbit'];
+    exec.submit(targets.map((target) => ({ skill: 'find', target, distance: 48 })));
+    await waitUntil(() => reports.length === 1, 8000);
+    const text = reports[0].text;
+    expect(text).toContain('在周围 48 格内找鸡;在周围 48 格内找鳕鱼;在周围 48 格内找鲑鱼;在周围 48 格内找兔子');
+    expect(text).toContain('看见 1 处鸡: 鸡');
+    for (const name of ['鳕鱼', '鲑鱼', '兔子']) expect(text).toContain(`没看见${name}`);
+    expect(describeSkill({ skill: 'pickup', item: 'chicken' })).toBe('捡起附近的生鸡肉');
+    expect(describeSkill({ skill: 'eat', item: 'cod' })).toBe('吃生鳕鱼');
   });
 
   it('站着扫写了超过感知半径的距离:照实说站着只看得到那么远,并指向走过去', async () => {

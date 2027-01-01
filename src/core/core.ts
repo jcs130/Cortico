@@ -596,6 +596,13 @@ export class Core<C extends CoreConfig = CoreConfig> {
         return sourceEvents;
       },
       store: this.store,
+      storeAsync: {
+        get: async (cursor) => this.store.get(cursor),
+        latestCursor: async () => this.store.latestCursor(),
+        range: async (q) => this.store.range(q),
+        around: async (cursor, before, after) => this.store.around(cursor, before, after),
+        grep: async (q) => this.store.grep(q),
+      },
       drainPendingEvents: async (filter) => {
         if (!lease.active) return [];
         const taken = this.bus
@@ -616,6 +623,7 @@ export class Core<C extends CoreConfig = CoreConfig> {
         && this.bus.promote((it) => it.event?.cursor === cursor && it.event.source === mod.id, trigger),
       modelFacts: this.modelFacts(),
       blob: (handle) => this.resolveBlob(handle),
+      blobAsync: async (handle) => this.resolveBlob(handle),
       reportUsage: (usage, opts) => {
         if (lease.active) this.reportWorldUsage(mod.id, usage, opts);
       },
@@ -692,7 +700,8 @@ export class Core<C extends CoreConfig = CoreConfig> {
 
   /**
    * 运行中挂载一个 World:入表,core 已启动则立即 start,并重建 system 前缀
-   * (环境提示词段与工具表同属缓存前缀,挂载必须连带换掉)。start 抛错时不入表。
+   * (环境提示词段与工具表同属缓存前缀,挂载必须连带换掉)。start 抛错时不入表;重建抛错时
+   * 作废租约、移出挂载表、从工具表撤下它的工具并限时 `stop()`,再抛出原错误。
    */
   async mountWorld(mod: World): Promise<void> {
     if (this.worlds.some((m) => m.id === mod.id)) throw new Error(`World 已挂载: ${mod.id}`);
@@ -707,7 +716,22 @@ export class Core<C extends CoreConfig = CoreConfig> {
       this.log.info(`World 已启动: ${mod.id}`);
     }
     this.worlds.push(mod);
-    if (this.started) await this.loop.reloadSystemPrefix();
+    if (!this.started) return;
+    try {
+      await this.loop.reloadSystemPrefix();
+    } catch (error) {
+      // 重建期间读取这个 World 失败时,failWorld 已把它移出并停止
+      const at = this.worlds.indexOf(mod);
+      if (at >= 0) {
+        const lease = this.moduleHostLeases.get(mod);
+        if (lease) lease.active = false;
+        this.worlds.splice(at, 1);
+        this.loop.bindWorlds();
+        await withDeadline(mod.stop(), MODULE_STOP_MS).catch((e) =>
+          this.log.warn(`World 停止失败: ${mod.id}`, { err: e instanceof Error ? e.message : String(e) }));
+      }
+      throw error;
+    }
   }
 
   /** 停止 World 后使租约失效、移出挂载表并重建前缀；停止失败或超时仍继续卸载。 */

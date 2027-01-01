@@ -67,6 +67,8 @@ export function providerModule(kind: string): ProviderModule {
 export class ProviderRegistry {
   private readonly instances = new Map<string, { key: string; value: ProviderInstance }>();
   private readonly resources = new Map<string, unknown>();
+  /** Resources survive invalidation. Keep the latest owner of each module's endpoint until shutdown. */
+  private readonly shutdownOwners = new Map<string, ProviderInstance>();
   /** One per instance: `bind` runs on every request, and the fallback holds the handles the service refused. */
   private readonly attachmentFallbacks = new WeakMap<ProviderInstance, BaseProvider>();
   constructor(
@@ -129,6 +131,7 @@ export class ProviderRegistry {
       },
     });
     this.instances.set(name, { key, value });
+    if (value.stop) this.shutdownOwners.set(JSON.stringify([module.id, name]), value);
     return value;
   }
 
@@ -148,6 +151,7 @@ export class ProviderRegistry {
       respond: (request, options) =>
         target.respond(request, {
           ...options,
+          maxRetryAfterMs: entry.maxRetryAfterMs ?? undefined,
           quote: (at) => quotePrices(entry, request, at, module.prices?.(entry, request, at) ?? []),
           origin: {
             instance: name,
@@ -186,6 +190,6 @@ export class ProviderRegistry {
     return this.resolve(name).start?.();
   }
   async stopAll(): Promise<void> {
-    await Promise.all([...this.instances.values()].map((instance) => instance.value.stop?.()));
+    await Promise.all([...this.shutdownOwners.values()].map((instance) => instance.stop?.()));
   }
 }

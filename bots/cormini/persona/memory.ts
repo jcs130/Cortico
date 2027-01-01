@@ -4,7 +4,7 @@
  */
 import {
   appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
-  realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync,
+  realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync, type Stats,
 } from 'node:fs';
 import { readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, normalize as pathNormalize, relative, resolve, sep } from 'node:path';
@@ -135,6 +135,21 @@ function fileFacts(size: number, mtimeMs: number): string {
   return `(${formatSize(size)}, ${nowIso(SYSTEM_TIMEZONE, new Date(mtimeMs)).slice(0, 10)})`;
 }
 
+/** 条目不存在:列目录之后被删,或链接的目标不存在。 */
+function isEnoent(err: unknown): boolean {
+  return (err as NodeJS.ErrnoException)?.code === 'ENOENT';
+}
+
+/** 条目不存在时返回 null,其余错误照常抛出。 */
+function statIfPresent(abs: string): Stats | null {
+  try {
+    return statSync(abs);
+  } catch (err) {
+    if (isEnoent(err)) return null;
+    throw err;
+  }
+}
+
 /** The cursor is an exclusive basename. Newer names can arrive between reads. */
 export const LIST_PAGE_CAP = 48;
 export const LIST_PAGE_CHARS = 6_000;
@@ -144,10 +159,19 @@ function listingNames(abs: string): string[] {
 }
 
 /** A nested preview fits on one page or folds into its direct directory. */
-function previewEntry(abs: string, rel: string, budget: { left: number }): string | null {
+function previewEntry(abs: string, rel: string, budget: { left: number }): string | null | undefined {
+  try {
+    return previewExisting(abs, rel, budget);
+  } catch (err) {
+    if (isEnoent(err)) return undefined;
+    throw err;
+  }
+}
+
+function previewExisting(abs: string, rel: string, budget: { left: number }): string | null | undefined {
   if (--budget.left < 0) return null;
   const st = lstatSync(abs);
-  if (st.isSymbolicLink()) return `- ${rel} (link)`;
+  if (st.isSymbolicLink()) return statIfPresent(abs) ? `- ${rel} (link)` : undefined;
   if (!st.isDirectory()) return `- ${rel} ${fileFacts(st.size, st.mtimeMs)}`;
   const names = listingNames(abs);
   if (!names.length) return `- ${rel}/ (empty)`;
@@ -155,7 +179,7 @@ function previewEntry(abs: string, rel: string, budget: { left: number }): strin
   for (const name of names.slice(0, LIST_DIR_CAP)) {
     const child = previewEntry(join(abs, name), `${rel}/${name}`, budget);
     if (child === null) return null;
-    rows.push(child);
+    if (child !== undefined) rows.push(child);
   }
   if (names.length > LIST_DIR_CAP) {
     rows.push(`- ${rel}/ … 共 ${names.length} 项，以上只列了前 ${LIST_DIR_CAP} 项。list_files 指定 dir 为 ${rel} 可分页查看`);
@@ -170,9 +194,15 @@ function walkFilesAbs(dir: string, prefix: string, out: string[] = []): string[]
     if (entry.name.startsWith('.')) continue;
     const abs = join(dir, entry.name);
     const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-    const isDir = entry.isDirectory() || (entry.isSymbolicLink() && statSync(abs).isDirectory());
-    if (isDir) walkFilesAbs(abs, rel, out);
-    else out.push(rel);
+    // Dirents avoid a synchronous stat per file on large workspaces.
+    const st = entry.isSymbolicLink() ? statIfPresent(abs) : entry;
+    if (!st) continue;
+    if (!st.isDirectory()) { out.push(rel); continue; }
+    try {
+      walkFilesAbs(abs, rel, out);
+    } catch (err) {
+      if (!isEnoent(err)) throw err;
+    }
   }
   return out;
 }
@@ -548,6 +578,7 @@ export class GitWorkspaceMemory {
       const name = names[start - 1];
       const path = rel ? `${rel}/${name}` : name;
       const preview = previewEntry(join(abs, name), path, { left: LIST_PAGE_CAP });
+      if (preview === undefined) { start--; continue; }
       const suffixSize = earlier(start - 1).length;
       const row = preview === null || (preview.includes('\n') && header.length + preview.length + suffixSize > LIST_PAGE_CHARS)
         ? `- ${path}/ … list_files ${JSON.stringify({ dir: path })}`
@@ -603,7 +634,10 @@ export class GitWorkspaceMemory {
     const re = globToRegExp(pattern.startsWith('**/') ? pattern : `**/${pattern}`);
     return this.walkFiles(dir)
       .filter((f) => re.test(f))
-      .map((f) => ({ f, mtime: statSync(join(this.memoryDir, f)).mtimeMs }))
+      .flatMap((f) => {
+        const st = statIfPresent(join(this.memoryDir, f));
+        return st ? [{ f, mtime: st.mtimeMs }] : [];
+      })
       .sort((a, b) => b.mtime - a.mtime)
       .map((x) => x.f);
   }
