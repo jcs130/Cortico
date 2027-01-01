@@ -49,6 +49,7 @@ import { AUTHOR_SELF, type WorkspaceGit } from '../../cormini/persona/workspaceG
 import { personaWebUiDecl } from './webUiSurface.ts';
 import { DEFAULT_REFLECTION_POLICY, PeriodicReflection, REFLECTION_SESSION, type ReflectionPolicy } from './periodicReflection.ts';
 import { VIEWERS_DIR, VIEWER_MEMORY_NOTE_FILE, viewerMemoryNote } from './viewers.ts';
+import { DRAFT_KEY, markDraft, revisitDraft } from './private-draft.ts';
 import { SHARED_PLAN, SharedThreads, THREAD_KEY } from './shared-threads.ts';
 import { IdentityContacts, type HostFastChatContext, type HostFastChatContact, type HostFastChatContextRequest } from './identity-contacts.ts';
 
@@ -569,6 +570,10 @@ export class CortiV extends Cormini {
   override onOpening(ctx: { reason: SessionOpeningReason }): void {
     this.quietHandoff.reset();
     const bag = this.core?.personaState();
+    if (ctx.reason === 'cleared' && bag && DRAFT_KEY in bag) {
+      delete bag[DRAFT_KEY];
+      this.core?.savePersonaState();
+    }
     this.shared.restore(ctx.reason==='cleared' ? undefined : bag?.[THREAD_KEY], Date.now());
     if (bag && THREAD_KEY in bag) this.saveShared();
     if (this.boundedContext) this.openDreamBatch(ctx.reason);
@@ -912,6 +917,26 @@ export class CortiV extends Cormini {
     ];
   }
 
+  protected override tickText(quietSeconds: number): string {
+    const quiet = super.tickText(quietSeconds);
+    if (!this.core || quietSeconds < 60) return quiet;
+    const state = this.core.personaState();
+    if (!(DRAFT_KEY in state)) return quiet;
+    const before = state[DRAFT_KEY];
+    const note = revisitDraft(this.memoryDir, state, Date.now(), () => {
+      const live = this.core?.visibleHandoffStates?.();
+      return this.shared.handoff(live, Date.now()).length ? undefined : live;
+    });
+    if (before !== state[DRAFT_KEY]) this.core.savePersonaState();
+    return note ? quiet + ' ' + note : quiet;
+  }
+
+  private noteDraft(path: unknown, role: string): void {
+    if (role === MAIN && this.core && markDraft(this.memoryDir, this.core.personaState(), path, Date.now())) {
+      this.core.savePersonaState();
+    }
+  }
+
   private withRecentArchiveRead(tool: ToolDef): ToolDef {
     return {
       ...tool,
@@ -934,6 +959,7 @@ export class CortiV extends Cormini {
         const out = await base.handler(args, ctx);
         if (typeof out === 'string' && out.startsWith(ok)) {
           await this.commitWorkspace(git, String(args.path ?? args.from ?? ''), ctx.role, kind);
+          if (kind !== 'save') this.noteDraft(args.path ?? args.from, ctx.role);
         }
         return out;
       },
@@ -1088,6 +1114,7 @@ export class CortiV extends Cormini {
         const out = await base.handler(args, ctx);
         if (typeof out !== 'string' || !out.startsWith('[written] ')) return out;
         await this.commitWorkspace(git, path, ctx.role);
+        this.noteDraft(path, ctx.role);
         const lines = [out];
         const tally = this.noteWrite(path);
         if (tally) lines.push(tally);
