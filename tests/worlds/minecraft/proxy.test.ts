@@ -437,3 +437,52 @@ describe('MinecraftWorldProxy(子进程归属)', () => {
     }
   });
 });
+
+// Optional connected services share the upstream engine transport. Keep
+// permissions local to the method and cancellation local to that child.
+describe('optional service bridge', () => {
+  class Probe extends MinecraftWorldProxy {
+    read(host: WorldHost, handle: string) { return this.readBlob(host, handle); }
+    input(name: string, signal: AbortSignal) {
+      const cancellable = this.cancellableTool(name);
+      return this.rpc({ kind: 'tool', name, args: {}, callId: null, round: null, role: 'main',
+        ...(cancellable ? { cancellable: true as const } : {}) }, 5000, signal);
+    }
+  }
+
+  it('rejects blobs without SVC, other media and oversized audio', () => {
+    const proxy = new Probe({ cfg: structuredClone(MINECRAFT_DEFAULTS) });
+    const blob = vi.fn(() => ({ bytes: new Uint8Array(17), mime: 'audio/wav' }));
+    const host = { blob } as unknown as WorldHost;
+    expect(proxy.read(host, 'clip')).toBeNull();
+    expect(blob).not.toHaveBeenCalled();
+    Object.assign(proxy, { serviceTools: [{ name: 'mc_svc' }] });
+    expect(proxy.read(host, 'clip')?.bytes).toHaveLength(17);
+    blob.mockReturnValue({ bytes: new Uint8Array(1), mime: 'image/png' });
+    expect(proxy.read(host, 'clip')).toBeNull();
+    blob.mockReturnValue({ bytes: new Uint8Array(4*1024*1024+1), mime: 'audio/x-wav' });
+    expect(proxy.read(host, 'clip')).toBeNull();
+  });
+
+  it('aborts once for the original child and never cancels its replacement', async () => {
+    const proxy = new Probe({ cfg: structuredClone(MINECRAFT_DEFAULTS) });
+    const send = vi.fn(), next = vi.fn();
+    Object.assign(proxy, { child: { connected: true, send } });
+    const ac = new AbortController();
+    const p = proxy.input('mc_review_view', ac.signal);
+    const id = send.mock.calls[0][0].id;
+    ac.abort(new Error('cancel'));
+    await expect(p).rejects.toThrow('cancel');
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenLastCalledWith({ t: 'cast', cast: { kind: 'cancel-tool', id } });
+    await expect(proxy.input('mc_svc', ac.signal)).rejects.toThrow('cancel');
+    expect(send).toHaveBeenCalledTimes(2);
+    const later = new AbortController();
+    const r = proxy.input('mc_svc', later.signal);
+    Object.assign(proxy, { child: { connected: true, send: next } });
+    later.abort(new Error('retired'));
+    await expect(r).rejects.toThrow('retired');
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(next).not.toHaveBeenCalled();
+  });
+});
