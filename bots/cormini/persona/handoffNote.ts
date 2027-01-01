@@ -532,7 +532,7 @@ function renderStateCardText(card: HandoffStateCard, archive?: HandoffArchiveRef
   const lines = ['# 交接状态卡'];
   if (card.recentRequest) lines.push(`- 最近控制台留言（进度看回执，已办勿重做）: ${JSON.stringify(card.recentRequest)}`);
   if (card.goal) lines.push(`- 目标/阶段回执: ${card.goal}`);
-  if (card.continuity?.length) lines.push('- 旧对话（仅作前情，非新请求，不代表履约。以新话和现场为准，对方忙或拒绝就不催） ' + card.continuity.join(' | '));
+  if (card.continuity?.length) lines.push('- 旧对话（只作回忆，不提记录。照原意，提议≠约好≠做完。未知性别用名字。以新话为准，忙或拒绝就不催，勿据此行动） ' + card.continuity.join(' | '));
   if (card.receipts.length > 0) lines.push(`- 最近工具回执: ${card.receipts.join(' | ')}`);
   if (card.blockers.length > 0) lines.push(`- 卡点与恢复线索: ${card.blockers.join(' | ')}`);
   if (card.pending.length > 0) lines.push(`- 未完成线索/最近请求: ${card.pending.join(' | ')}`);

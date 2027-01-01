@@ -47,6 +47,10 @@ it('separates quoted conversation from delivery and preserves the same goal with
   expect(out.cardText).toContain('第2步待验');
   expect(out.cardText).toContain('缺木板');
   expect(out.cardText).not.toContain('记作已约好');
+  expect(out.cardText).toContain('提议≠约好≠做完');
+  expect(out.cardText).toContain('不提记录');
+  const quiet=renderHandoffDelivery([], {continuity:[],liveState:visible(),now:new Date(start+5000),speechTools:new Set()});
+  expect(quiet.cardText).not.toContain('旧对话');
   expect(out.cardText).not.toContain(uid);
   expect(estimateTokens(out.cardText)).toBeLessThan(400);
   expect(book.handoff(visible(null),start+6000)).toEqual([]);
