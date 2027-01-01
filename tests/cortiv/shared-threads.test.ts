@@ -193,3 +193,39 @@ it('keeps a dormant plan available on demand but never extends it with unrelated
   expect(book.prune(start+30*86400000+1)).toBe(true);
   expect(book.snapshot(start+30*86400000+2)).toEqual([]);
 });
+
+it('preserves the original basis across a delayed paired voice and text delivery, in either order',()=>{
+  const original=event(start,'好啊，明天再去问问摊主。');
+  const spoken=asr(start+9800,'好啊 明天再去\n问问摊主');
+  for (const voiceFirst of [false,true]) {
+    const b=new SharedThreads(links);
+    const a=voiceFirst?asr(start,'好啊 明天再去\n问问摊主'):original;
+    const z=voiceFirst?event(start+9800,'好啊，明天再去问问摊主。'):spoken;
+    b.observe(a,start);
+    b.update(next,visible(),start+1000);
+    const before=b.snapshot(start+1000);
+    expect(b.observe(z,start+9900).changed).toBe(false);
+    expect(b.snapshot(start+9900)).toEqual(before);
+    const card=b.handoff(visible(),start+9900)[0]!;
+    expect(card.match(/对方说/g)).toHaveLength(1);
+    expect(card).toContain('记作已约好');
+    expect(b.observe(asr(start+11000,'不去问问摊主了'),start+11000).changed).toBe(true);
+    expect(b.handoff(visible(),start+12000)[0]).not.toContain('记作已约好');
+  }
+});
+
+it('does not merge corrections, different speakers, or repeated speech outside the mirror window',()=>{
+  for (const [first,second] of [
+    [event(start,'给 1,2 个'),asr(start+9900,'给 12 个')],
+    [event(start,'明天去？'),asr(start+9800,'明天去')],
+    [event(start,'明天去。'),asr(start+9800,'明天不去')],
+    [event(start,'明天去。'),event(start+9800,'明 天去')],
+    [event(start,'明天去。',uid2),asr(start+9800,'明 天去')],
+    [event(start,'明天去。'),asr(start+15001,'明 天去')],
+    [event(start,'好'.repeat(139)+'去'),asr(start+9800,'好'.repeat(139)+'不去')],
+  ] as const) {
+    const b=new SharedThreads(links);
+    b.observe(first,start);
+    expect(b.observe(second,start+16000).changed).toBe(true);
+  }
+});
