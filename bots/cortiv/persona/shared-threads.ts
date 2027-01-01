@@ -11,6 +11,8 @@ export const THREAD_KEY = 'cortiv.sharedThreads.v1';
 const MINUTE = 60_000;
 const DAY = 1440 * MINUTE;
 const RECENT = 15 * MINUTE;
+const RETURN_GAP = 6 * 60 * MINUTE;
+const TOPIC_LIMIT = 7 * DAY;
 const PHASES = ['proposed', 'agreed', 'blocked', 'later'] as const;
 const END = ['declined', 'closed', 'forget'] as const;
 const phaseNames = { proposed: '提议待确认', agreed: '记作已约好，履行待核', blocked: '受阻待核', later: '暂缓' };
@@ -33,6 +35,8 @@ interface Thread {
   pin?: Pin;
   last: Quote;
   prior?: Quote;
+  /** One public quote awaiting a later encounter. It has no plan status. */
+  topic?: Quote;
   plan?: { phase: typeof PHASES[number]; basis: Quote; next: string; by: 'me' | 'them' | 'both' };
 }
 
@@ -113,6 +117,19 @@ function speechKey(line: string) {
     .replace(/(?<=\p{Script=Han})。$/u,'');
 }
 
+function closesTopic(line:string) {
+  return /不约|取消|不见|不来了|不一起|别去|别等|不方便|来不了|去不了|暂缓|下次再说|改天再说|改主意|改计划|算了|没空|不想|不必|不用|不能|不去|别再|别提醒|不要|忘掉|别记|已经.{0,12}(?:好|完|过)了|结束了|做完了|完成了/u.test(line);
+}
+
+// The clock constrains retention only. A relative date in a game or a
+// conversation is never resolved into a deadline or a scheduled action.
+function futureTopic(line:string) {
+  if (line.length>96 || closesTopic(line) ||
+      /[“”「」"《》…]|他说|她说|转告|听说|你说过|他们|她们|私聊|保密|密码|口令|密钥|验证码|token|secret|https?:|\/\w|[0-9]{6}/iu.test(line)) return false;
+  return /明天|明晚|明早|后天|下次|下回|周末|下周|周[一二三四五六日天]|星期[一二三四五六日天]|改天|过几天/u.test(line)
+    && /(?:我们|咱们).{0,8}(?:去|来|再|约)|一起|碰头|会合|见面|找我|等你|你给我|我给你|我带你|再去.{1,24}吧|^好[，,啊呀].{0,16}再去/u.test(line);
+}
+
 function validQuote(q: Quote) {
   return q && Number.isFinite(q.at) && typeof q.line==='string' && q.line.length>0
     && q.line.length<=128 && /^[0-9a-f]{16}$/u.test(q.ref);
@@ -122,12 +139,14 @@ function validThread(t: Thread) {
     && typeof t.scope==='string' && (t.scope==='bilibili' ? !!t.pin : /^[0-9a-f]{64}$/u.test(t.scope))
     && typeof t.name==='string' && t.name.length<=64 && (!t.pin || typeof t.pin==='object')
     && validQuote(t.last) && (!t.prior || validQuote(t.prior))
+    && (!t.topic || (!t.plan && validQuote(t.topic) && t.topic.at<=t.last.at && futureTopic(t.topic.line)))
     && (!t.plan || (PHASES.includes(t.plan.phase) && validQuote(t.plan.basis)
       && ['me','them','both'].includes(t.plan.by) && typeof t.plan.next==='string' && t.plan.next.length<=72));
 }
 
 function compact(t: Thread, now: number, earlier=false, homonym=false): string {
-  const ago=(q:Quote)=>now-q.at<MINUTE?'刚刚':now-q.at<DAY?Math.floor((now-q.at)/MINUTE)+'分钟前':Math.floor((now-q.at)/DAY)+'天前';
+  const ago=(q:Quote)=>now-q.at<MINUTE?'刚刚':now-q.at<60*MINUTE?Math.floor((now-q.at)/MINUTE)+'分钟前'
+    :now-q.at<DAY?Math.floor((now-q.at)/(60*MINUTE))+'小时前':Math.floor((now-q.at)/DAY)+'天前';
   const p=t.plan;
   const who=t.scope==='bilibili'?'弹幕':'同场';
   const lines=[who+' '+short(t.name,26)+(homonym?'（同名，勿合并）':'')];
@@ -163,7 +182,8 @@ export class SharedThreads {
   }
 
   private valid(t: Thread, now: number): boolean {
-    if (!Number.isFinite(now) || now<t.last.at-2000 || now-t.last.at>(t.plan?30*DAY:DAY)) return false;
+    if (!Number.isFinite(now) || now<t.last.at-2000 || (now-t.last.at>(t.plan?30*DAY:DAY)
+      && (!t.topic || now-t.topic.at>TOPIC_LIMIT))) return false;
     const pin=t.pin;
     if (!pin) return t.scope!=='bilibili';
     if ('uid' in pin) {
@@ -182,6 +202,11 @@ export class SharedThreads {
     let dirty=false;
     for (const t of this.rows.values()) {
       if (!this.valid(t,now)) { this.rows.delete(t.id); dirty=true; continue; }
+      if (t.topic && now-t.topic.at>TOPIC_LIMIT) { delete t.topic; dirty=true; }
+      if (t.topic && now-t.last.at>DAY && t.last.ref!==t.topic.ref) {
+        t.last=t.topic;
+        dirty=true;
+      }
       if (t.prior && now-t.prior.at>RECENT) { delete t.prior; dirty=true; }
       if (t.plan && now-t.plan.basis.at>30*DAY) {
         delete t.plan;
@@ -207,6 +232,8 @@ export class SharedThreads {
     const old=this.rows.get(next.id);
     const channel=!next.pin ? (e.meta?.channel==='nearby-voice'?'voice':'text') : undefined;
     let previous: string | undefined;
+    const closed=closesTopic(next.last.line);
+    const future=futureTopic(next.last.line);
     if (old && this.valid(old,now)) {
       if (old.last.at>next.last.at || old.last.ref===next.last.ref) return {changed:false};
       const gap=next.last.at-old.last.at;
@@ -215,15 +242,25 @@ export class SharedThreads {
       if (channel && previousChannel && channel!==previousChannel && gap<=15_000 &&
           !old.last.line.endsWith('…') && !next.last.line.endsWith('…') &&
           speechKey(old.last.line)===speechKey(next.last.line)) return {changed:false};
-      if (next.last.at-old.last.at>=RECENT && old.plan?.phase!=='later') {
-        previous=compact(old.plan && old.plan.basis.ref!==old.last.ref ? {...old,plan:undefined} : old,now,true);
+      const topic=old.topic && now-old.topic.at<=TOPIC_LIMIT && !closed && !future ? old.topic : undefined;
+      if (topic && gap>=RETURN_GAP) {
+        previous=short(next.name,26)+' 于 '+new Date(topic.at).toLocaleString('zh-CN',{hour12:false})+
+          ' 曾说'+JSON.stringify(topic.line)+'。双方意愿未确认，旧话不代表今天的约定。';
+      } else {
+        if (topic) next.topic=topic;
+        if (gap>=RECENT && old.last.ref!==old.topic?.ref
+          && (old.plan || now-old.last.at<=DAY) && old.plan?.phase!=='later' && !closed && !future) {
+          previous=compact(old.plan && old.plan.basis.ref!==old.last.ref ? {...old,plan:undefined} : old,now,true);
+        }
       }
-      if (next.last.at-old.last.at<RECENT) next.prior=old.last;
+      if (gap<RECENT && !closed) next.prior=old.last;
       if (old.plan && now-old.plan.basis.at<=30*DAY && (old.plan.phase!=='proposed' || old.plan.basis.ref===old.last.ref)) next.plan=old.plan;
     }
+    if (future && !next.plan) next.topic=next.last;
     this.rows.delete(next.id);
     if (this.rows.size>=24) {
-      const drop=[...this.rows.values()].find(t=>!t.plan);
+      const drop=[...this.rows.values()].find(t=>!t.plan && !t.topic)
+        ?? [...this.rows.values()].find(t=>!t.plan);
       if (!drop) return {changed:false};
       this.rows.delete(drop.id);
     }
@@ -267,6 +304,7 @@ export class SharedThreads {
     if (!step || !next || next.length>72 || (by!=='me' && by!=='them' && by!=='both')) {
       return {failed:true as const,text:'登记提议或约定需要 by 和 next（下一次机会与要做的事，72 字以内）。'};
     }
+    delete t.topic;
     t.plan={phase:step,basis:t.last,next,by};
     return {text:'记下了。只在合适的交接或再遇时回想，是否做完仍以真实结果为准。'};
   }

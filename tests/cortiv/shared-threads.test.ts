@@ -229,3 +229,126 @@ it('does not merge corrections, different speakers, or repeated speech outside t
     expect(b.observe(second,start+16000).changed).toBe(true);
   }
 });
+
+const day=86_400_000;
+it('recalls a dated public invitation once on a later encounter without a foreground tool call',()=>{
+  const quote='明天下午咱们在北门碰头吧，我带木板。';
+  book.observe(event(start,quote),start);
+  book.observe(event(start+1000,'这会儿雨很大。'),start+1000);
+  book.observe(event(start+2000,'雨停了。'),start+2000);
+  expect(book.handoff(visible(),start+3000).join()).not.toContain('北门');
+  const t=start+2*day;
+  const fresh=new SharedThreads(links);
+  fresh.restore(book.snapshot(start+3000),t);
+  const snapshot=JSON.stringify(fresh.snapshot(t));
+  expect(snapshot).toContain('北门');
+  expect(snapshot).not.toContain('雨停了');
+  expect(snapshot).not.toContain('"plan"');
+  expect(fresh.handoff(visible(),t)).toEqual([]);
+  expect(fresh.observe(event(t,'你好',uid2),t).previous).toBeUndefined();
+  const result=fresh.observe(event(t+100,'早啊'),t+100);
+  expect(result.scope).toBe(key());
+  expect(result.previous).toContain(JSON.stringify(quote));
+  expect(result.previous).toContain('未确认');
+  expect(result.previous).not.toContain('已约好');
+  expect(fresh.handoff(visible(),t+200).join()).not.toContain('北门');
+  expect(JSON.stringify(fresh.snapshot(t+200))).not.toContain('北门');
+  const later=fresh.observe(event(t+day,'你好'),t+day).previous;
+  expect(later).toContain('早啊');
+  expect(later).not.toContain('北门');
+});
+
+it('drops old invitations on withdrawal, postponement, expiry, forgetting and a newer explicit decision',()=>{
+  for(const line of ['先不约了','这件事取消吧','我那天来不了','改天再说','已经修好了','别提醒我','我改主意了']){
+    const q='周末一起修码头吧？';
+    const b=new SharedThreads(links);
+    b.observe(event(start,q),start);
+    const t=start+2*day;
+    expect(b.observe(event(t,line),t).previous).toBeUndefined();
+    expect(JSON.stringify(b.snapshot(t))).not.toContain('码头');
+  }
+  for(const phase of ['later','forget','closed','declined']){
+    const b=new SharedThreads(links);
+    b.observe(event(start,'周末一起修码头吧？'),start);
+    expect(b.update({phase,quote:'码头',by:'both',next:'看天气'},visible(),start).failed).toBeUndefined();
+    expect(b.observe(event(start+2*day,'你好'),start+2*day).previous).toBeUndefined();
+  }
+  book.observe(event(start,'后天再一起去钓鱼吧。'),start);
+  const t=start+4*day;
+  expect(book.snapshot(t)).toHaveLength(1);
+  expect(book.snapshot(start+7*day+1)).toEqual([]);
+});
+
+it('excludes ordinary reports, third parties, private, replayed and negated plans from extended recall',()=>{
+  for (const line of ['今天我想去买东西','他们明天约好一起盖房子','你说过明天一起走吗？','明天我们不能一起去','下次先备料','明天我们这儿又下雨','明天别等我一起走','明天一起去吧，密码 1234','上次约好明天你来，但我没空']){
+    const b=new SharedThreads(links);
+    b.observe(event(start,line),start);
+    expect(b.snapshot(start+day+1),line).toEqual([]);
+  }
+  const e=event(start,'下次下雨我们一起去看萤火虫吧？');
+  for(const patch of [{chatChannel:'private'},{replayed:true},{address:'other'},{replyEligibility:'bystander'}]){
+    expect(book.observe({...e,meta:{...e.meta,...patch}},start).changed).toBe(false);
+  }
+  book.observe(e,start);
+  book.observe(event(start+2000,'后天我们一起看新书吧？'),start+2000);
+  const t=start+day+5000;
+  const later=book.observe(event(t,'在吗？'),t).previous;
+  expect(later).toContain('新书');
+  expect(later).not.toContain('萤火虫');
+});
+
+it('keeps a later invitation scoped to the confirmed pin across worlds and erases it after revocation',()=>{
+  mkdirSync(join(dir,'social'));
+  const path=join(dir,'social','identity-links.json');
+  const realm='test-realm',account='Known';
+  writeFileSync(path,JSON.stringify({schemaVersion:1,links:[{name:'Known',confirmedAt:new Date(start).toISOString(),
+    accounts:[{source:'minecraft',id:uid,realm},{source:'minecraft',id:account,realm}],
+    evidence:{kind:'operator-confirmation',reference:'test'}}]}));
+  const e=event(start,'明天我们一起去找花吧');
+  e.senderKey=account;
+  e.meta={...e.meta,senderKind:'player',contactIdentityVerified:true,contactAccount:account,contactRealm:realm};
+  expect(book.observe(e,start).changed).toBe(true);
+  const t=start+2*day;
+  const other={...e,ts:new Date(t).toISOString(),meta:{...e.meta,chatBody:'好久不见',world:'another',deliveryWorldKey:'another',contextScope:key(scope,'another')}};
+  expect(book.observe(other,t).previous).toBeUndefined();
+  expect(JSON.stringify(book.snapshot(t))).toContain('找花');
+  unlinkSync(path);
+  expect(book.snapshot(t+10)).toEqual([]);
+});
+
+it('keeps the future quote out of routine reminders and preserves its original expiry across intervening speech',()=>{
+  const t=start+20*60_000;
+  book.observe(event(start,'好，明天天亮再去找种子。'),start);
+  expect(book.observe(event(t,'刚刚回来'),t).previous).toBeUndefined();
+  for(let i=1;i<30;i++){
+    const at=t+i*5*60*60_000;
+    expect(book.observe(event(at,'今天天气不错'),at).previous).not.toContain('种子');
+  }
+  expect(JSON.stringify(book.snapshot(start+7*day+10))).not.toContain('种子');
+});
+
+it('recalls a pending quote through delivery only in the same world, including after a restart',()=>{
+  vi.useFakeTimers({toFake:['Date']});vi.setSystemTime(start);
+  const state:Record<string,unknown>={}, reminders:string[]=[];
+  const api=makeFakeHarnessApi({personaState:()=>state,visibleHandoffStates:()=>visible(),
+    injectExternal:(text,kind)=>{if(kind==='prior-contact')reminders.push(text);}});
+  const persona=()=>{
+    const p=new CortiV({memoryDir:dir,dreamPolicy:()=>({...DEFAULT_DREAM_POLICY,enabled:false})});
+    p.attach(api);p.onOpening({reason:'restarted'});
+    return p;
+  };
+  const p=persona();
+  const q='周末一起去看新画吧？';
+  p.onDelivery({events:[event(start,q),event(start+10,'要下雨啦')]});
+  const now=start+2*day;
+  vi.setSystemTime(now);
+  const b=persona();
+  b.onDelivery({events:[event(now,'嗨',uid2)]});
+  expect(reminders).toEqual([]);
+  const hello=event(now,'又见面啦');
+  b.onDelivery({events:[hello,hello]});
+  expect(reminders).toHaveLength(1);
+  expect(reminders[0]).toContain(q);
+  expect(reminders[0]).toContain('未确认');
+  expect(JSON.stringify(state[THREAD_KEY])).not.toContain('新画');
+});
