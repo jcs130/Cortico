@@ -319,7 +319,7 @@ export class Cormini implements Persona {
       baseline,
       () => {
         // 心跳文本在投递时按当前安静时长生成，并以同一文本入库。
-        this.core?.injectDeferred('tick', () => this.tickText(this.heartbeat.quietSeconds()));
+        this.core?.injectDeferred('tick', () => this.renderTick(this.heartbeat.quietSeconds()));
       },
       opts.tickMaxBackoff,
     );
@@ -331,6 +331,11 @@ export class Cormini implements Persona {
 
   attach(core: CoreApi): void {
     this.core = core;
+  }
+
+  /** 延迟到投递时判定。返回 null 仅略过本次心跳，其他事件照常投递。 */
+  protected renderTick(quietSeconds: number): string | null {
+    return this.tickText(quietSeconds);
   }
 
   /** 心跳那一行的文本(投递刻渲染);变体覆写(如带上时刻)。 */

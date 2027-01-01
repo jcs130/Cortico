@@ -568,6 +568,7 @@ export class CortiV extends Cormini {
    * 摘要指纹按 session 生存。onOpening 的 restarted 分支恢复指纹；new/cleared 分支清空内存与持久化指纹。
    */
   override onOpening(ctx: { reason: SessionOpeningReason }): void {
+    this.lastConnectionTickAtMs = undefined;
     this.quietHandoff.reset();
     const bag = this.core?.personaState();
     if (ctx.reason === 'cleared' && bag && DRAFT_KEY in bag) {
@@ -609,6 +610,7 @@ export class CortiV extends Cormini {
   createTurnGuidance() { return new LiveTurnGuidance(this.quietHandoff); }
 
   override onWorldLifecycle(event: WorldLifecycleEvent): void {
+    this.lastConnectionTickAtMs = undefined;
     this.quietHandoff.reset();
     super.onWorldLifecycle(event);
   }
@@ -915,6 +917,25 @@ export class CortiV extends Cormini {
         return result;
       } },
     ];
+  }
+
+  private lastConnectionTickAtMs?: number;
+
+  /** Only the adapter can attest a reconnect. Keep the first idle opportunity,
+   * then one every five minutes while the same wait is the sole scoped activity. */
+  protected override renderTick(quietSeconds: number): string | null {
+    const states = this.core?.visibleHandoffStates?.();
+    const game = states?.get('mc-task-agent');
+    if (states?.size !== 1 || game?.scope !== null ||
+        !('connectionPending' in game) || game.connectionPending !== true) {
+      this.lastConnectionTickAtMs = undefined;
+      return super.renderTick(quietSeconds);
+    }
+    const now = Date.now();
+    const last = this.lastConnectionTickAtMs;
+    if (last !== undefined && now >= last && now - last < 5 * 60_000) return null;
+    this.lastConnectionTickAtMs = now;
+    return this.tickText(quietSeconds) + ' 游戏仍在自动连接，恢复会通知。暂不重试游戏操作或写游戏记忆，其他事情照常。';
   }
 
   protected override tickText(quietSeconds: number): string {
@@ -1266,6 +1287,9 @@ export class CortiV extends Cormini {
   }
 
   onDelivery(ctx: { events: EventEnvelope[] }): void {
+    if (ctx.events.some(e => e.origin === 'external' || e.type === 'console.message')) {
+      this.lastConnectionTickAtMs = undefined;
+    }
     this.quietHandoff.delivered(ctx.events);
     super.onDelivery(ctx);
     let recallChanged = false;
