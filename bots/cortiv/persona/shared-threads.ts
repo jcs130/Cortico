@@ -105,6 +105,14 @@ function subject(e: EventEnvelope, now: number, contacts: IdentityContacts): Thr
   return {id,scope,name,last:{at,ref,line:short(line,128)},...(pin?{pin}:{})};
 }
 
+// Nearby voice can follow the corresponding public text by several seconds.
+// Compare only pauses within CJK speech. Keep numbers, signs, question marks,
+// word boundaries and both original source events intact.
+function speechKey(line: string) {
+  return line.replace(/(?<=\p{Script=Han})[，,、。\s]+(?=\p{Script=Han})/gu,'')
+    .replace(/(?<=\p{Script=Han})。$/u,'');
+}
+
 function validQuote(q: Quote) {
   return q && Number.isFinite(q.at) && typeof q.line==='string' && q.line.length>0
     && q.line.length<=128 && /^[0-9a-f]{16}$/u.test(q.ref);
@@ -142,6 +150,8 @@ function compact(t: Thread, now: number, earlier=false, homonym=false): string {
  * Retain up to 24 people and no more than one active conversation each. */
 export class SharedThreads {
   private rows = new Map<string,Thread>();
+  // Delivery provenance lasts only for the live pair, never across a reload.
+  private channels = new WeakMap<Quote,'text'|'voice'>();
   constructor(private readonly contacts: IdentityContacts) {}
 
   restore(value: unknown, now: number): void {
@@ -195,12 +205,16 @@ export class SharedThreads {
     const next=subject(e,now,this.contacts);
     if (!next) return {changed:false};
     const old=this.rows.get(next.id);
+    const channel=!next.pin ? (e.meta?.channel==='nearby-voice'?'voice':'text') : undefined;
     let previous: string | undefined;
     if (old && this.valid(old,now)) {
       if (old.last.at>next.last.at || old.last.ref===next.last.ref) return {changed:false};
-      // Text and ASR can each report the same public utterance. Only elide
-      // an identical echo here; the two original transport receipts survive.
-      if (old.last.line===next.last.line && next.last.at-old.last.at<8000) return {changed:false};
+      const gap=next.last.at-old.last.at;
+      if (old.last.line===next.last.line && gap<8000) return {changed:false};
+      const previousChannel=this.channels.get(old.last);
+      if (channel && previousChannel && channel!==previousChannel && gap<=15_000 &&
+          !old.last.line.endsWith('…') && !next.last.line.endsWith('…') &&
+          speechKey(old.last.line)===speechKey(next.last.line)) return {changed:false};
       if (next.last.at-old.last.at>=RECENT && old.plan?.phase!=='later') {
         previous=compact(old.plan && old.plan.basis.ref!==old.last.ref ? {...old,plan:undefined} : old,now,true);
       }
@@ -213,6 +227,7 @@ export class SharedThreads {
       if (!drop) return {changed:false};
       this.rows.delete(drop.id);
     }
+    if (channel) this.channels.set(next.last,channel);
     this.rows.set(next.id,next);
     return {changed:true,previous,scope:next.scope};
   }
@@ -229,7 +244,8 @@ export class SharedThreads {
   update(args:Record<string,unknown>,live:Live,now:number) {
     const quote=clean(args.quote), next=clean(args.next);
     const phase=args.phase, by=args.by;
-    const matches=this.snapshot(now).filter(t=>this.inScope(t,live) &&
+    this.prune(now);
+    const matches=[...this.rows.values()].filter(t=>this.inScope(t,live) &&
       (phase==='forget' || now-t.last.at<RECENT) && t.last.line.includes(quote));
     if (quote.length<2 || quote.length>96 || matches.length!==1) {
       return {failed:true as const,text:'找不到唯一的同场最新原话。不要猜身份或重试旧话。'};
@@ -252,7 +268,6 @@ export class SharedThreads {
       return {failed:true as const,text:'登记提议或约定需要 by 和 next（下一次机会与要做的事，72 字以内）。'};
     }
     t.plan={phase:step,basis:t.last,next,by};
-    this.rows.set(t.id,t);
     return {text:'记下了。只在合适的交接或再遇时回想，是否做完仍以真实结果为准。'};
   }
 }
